@@ -5578,6 +5578,13 @@ Kernel parameters
 			[KNL] Number of legacy pty's. Overwrites compiled-in
 			default number.
 
+	qspinlock.numa_spinlock_threshold_ns=	[NUMA]
+			Set the time threshold, in nanoseconds, for favoring
+			waiters on the current NUMA node before handing off
+			to a waiter on another node. Smaller values
+			result in a more fair, but less performant spinlock,
+			and vice versa. The default value is 1000000 (=1ms).
+
 	quiet		[KNL,EARLY] Disable most log messages
 
 	r128=		[HW,DRM]
