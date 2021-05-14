@@ -34,6 +34,22 @@ static __always_inline u32 queued_fetch_set_pending_acquire(struct qspinlock *lo
 static inline void native_pv_lock_init(void) { }
 #endif
 
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+extern void cna_configure_spin_lock_slowpath(void);
+
+#ifndef CONFIG_PARAVIRT_SPINLOCKS
+#include <linux/static_call_types.h>
+
+extern void native_queued_spin_lock_slowpath(struct qspinlock *lock, u32 val);
+DECLARE_STATIC_CALL(queued_spin_lock_slowpath, native_queued_spin_lock_slowpath);
+
+static __always_inline void queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
+{
+	static_call_mod(queued_spin_lock_slowpath)(lock, val);
+}
+#endif
+#endif
+
 #include <asm-generic/qspinlock.h>
 
 #endif /* _ASM_X86_QSPINLOCK_H */
