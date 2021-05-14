@@ -532,7 +532,7 @@ queue:
 		/* Link @node into the waitqueue. */
 		WRITE_ONCE(prev->next, node);
 
-		val = arch_mcs_spin_lock_contended(&node->locked);
+		val = arch_mcs_spin_wait(&node->locked);
 		if (val == RES_TIMEOUT_VAL) {
 			ret = -ETIMEDOUT;
 			goto waitq_timeout;
@@ -573,7 +573,7 @@ queue:
 	if (ret == -EDEADLK) {
 		if (!try_cmpxchg_tail(lock, tail, 0)) {
 			next = smp_cond_load_relaxed(&node->next, (VAL));
-			arch_mcs_spin_unlock_contended(&next->locked);
+			arch_mcs_lock_handoff(&next->locked, 1);
 		}
 		goto err_release_node;
 	}
@@ -641,7 +641,7 @@ waitq_timeout:
 	if (!next)
 		next = smp_cond_load_relaxed(&node->next, (VAL));
 
-	arch_mcs_spin_unlock_contended(&next->locked);
+	arch_mcs_lock_handoff(&next->locked, 1);
 
 release:
 	trace_contention_end(lock, 0);
