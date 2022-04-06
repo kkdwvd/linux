@@ -2203,4 +2203,12 @@ static inline void *bpf_skb_meta_pointer(struct sk_buff *skb, u32 offset)
 }
 #endif /* CONFIG_NET */
 
+struct bpf_xrp_kern {
+	s32 done;
+	u64 next_addr[16];
+	u64 size[16];
+	char *data;
+	char *scratch;
+};
+
 #endif /* __LINUX_FILTER_H__ */
