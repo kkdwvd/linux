@@ -3084,6 +3084,14 @@ int bpf_kthread_end_notifier_register(struct notifier_block *nb);
 int bpf_kthread_end_notifier_unregister(struct notifier_block *nb);
 bool bpf_is_kthread_kfunc(u32 kfunc_id);
 int bpf_task_wake_direct(struct task_struct *task);
+bool bpf_kthread_alive(struct task_struct *task);
+#ifdef CONFIG_NET
+void napi_bpf_release_task(struct task_struct *task);
+#else
+static inline void napi_bpf_release_task(struct task_struct *task)
+{
+}
+#endif
 void bpf_map_free_id(struct bpf_map *map);
 
 struct btf_field *btf_record_find(const struct btf_record *rec,
