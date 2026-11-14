@@ -7769,6 +7769,16 @@ static bool scx_claim_exit(struct scx_sched *sch, enum scx_exit_kind kind)
 	if (!atomic_try_cmpxchg(&sch->exit_kind, &none, kind))
 		return false;
 
+	/*
+	 * After an error the state of the BPF scheduler cannot be trusted: a
+	 * cancelled program may have left a lock of the scheduler locked, and
+	 * later callbacks would spin on it under the rq lock. So stop calling
+	 * its callbacks. ops.exit() is still called, and so are the callbacks
+	 * that are not tested with SCX_HAS_OP().
+	 */
+	if (kind >= SCX_EXIT_ERROR)
+		bitmap_zero(sch->has_op, SCX_OPI_END);
+
 	if (kind == SCX_EXIT_PARENT) {
 		/* an ancestor is already sweeping the subtree */
 		WRITE_ONCE(sch->aborting, true);
