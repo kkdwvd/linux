@@ -9436,6 +9436,36 @@ static int bpf_scx_validate(void *kdata)
 }
 
 /*
+ * Defined below. internal.h declares them only for CONFIG_EXT_SUB_SCHED, and
+ * scx_unknown_prog_cancelled() needs them without it too.
+ */
+static struct bpf_struct_ops bpf_sched_ext_ops, bpf_sched_ext_ops_cid;
+
+/*
+ * The kernel cancelled @prog, and scx_prog_sched() finds no scheduler for it.
+ * A program that is in no struct_ops map, or in more than one, can run for the
+ * root or for any sub-scheduler. Raise the error for the root, whose exit ends
+ * the sub-schedulers too.
+ * A program whose map is gone, or whose map has no live scheduler, is an async
+ * callback that has outlived its scheduler. The root may be another scheduler
+ * by now, so nobody is told.
+ */
+static void scx_unknown_prog_cancelled(const struct bpf_prog *prog)
+{
+	struct scx_sched *root;
+
+	if (bpf_prog_get_assoc_struct_ops(prog->aux, &bpf_sched_ext_ops) ||
+	    bpf_prog_get_assoc_struct_ops(prog->aux, &bpf_sched_ext_ops_cid) ||
+	    bpf_prog_assoc_struct_ops_gone(prog->aux))
+		return;
+	root = rcu_dereference(scx_root);
+	if (!root || READ_ONCE(root->dead))
+		return;
+	scx_error(root, "program %s (ops.%s, id %u) was unwound and its scheduler is not known; its stderr stream says why unless it called bpf_throw()",
+		  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
+}
+
+/*
  * The kernel cancelled @prog, a callback of a scheduler or an async callback of
  * one: it ended the program early, at a loop that ran out of time, at a fault
  * in arena or at bpf_throw(). The program has not finished its work. It returns
@@ -9453,9 +9483,19 @@ static void bpf_scx_cancelled(const struct bpf_prog *prog)
 	guard(rcu)();
 
 	sch = scx_prog_sched(prog->aux);
-	if (sch)
-		scx_error(sch, "program %s (ops.%s, id %u) was unwound; its stderr stream says why unless it called bpf_throw()",
-			  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
+	if (unlikely(!sch)) {
+		scx_unknown_prog_cancelled(prog);
+		return;
+	}
+	/*
+	 * When the root takes no sub-schedulers, scx_prog_sched() returns it
+	 * for every program without a map, also for one whose map is gone. Such
+	 * a program has outlived its scheduler, and @sch is another one.
+	 */
+	if (bpf_prog_assoc_struct_ops_gone(prog->aux))
+		return;
+	scx_error(sch, "program %s (ops.%s, id %u) was unwound; its stderr stream says why unless it called bpf_throw()",
+		  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
 }
 
 static s32 sched_ext_ops__select_cpu(struct task_struct *p, s32 prev_cpu, u64 wake_flags) { return -EINVAL; }
