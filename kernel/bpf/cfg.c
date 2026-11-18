@@ -122,10 +122,13 @@ static int visit_func_call_insn(int t, struct bpf_insn *insns,
 {
 	int ret, insn_sz;
 
-	insn_sz = bpf_is_ldimm64(&insns[t]) ? 2 : 1;
-	ret = push_insn(t, t + insn_sz, FALLTHROUGH, env);
-	if (ret)
-		return ret;
+	/* A call that ends its subprog does not return, see check_subprogs() */
+	if (!bpf_call_ends_subprog(env, t)) {
+		insn_sz = bpf_is_ldimm64(&insns[t]) ? 2 : 1;
+		ret = push_insn(t, t + insn_sz, FALLTHROUGH, env);
+		if (ret)
+			return ret;
+	}
 
 	return visit_callee ? push_insn(t, t + insns[t].imm + 1, BRANCH, env) : 0;
 }
@@ -908,7 +911,8 @@ static bool subprog_might_return(struct bpf_verifier_env *env, int subprog,
 		callee = callee_never_returns(env, t);
 		if (callee) {
 			traps &= callee->only_traps;
-			if (!bpf_is_unwind_goto(&insns[t + 1]))
+			/* nothing follows a call that ends its subprog, see check_final_calls() */
+			if (bpf_call_ends_subprog(env, t) || !bpf_is_unwind_goto(&insns[t + 1]))
 				continue;
 			/* unwind_exit of the callee leads to the program's landing pad */
 			pad = t + 1 + bpf_jmp_offset(&insns[t + 1]) + 1;
