@@ -857,6 +857,14 @@ in frames. See ``func_is_on_its_own()``. If only the exit state shows such a
 change, the call is checked again in frames. An error can ask for frames too,
 see IN_FRAMES in `Partition`_.
 
+A function *never returns* if no path of its control flow graph leads from its
+first insn to an exit insn, a tail call, ``LD_ABS`` or ``LD_IND``: whatever
+path it takes, it leaves with ``unwind_exit``, is cancelled, or gets to
+``__bpf_trap()``, which is an error. The caller of such a global function gets
+nothing. Its path ends at the call, and only the states that leave the callee
+with ``unwind_exit`` or ``cancel_exit`` continue in the caller. See
+``bpf_compute_might_return()``.
+
 Instances
 ---------
 
