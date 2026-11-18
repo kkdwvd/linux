@@ -543,17 +543,18 @@ enum bpf_stuck_by {
 };
 
 /*
- * The limits of a landing pad. BPF_PAD_MAX_INSNS: a release is two insns per argument, a test and
- * the call. The 8 are two insns that save the value, three that tell the struct_ops, two that
- * load the value, and 'r2 = 0'. emit_pad() adds the insn that leaves the frame. In the main
- * program it adds three more: the call of the exception callback, its unwind_goto and its
- * cancel_goto. They fit in BPF_PAD_MAX_INSNS + 2 because the main program returns one register:
- * its pad saves and loads one value, and has no 'r2 = 0'.
+ * The limits of a landing pad. BPF_PAD_MAX_INSNS: a release is two insns per argument, a test, the
+ * call, and one more insn for a pointer that is in a slot of a coroutine frame. The 8 are two insns
+ * that save the value, three that tell the struct_ops, two that load the value, and 'r2 = 0'.
+ * emit_pad() adds the insn that leaves the frame. In the main program it adds three more: the call
+ * of the exception callback, its unwind_goto and its cancel_goto. They fit in
+ * BPF_PAD_MAX_INSNS + 2 because the main program returns one register: its pad saves and loads
+ * one value, and has no 'r2 = 0'.
  */
 #define BPF_PAD_MAX_SECTIONS	8
 #define BPF_PAD_MAX_ENTS	8
 #define BPF_PAD_MAX_ARGS	2
-#define BPF_PAD_MAX_INSNS	(BPF_PAD_MAX_ENTS * (2 * BPF_PAD_MAX_ARGS + 2) + \
+#define BPF_PAD_MAX_INSNS	(BPF_PAD_MAX_ENTS * (2 * BPF_PAD_MAX_ARGS + 3) + \
 				 BPF_PAD_NR_SECTIONS * BPF_PAD_MAX_SECTIONS + 8)
 #define BPF_PAD_MAX_CANDS	6
 /*
@@ -576,8 +577,15 @@ struct bpf_pad_place {
 	u8 loc;			/* enum bpf_place_loc */
 	bool maybe_null:1;	/* a state that holds the resource has not tested the pointer yet */
 	bool null:1;		/* it is 0 in all states that do not hold the resource */
+	/*
+	 * The pointer is in a slot of a coroutine frame, 'frame_off' bytes from where the pointer
+	 * at (loc, at) points, see find_frame_cands() in pads.c. 'delta' is about the pointer in
+	 * the slot.
+	 */
+	bool in_frame:1;
 	s16 at;			/* number of the register | offset from R10 | index in used_maps */
 	s32 delta;		/* the location has the pointer plus 'delta' */
+	s16 frame_off;
 };
 
 /* The registers and the stack slots of a frame that are 0 */
