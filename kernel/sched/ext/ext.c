@@ -347,8 +347,9 @@ static bool scx_has_failed(struct scx_sched *sch)
  * Mark @sch as failed and stop calling its callbacks. After an error the state
  * of the BPF scheduler cannot be trusted: a cancelled program may have left a
  * lock of the scheduler locked, and later callbacks would spin on it under the
- * rq lock. ops.exit() is still called, and so are the callbacks that are not
- * tested with SCX_HAS_OP().
+ * rq lock. ops.exit() is still called. The callers of ops.cpu_acquire(),
+ * cpu_release(), cgroup_exit(), sub_attach() and sub_detach() do not test
+ * has_op and ask scx_has_failed() instead.
  * The failure is recorded before has_op is cleared, see scx_set_has_ops().
  * Lock-free and safe to call from any context including NMI.
  */
@@ -3453,7 +3454,7 @@ static enum scx_dsp_verdict dispatch_one(struct rq *rq, struct task_struct *prev
 		 * core. This callback complements ->cpu_release(), which is
 		 * emitted in switch_class().
 		 */
-		if (root_sch->ops.cpu_acquire)
+		if (root_sch->ops.cpu_acquire && !scx_has_failed(root_sch))
 			SCX_CALL_OP(root_sch, cpu_acquire, rq, cpu, NULL);
 		rq->scx.cpu_released = false;
 	}
@@ -3752,7 +3753,7 @@ static void switch_class(struct rq *rq, struct task_struct *next)
 	 *  next time that dispatch_one() is invoked.
 	 */
 	if (!rq->scx.cpu_released) {
-		if (sch->ops.cpu_release) {
+		if (sch->ops.cpu_release && !scx_has_failed(sch)) {
 			struct scx_cpu_release_args args = {
 				.reason = preempt_reason_from_class(next_class),
 				.task = next,
@@ -6123,7 +6124,7 @@ static void scx_cgroup_exit(struct scx_sched *sch)
 		tg->scx.sched = NULL;
 		if (tg->scx.flags & SCX_TG_INITED) {
 			tg->scx.flags &= ~SCX_TG_INITED;
-			if (sch->ops.cgroup_exit)
+			if (sch->ops.cgroup_exit && !scx_has_failed(sch))
 				SCX_CALL_OP(sch, cgroup_exit, NULL, css->cgroup);
 		}
 	}
@@ -6154,6 +6155,8 @@ static int scx_cgroup_init(struct scx_sched *sch)
 			};
 
 			ret = SCX_CALL_OP_RET(sch, cgroup_init, NULL, css->cgroup, &args);
+			if (!ret && scx_has_failed(sch))
+				ret = -ECANCELED;
 			if (ret) {
 				scx_error(sch, "ops.cgroup_init() failed (%d)", ret);
 				return ret;
@@ -9002,6 +9005,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		scx_task_iter_unlock(&sti);
 
 		ret = __scx_init_task(sch, p, NULL, false);
+		if (!ret && scx_has_failed(sch))
+			ret = -ECANCELED;
 
 		scx_task_iter_relock(&sti, p);
 
