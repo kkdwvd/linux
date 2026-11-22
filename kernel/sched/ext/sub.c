@@ -218,7 +218,7 @@ void scx_ops_cid_sched_updated_enable(struct scx_sched *sch)
 
 	if (!SCX_HAS_OP(sch, sub_cid_sched_updated))
 		return;
-	/* scx_claim_exit() clears has_op, so remember here that @sch was counted */
+	/* scx_fail() clears has_op, so remember here that @sch was counted */
 	sch->cid_sched_updated_counted = true;
 	if (scx_nr_ops_cid_sched_updated++)
 		return;
@@ -245,8 +245,8 @@ void scx_ops_cid_sched_updated_enable(struct scx_sched *sch)
  * so that no sched is notified of @sch once it is gone. The last sched with the
  * op turns the key off first and clears every rq, so while the key is off every
  * rq->scx.sched is NULL. A sched whose enable failed before its has_op fill was
- * never counted, and a sched that failed later has lost has_op, see
- * scx_claim_exit(). So cid_sched_updated_counted gates the decrement.
+ * never counted, and a sched that failed later has lost has_op, see scx_fail().
+ * So cid_sched_updated_counted gates the decrement.
  */
 void scx_ops_cid_sched_updated_disable(struct scx_sched *sch)
 {
