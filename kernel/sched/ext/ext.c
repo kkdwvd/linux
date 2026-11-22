@@ -330,6 +330,39 @@ static void run_deferred(struct rq *rq);
 static bool task_dead_and_done(struct task_struct *p);
 static void scx_disable(struct scx_sched *sch, enum scx_exit_kind kind);
 
+/*
+ * Return true once @sch has failed, see scx_claim_exit(). A BPF program that the
+ * kernel cancels has not finished its work, and it returns 0 unless it called
+ * bpf_throw(). Its scheduler fails, see bpf_scx_cancelled(). So a caller that
+ * would take 0 from a callback for success asks here. exit_kind cannot tell:
+ * scx_disable_workfn() replaces the claimed kind with SCX_EXIT_DONE before it
+ * waits for the enable path.
+ */
+static bool scx_has_failed(struct scx_sched *sch)
+{
+	return READ_ONCE(sch->failed);
+}
+
+/*
+ * Set the has_op bits from @begin to @end - 1 for the callbacks that @ops
+ * implements. scx_claim_exit() can run at the same time. It records the failure and
+ * then clears has_op, so set the bits first and then look for the failure: at
+ * least one of the two clears the bits.
+ */
+static void scx_set_has_ops(struct scx_sched *sch, const struct sched_ext_ops *ops,
+			    int begin, int end)
+{
+	int i;
+
+	for (i = begin; i < end; i++)
+		if (((void (**)(void))ops)[i])
+			set_bit(i, sch->has_op);
+	/* pairs with smp_store_mb() in scx_claim_exit() */
+	smp_mb();
+	if (scx_has_failed(sch))
+		bitmap_zero(sch->has_op, SCX_OPI_END);
+}
+
 __printf(5, 6) bool __scx_exit(struct scx_sched *sch,
 			       enum scx_exit_kind kind, s64 exit_code,
 			       s32 exit_cpu, const char *fmt, ...)
@@ -6096,7 +6129,7 @@ static int scx_cgroup_init(struct scx_sched *sch)
 		if ((tg->scx.flags & (SCX_TG_ONLINE | SCX_TG_INITED)) != SCX_TG_ONLINE)
 			continue;
 
-		if (sch->ops.cgroup_init) {
+		if (SCX_HAS_OP(sch, cgroup_init)) {
 			struct scx_cgroup_init_args args = {
 				.weight = tg->scx.weight,
 				.bw_period_us = tg->scx.bw_period_us,
@@ -7775,9 +7808,13 @@ static bool scx_claim_exit(struct scx_sched *sch, enum scx_exit_kind kind)
 	 * later callbacks would spin on it under the rq lock. So stop calling
 	 * its callbacks. ops.exit() is still called, and so are the callbacks
 	 * that are not tested with SCX_HAS_OP().
+	 * The failure is recorded before has_op is cleared, see
+	 * scx_set_has_ops().
 	 */
-	if (kind >= SCX_EXIT_ERROR)
+	if (kind >= SCX_EXIT_ERROR) {
+		smp_store_mb(sch->failed, true);
 		bitmap_zero(sch->has_op, SCX_OPI_END);
+	}
 
 	if (kind == SCX_EXIT_PARENT) {
 		/* an ancestor is already sweeping the subtree */
@@ -8688,7 +8725,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	struct scx_sched *sch;
 	struct scx_task_iter sti;
 	struct task_struct *p;
-	int i, cpu, ret;
+	int cpu, ret;
 
 	mutex_lock(&scx_enable_mutex);
 
@@ -8793,6 +8830,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	 */
 	if (sch->is_cid_type && sch->ops_cid.init_cids) {
 		ret = SCX_CALL_OP_RET(sch, init_cids, NULL);
+		if (!ret && scx_has_failed(sch))
+			ret = -ECANCELED;
 		if (ret) {
 			ret = scx_ops_sanitize_err(sch, "init_cids", ret);
 			cpus_read_unlock();
@@ -8827,6 +8866,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	/* the cid caps and shards are live now, so ops.init() can query them */
 	if (sch->ops.init) {
 		ret = SCX_CALL_OP_RET(sch, init, NULL);
+		if (!ret && scx_has_failed(sch))
+			ret = -ECANCELED;
 		if (ret) {
 			ret = scx_ops_sanitize_err(sch, "init", ret);
 			cpus_read_unlock();
@@ -8842,9 +8883,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		goto err_disable;
 	}
 
-	for (i = SCX_OPI_CPU_HOTPLUG_BEGIN; i < SCX_OPI_CPU_HOTPLUG_END; i++)
-		if (((void (**)(void))ops)[i])
-			set_bit(i, sch->has_op);
+	scx_set_has_ops(sch, ops, SCX_OPI_CPU_HOTPLUG_BEGIN, SCX_OPI_CPU_HOTPLUG_END);
 
 	ret = check_hotplug_seq(sch, ops);
 	if (ret) {
@@ -8892,9 +8931,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	 */
 	scx_bypass(sch, true);
 
-	for (i = SCX_OPI_NORMAL_BEGIN; i < SCX_OPI_NORMAL_END; i++)
-		if (((void (**)(void))ops)[i])
-			set_bit(i, sch->has_op);
+	scx_set_has_ops(sch, ops, SCX_OPI_NORMAL_BEGIN, SCX_OPI_NORMAL_END);
 
 	scx_ops_cid_sched_updated_enable(sch);
 
