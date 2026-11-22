@@ -331,7 +331,7 @@ static bool task_dead_and_done(struct task_struct *p);
 static void scx_disable(struct scx_sched *sch, enum scx_exit_kind kind);
 
 /*
- * Return true once @sch has failed, see scx_claim_exit(). A BPF program that the
+ * Return true once @sch has failed, see scx_fail(). A BPF program that the
  * kernel cancels has not finished its work, and it returns 0 unless it called
  * bpf_throw(). Its scheduler fails, see bpf_scx_cancelled(). So a caller that
  * would take 0 from a callback for success asks here. exit_kind cannot tell:
@@ -344,8 +344,23 @@ static bool scx_has_failed(struct scx_sched *sch)
 }
 
 /*
+ * Mark @sch as failed and stop calling its callbacks. After an error the state
+ * of the BPF scheduler cannot be trusted: a cancelled program may have left a
+ * lock of the scheduler locked, and later callbacks would spin on it under the
+ * rq lock. ops.exit() is still called, and so are the callbacks that are not
+ * tested with SCX_HAS_OP().
+ * The failure is recorded before has_op is cleared, see scx_set_has_ops().
+ * Lock-free and safe to call from any context including NMI.
+ */
+static void scx_fail(struct scx_sched *sch)
+{
+	smp_store_mb(sch->failed, true);
+	bitmap_zero(sch->has_op, SCX_OPI_END);
+}
+
+/*
  * Set the has_op bits from @begin to @end - 1 for the callbacks that @ops
- * implements. scx_claim_exit() can run at the same time. It records the failure and
+ * implements. scx_fail() can run at the same time. It records the failure and
  * then clears has_op, so set the bits first and then look for the failure: at
  * least one of the two clears the bits.
  */
@@ -357,7 +372,7 @@ static void scx_set_has_ops(struct scx_sched *sch, const struct sched_ext_ops *o
 	for (i = begin; i < end; i++)
 		if (((void (**)(void))ops)[i])
 			set_bit(i, sch->has_op);
-	/* pairs with smp_store_mb() in scx_claim_exit() */
+	/* pairs with smp_store_mb() in scx_fail() */
 	smp_mb();
 	if (scx_has_failed(sch))
 		bitmap_zero(sch->has_op, SCX_OPI_END);
@@ -7802,19 +7817,9 @@ static bool scx_claim_exit(struct scx_sched *sch, enum scx_exit_kind kind)
 	if (!atomic_try_cmpxchg(&sch->exit_kind, &none, kind))
 		return false;
 
-	/*
-	 * After an error the state of the BPF scheduler cannot be trusted: a
-	 * cancelled program may have left a lock of the scheduler locked, and
-	 * later callbacks would spin on it under the rq lock. So stop calling
-	 * its callbacks. ops.exit() is still called, and so are the callbacks
-	 * that are not tested with SCX_HAS_OP().
-	 * The failure is recorded before has_op is cleared, see
-	 * scx_set_has_ops().
-	 */
-	if (kind >= SCX_EXIT_ERROR) {
-		smp_store_mb(sch->failed, true);
-		bitmap_zero(sch->has_op, SCX_OPI_END);
-	}
+	/* an exit that is not an error keeps the scheduler's callbacks */
+	if (kind >= SCX_EXIT_ERROR)
+		scx_fail(sch);
 
 	if (kind == SCX_EXIT_PARENT) {
 		/* an ancestor is already sweeping the subtree */
@@ -9492,14 +9497,15 @@ static struct bpf_struct_ops bpf_sched_ext_ops, bpf_sched_ext_ops_cid;
  * The kernel cancelled @prog, and scx_prog_sched() finds no scheduler for it.
  * A program that is in no struct_ops map, or in more than one, can run for the
  * root or for any sub-scheduler. Raise the error for the root, whose exit ends
- * the sub-schedulers too.
+ * the sub-schedulers too. They exit because their parent does, which is not an
+ * error, so also stop the callbacks of all of them, see scx_fail().
  * A program whose map is gone, or whose map has no live scheduler, is an async
  * callback that has outlived its scheduler. The root may be another scheduler
  * by now, so nobody is told.
  */
 static void scx_unknown_prog_cancelled(const struct bpf_prog *prog)
 {
-	struct scx_sched *root;
+	struct scx_sched *root, *pos;
 
 	if (bpf_prog_get_assoc_struct_ops(prog->aux, &bpf_sched_ext_ops) ||
 	    bpf_prog_get_assoc_struct_ops(prog->aux, &bpf_sched_ext_ops_cid) ||
@@ -9510,6 +9516,8 @@ static void scx_unknown_prog_cancelled(const struct bpf_prog *prog)
 		return;
 	scx_error(root, "program %s (ops.%s, id %u) was unwound and its scheduler is not known; its stderr stream says why unless it called bpf_throw()",
 		  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
+	scx_for_each_descendant_pre(pos, root)
+		scx_fail(pos);
 }
 
 /*
@@ -9522,6 +9530,9 @@ static void scx_unknown_prog_cancelled(const struct bpf_prog *prog)
  *
  * The rq lock of the callback's caller may be held here. scx_error() only
  * claims the exit and leaves the disabling to irq_work and the helper kthread.
+ * It claims nothing when the exit was claimed before, and the disable path of
+ * an exit that is not an error still calls the scheduler for each task. So
+ * stop its callbacks with scx_fail().
  */
 static void bpf_scx_cancelled(const struct bpf_prog *prog)
 {
@@ -9541,8 +9552,9 @@ static void bpf_scx_cancelled(const struct bpf_prog *prog)
 	 */
 	if (bpf_prog_assoc_struct_ops_gone(prog->aux))
 		return;
-	scx_error(sch, "program %s (ops.%s, id %u) was unwound; its stderr stream says why unless it called bpf_throw()",
-		  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
+	if (!scx_error(sch, "program %s (ops.%s, id %u) was unwound; its stderr stream says why unless it called bpf_throw()",
+		       prog->aux->name, prog->aux->attach_func_name, prog->aux->id))
+		scx_fail(sch);
 }
 
 static s32 sched_ext_ops__select_cpu(struct task_struct *p, s32 prev_cpu, u64 wake_flags) { return -EINVAL; }
