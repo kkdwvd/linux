@@ -421,6 +421,8 @@ struct bpf_reference_state {
  * interpreter runs has. Every copy of a state copies them, like the stack.
  */
 #define BPF_MAX_REF_SLOTS	(MAX_BPF_STACK / BPF_REG_SIZE)
+/* a bit per slot, see struct bpf_pad_frame */
+static_assert(BPF_MAX_REF_SLOTS <= BITS_PER_LONG_LONG);
 
 struct bpf_retval_range {
 	s32 minval;
@@ -544,19 +546,24 @@ enum bpf_stuck_by {
 
 /*
  * The limits of a landing pad. BPF_PAD_MAX_INSNS: a release is two insns per argument, a test, the
- * call, and one more insn for a pointer that is in a slot of a coroutine frame. The 8 are two insns
- * that save the value, three that tell the struct_ops, two that load the value, and 'r2 = 0'.
- * emit_pad() adds the insn that leaves the frame. In the main program it adds three more: the call
- * of the exception callback, its unwind_goto and its cancel_goto. They fit in
- * BPF_PAD_MAX_INSNS + 2 because the main program returns one register: its pad saves and loads
- * one value, and has no 'r2 = 0'.
+ * call, and for a pointer that is in a slot of a coroutine frame a load and a test for each frame
+ * on the way. The 8 are two insns that save the value, three that tell the struct_ops, two that
+ * load the value, and 'r2 = 0'. emit_pad() adds the insn that leaves the frame. In the main program
+ * it adds three more: the call of the exception callback, its unwind_goto and its cancel_goto. They
+ * fit in BPF_PAD_MAX_INSNS + 2 because the main program returns one register: its pad saves and
+ * loads one value, and has no 'r2 = 0'.
  */
 #define BPF_PAD_MAX_SECTIONS	8
 #define BPF_PAD_MAX_ENTS	8
 #define BPF_PAD_MAX_ARGS	2
-#define BPF_PAD_MAX_INSNS	(BPF_PAD_MAX_ENTS * (2 * BPF_PAD_MAX_ARGS + 3) + \
+/* a pointer is at most that many coroutine frames away from a register or a stack slot */
+#define BPF_PAD_MAX_HOPS	3
+#define BPF_PAD_MAX_INSNS	(BPF_PAD_MAX_ENTS * (2 * BPF_PAD_MAX_ARGS + 3 +		\
+						     2 * BPF_PAD_MAX_HOPS) +		\
 				 BPF_PAD_NR_SECTIONS * BPF_PAD_MAX_SECTIONS + 8)
 #define BPF_PAD_MAX_CANDS	6
+/* The frames whose zero slots a plan follows from state to state, see struct bpf_pad_frame */
+#define BPF_PAD_MAX_FRAMES	8
 /*
  * The most insns that keep hidden slots up to date at one call: nine for each of at most
  * BPF_PAD_MAX_ENTS slots, five that compare and clear it and four that find a free one. Three per
@@ -578,20 +585,38 @@ struct bpf_pad_place {
 	bool maybe_null:1;	/* a state that holds the resource has not tested the pointer yet */
 	bool null:1;		/* it is 0 in all states that do not hold the resource */
 	/*
-	 * The pointer is in a slot of a coroutine frame, 'frame_off' bytes from where the pointer
-	 * at (loc, at) points, see find_frame_cands() in pads.c. 'delta' is about the pointer in
-	 * the slot.
+	 * The pointer is in a slot of a coroutine frame, like in a slot of the stack: what is at
+	 * (loc, at) points to the frame, and the slot is 'hop[0]' bytes from where it points.
+	 * With more hops that slot points to a frame in turn, and so on: 'hop[i]' bytes from where
+	 * the pointer before it points, see find_frame_cands() in pads.c. 'delta' is about
+	 * what the last slot has. 0: the pointer is at (loc, at).
 	 */
-	bool in_frame:1;
+	u8 hops:2;
 	s16 at;			/* number of the register | offset from R10 | index in used_maps */
 	s32 delta;		/* the location has the pointer plus 'delta' */
-	s16 frame_off;
+	s16 hop[BPF_PAD_MAX_HOPS];
 };
+
+/* 'hops' has two bits */
+static_assert(BPF_PAD_MAX_HOPS <= 3);
 
 /* The registers and the stack slots of a frame that are 0 */
 struct bpf_pad_nulls {
 	u16 regs;
 	DECLARE_BITMAP(slots, MAX_BPF_STACK_SLOTS);
+};
+
+/*
+ * The slots of a coroutine frame that are 0, for a frame that a location of the function leads to:
+ * 'at' is where the pointer to the frame is, a register, a stack slot, or a slot of another
+ * such frame, and what is there is 'at.delta' more than the address of the frame. Bit k of
+ * 'zero': in every state so far slot k of the frame was 0, or the way to the frame ended in a 0
+ * before it got there, which a landing pad tests for on its way. A plan has one for each such
+ * way that a state came with, see visit_frames() in pads.c.
+ */
+struct bpf_pad_frame {
+	struct bpf_pad_place at;
+	u64 zero;
 };
 
 /* One release of a landing pad: a resource of the frame, the call and where its arguments are */
@@ -650,6 +675,9 @@ struct bpf_pad_plan {
 	/* before[i]: bits of the entries that entry i must stand before, see put_before() */
 	u8 before[BPF_PAD_MAX_ENTS];
 	struct bpf_pad_nulls nulls;	/* in all states so far */
+	/* .. and what is 0 in the coroutine frames that the locations lead to */
+	struct bpf_pad_frame *frames;
+	u8 nr_frames;
 	/* the subprogs that came back to the call in the way of 'kind', in ascending order */
 	u32 *callee;
 	u32 nr_callees;
