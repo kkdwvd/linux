@@ -16,6 +16,8 @@ enum coro_park_op {
 	OP_CALL_TWO,	/* that call, with a second argument */
 	OP_PARK_NESTED,	/* one whose continuation calls another continuation, in slot 0 */
 	OP_SPIN,	/* resume the frame of slot 0 until the time of may_goto is up */
+	OP_PARK_STUCK,	/* one for a syscall program whose continuation never ends, in slot 1 */
+	OP_TICK,	/* count the run, and whether that continuation is in its loop */
 };
 
 /* What the syscall program that parks does in a run, see progs/coro_park_sys.c */
