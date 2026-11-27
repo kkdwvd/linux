@@ -410,8 +410,11 @@ static int __init bpf_memcg_ops_register(void)
 {
 	/*
 	 * register_bpf_struct_ops() is a no-op without struct_ops support, so
-	 * this needs no guard of its own.
+	 * this needs no guard of its own for that. A struct_ops attached to a
+	 * cgroup needs cgroup BPF, without which the registration is refused.
 	 */
+	if (!IS_ENABLED(CONFIG_CGROUP_BPF))
+		return 0;
 	return register_bpf_struct_ops(&bpf_memcg_ops_desc, bpf_memcg_ops);
 }
 
@@ -435,7 +438,7 @@ static int __init bpf_memcontrol_init(void)
 
 	err = bpf_memcg_ops_register();
 	if (err)
-		pr_warn("error while registering bpf_memcg_ops: %d", err);
+		pr_warn("error while registering bpf_memcg_ops: %d\n", err);
 
 	return err;
 }
