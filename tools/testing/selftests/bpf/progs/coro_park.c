@@ -779,6 +779,41 @@ static __always_inline int spin(void)
 	return XDP_PASS;
 }
 
+__u64 stuck_spun, ticks, ticks_in_loop;
+int stuck;
+
+/*
+ * A continuation that never yields: only its time slice ends it, when the kernel unwinds it, and
+ * its caller with it.
+ */
+static __noinline __used void resume_stuck(void *frame)
+{
+	bpf_coro_frame_free(frame);
+	stuck = 1;
+	while (can_loop)
+		stuck_spun++;
+}
+
+static __always_inline int park_stuck(void)
+{
+	__u64 *f = bpf_coro_frame_alloc(16, NULL);
+
+	if (!f)
+		return XDP_ABORTED;
+	f[0] = (__u64)resume_stuck;
+	f[1] = (__u64)destroy_plain;
+	return keep_sys(bpf_coro_park_syscall(f), 1) ? XDP_ABORTED : XDP_PASS;
+}
+
+/* A run of the program while that continuation may be in its loop on this CPU */
+static __always_inline int tick(void)
+{
+	ticks++;
+	if (stuck)
+		ticks_in_loop++;
+	return XDP_PASS;
+}
+
 /* What the program that parks does in this run */
 int op;
 
@@ -823,6 +858,10 @@ int owner(struct xdp_md *ctx)
 		return park_nested();
 	case OP_SPIN:
 		return spin();
+	case OP_PARK_STUCK:
+		return park_stuck();
+	case OP_TICK:
+		return tick();
 	}
 	return XDP_ABORTED;
 }
