@@ -4195,7 +4195,8 @@ u64 bpf_check_timed_may_goto(struct bpf_timed_may_goto *p)
  * invocation of its own too, but it can interrupt an invocation of the prog on this cpu, or go on
  * next to one that is preempted. So its caller sets count and timestamp, and puts the old ones
  * back at the end. Not when another invocation has set them in the meantime: they are for that
- * one now.
+ * one now. The main prog of a prog that has async callbacks does the same in its insns, since it
+ * can interrupt one of them, see bpf_do_misc_fixups().
  * The caller has disabled migration.
  */
 void bpf_timed_may_goto_save(const struct bpf_prog *prog, struct bpf_timed_may_goto *saved)
