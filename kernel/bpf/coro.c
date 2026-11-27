@@ -1159,6 +1159,41 @@ left:
 }
 
 /**
+ * bpf_coro_run_task - resume a kept frame in a task
+ * @prog: the program of the frame, which the caller holds, one that does not sleep
+ * @frame: the frame, which the kernel kept in its host, see __coro_defer
+ *
+ * bpf_coro_run_bh() for a keeper whose host has its kept frames resumed in a task, see
+ * bpf_coro_register_host_type(): a kernel thread, or a task in the kernel on its own behalf,
+ * with interrupts on and nothing held that the program could not have. The call is in a read
+ * section of RCU with migration off, as a trampoline would run the program, and is an
+ * invocation of its own for the time slice of loops. The continuation was verified for the
+ * context of its host's type of program and no other, so a keeper resumes here only the
+ * frames of such a host, in the tasks that it was made for, and never inside the call that
+ * kept the frame.
+ *
+ * Returns true when the continuation did not return, as bpf_coro_run() does, and also where
+ * it was not resumed at all: from interrupt context or with interrupts off, which it warns
+ * of. The keeper ends what the frame held then, as it does after an unwinding.
+ */
+bool bpf_coro_run_task(const struct bpf_prog *prog, void *frame)
+{
+	struct task_struct *runner;
+	bool unwound;
+
+	if (WARN_ON_ONCE(!in_task() || irqs_disabled()))
+		return true;
+	rcu_read_lock_dont_migrate();
+	runner = this_cpu_cmpxchg(bpf_coro_runners.task[0], NULL, current);
+	WARN_ONCE(runner == current, "bpf_coro_run_task() inside a BPF program\n");
+	unwound = bpf_coro_run_bh(prog, frame);
+	if (!runner)
+		this_cpu_write(bpf_coro_runners.task[0], NULL);
+	rcu_read_unlock_migrate();
+	return unwound;
+}
+
+/**
  * bpf_coro_defer_resume - the function that the kernel resumes of a program's deferred frames
  * @prog: the program, loaded
  *
