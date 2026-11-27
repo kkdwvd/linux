@@ -368,7 +368,8 @@ int blk_queue_enter(struct request_queue *q, blk_mq_req_flags_t flags)
 			return -ENODEV;
 	}
 
-	rwsem_acquire_read(&q->q_lockdep_map, 0, 0, _RET_IP_);
+	/* An entry that would not have waited waits for no freeze: a trylock to lockdep. */
+	rwsem_acquire_read(&q->q_lockdep_map, 0, !!(flags & BLK_MQ_REQ_NOWAIT), _RET_IP_);
 	rwsem_release(&q->q_lockdep_map, _RET_IP_);
 	return 0;
 }
