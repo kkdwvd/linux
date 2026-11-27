@@ -15440,12 +15440,14 @@ static bool is_kfunc_arg_coro_suspend(const struct btf *btf, const struct btf_pa
 
 /*
  * A __coro_defer parameter is a __coro_suspend frame that the kernel keeps where it is, in the
- * host that the program got with it, and resumes on a receive path: with bottom halves off
- * and a network context, whatever code suspends it. Its continuation is verified as code
- * that such a context runs, an XDP program's. The host is in a slot of the frame, also where
- * it is an argument of the program, which is the kernel's for good once the frame is: the
- * continuation gives it up. The frame holds no other reference, so that the kernel can end
- * it and take its host back without a call of the program, see push_coro_suspend().
+ * host that the program got with it, and resumes where the host's subsystem resumes such
+ * frames, whatever code suspends it: on a receive path, with bottom halves off and a network
+ * context, for the hosts of packets and NAPIs. Its continuation is verified as code of the
+ * type of program that the host was registered with, see bpf_coro_register_host_type(): the
+ * suspension decides the context of what follows it. The host is in a slot of the frame, also
+ * where it is an argument of the program, which is the kernel's for good once the frame is:
+ * the continuation gives it up. The frame holds no other reference, so that the kernel can
+ * end it and take its host back without a call of the program, see push_coro_suspend().
  */
 static bool is_kfunc_arg_coro_defer(const struct btf *btf, const struct btf_param *arg)
 {
@@ -17909,6 +17911,21 @@ static bool coro_slot_reg_survives(struct bpf_verifier_env *env, const struct bp
 }
 
 /*
+ * The type of program whose context the kernel resumes the deferred @frame in: that of its
+ * host, which the kfunc that gave the frame out says, see bpf_coro_register_host_type(). A
+ * deferred frame is one in a host, and a reference keeps the insn that acquired it.
+ */
+static enum bpf_prog_type coro_kept_type(struct bpf_verifier_env *env,
+					 const struct bpf_reference_state *frame)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[frame->insn_idx];
+
+	if (frame->type != REF_TYPE_HOSTED || !bpf_pseudo_kfunc_call(insn) || insn->off)
+		return BPF_PROG_TYPE_UNSPEC;
+	return bpf_coro_host_kept(insn->imm);
+}
+
+/*
  * Verify subprog 'subprog' as the continuation of the suspended 'frame'. @destroy: it is in the
  * second slot.
  */
@@ -17988,11 +18005,15 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 	callee->coro_suspend_site = insn_idx + 1;
 	/*
 	 * A kfunc that keeps the frame resumes it in a context of the type of program that
-	 * could call the kfunc: the type of the code that suspends, see bpf_coro_run().
+	 * could call the kfunc: the type of the code that suspends, see bpf_coro_run(). Or the
+	 * kernel resumes it where its host is kept, whatever the code that defers is: in the
+	 * context of the type that the host has, see __coro_defer.
 	 */
-	/* Or a receive path does, whatever the code that defers is: see __coro_defer. */
-	if (defer)
-		type = BPF_PROG_TYPE_XDP;
+	if (defer) {
+		type = coro_kept_type(env, frame);
+		if (verifier_bug_if(!type, env, "deferred coro_frame of a host with no type"))
+			return -EFAULT;
+	}
 	type = type ?: state_prog_type(env, cur);
 	callee->coro_prog_type = type == resolve_prog_type(env->prog) ? 0 : type;
 	callee->coro_destroy = parked && destroy;
