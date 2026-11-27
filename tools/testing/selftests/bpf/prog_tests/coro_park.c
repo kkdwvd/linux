@@ -860,6 +860,84 @@ out:
 	sched_setaffinity(0, sizeof(old), &old);
 }
 
+struct stuck_call {
+	struct coro_park *skel;
+	__u64 ns;	/* how long the call of the continuation took */
+	int done;
+};
+
+static __u64 now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static void *stuck_thread(void *arg)
+{
+	struct stuck_call *call = arg;
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	__u64 start = now_ns();
+
+	/* the kernel unwinds the continuation when its time is up, and this program with it */
+	bpf_prog_test_run_opts(bpf_program__fd(call->skel->progs.resume_syscall), &opts);
+	call->ns = now_ns() - start;
+	WRITE_ONCE(call->done, 1);
+	return NULL;
+}
+
+/*
+ * A continuation that never yields is ended when its time is up, also while the program that
+ * parked it runs again and again on its CPU, on top of it. A syscall program calls it in a task.
+ * The program that parked it, which runs in softirq for each packet when it is attached, runs
+ * here in another task on the same CPU, which preempts that one every 10 ms: each of these runs
+ * is an invocation of the program that finds the continuation in its loop, and must not start the
+ * continuation's time over. They go on for up to 2 s, eight times the slice.
+ */
+static void test_slice_interrupted(void)
+{
+	struct stuck_call call = {};
+	struct coro_park *skel;
+	cpu_set_t old, one;
+	pthread_t thread;
+	__u64 start;
+
+	if (!ASSERT_OK(sched_getaffinity(0, sizeof(old), &old), "sched_getaffinity"))
+		return;
+	CPU_ZERO(&one);
+	CPU_SET(sched_getcpu(), &one);
+	if (!ASSERT_OK(sched_setaffinity(0, sizeof(one), &one), "sched_setaffinity"))
+		return;
+	skel = load();
+	if (!skel)
+		goto out;
+	if (run_op(skel, OP_PARK_STUCK, XDP_PASS))
+		goto out;
+	call.skel = skel;
+	if (!ASSERT_OK(pthread_create(&thread, NULL, stuck_thread, &call), "pthread_create"))
+		goto out;
+	start = now_ns();
+	while (!READ_ONCE(skel->bss->stuck) && !READ_ONCE(call.done) &&
+	       now_ns() - start < 1000000000ULL)
+		usleep(1000);
+	start = now_ns();
+	while (!READ_ONCE(call.done) && now_ns() - start < 2000000000ULL) {
+		usleep(10000);
+		if (run_op(skel, OP_TICK, XDP_PASS))
+			break;
+	}
+	pthread_join(thread, NULL);
+	ASSERT_EQ(skel->bss->stuck, 1, "the continuation was in its loop");
+	ASSERT_GE(skel->bss->ticks_in_loop, 5, "runs on top of the continuation");
+	ASSERT_GT(skel->bss->stuck_spun, 0, "the continuation spun");
+	/* the slice is 250 ms; the runs alone took 2 s if nothing ended the continuation */
+	ASSERT_LT(call.ns, 1000000000ULL, "the continuation was ended when its time was up");
+out:
+	coro_park__destroy(skel);
+	sched_setaffinity(0, sizeof(old), &old);
+}
+
 void test_coro_park(void)
 {
 	if (test__start_subtest("time_slice"))
@@ -870,6 +948,8 @@ void test_coro_park(void)
 		test_slice_nested();
 	if (test__start_subtest("slice_unwound"))
 		test_slice_unwound();
+	if (test__start_subtest("slice_interrupted"))
+		test_slice_interrupted();
 	if (test__start_subtest("owner_grace"))
 		test_owner_grace();
 	if (test__start_subtest("sleepable"))
