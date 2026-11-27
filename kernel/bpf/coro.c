@@ -17,6 +17,8 @@
 #include <linux/rcupdate.h>
 #include <linux/rcupdate_trace.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <net/xdp.h>
 
@@ -696,6 +698,161 @@ bool bpf_coro_host_bare(u32 kfunc)
 		if (bpf_coro_hosts[i].kfunc == kfunc)
 			return bpf_coro_hosts[i].bare;
 	return false;
+}
+
+/*
+ * Reserves.
+ *
+ * A host that cannot have its frame allocated when the program asks for one, because the
+ * request is what frees memory, lends the slots of a reserve: a fixed number of slots of one
+ * size, allocated at once by the task that sets the host up, and never grown. A slot holds
+ * what the host's subsystem keeps of the request, the frame's header and the frame. The
+ * subsystem's kfunc makes the frame there with bpf_coro_frame_in(), and is registered with
+ * what a slot has room for, so a program whose frame does not fit fails to load: nothing
+ * falls back to another allocator. Taking a slot never allocates. A reserve with no slot free
+ * has none to give, and the subsystem's kfunc gives no frame then: the request goes on
+ * without one.
+ *
+ * Each CPU keeps up to BPF_CORO_RESERVE_CACHE slots, which it refills from the reserve's
+ * shared stack and gives back to it, half of them at a time, under a lock. So up to that many
+ * slots of each CPU may be in its cache while another CPU finds none: the subsystem sizes the
+ * reserve for what is in use at once and the caches.
+ */
+#define BPF_CORO_RESERVE_CACHE	16
+
+struct bpf_coro_reserve_cache {
+	u32 nr;
+	void *slots[BPF_CORO_RESERVE_CACHE];
+};
+
+struct bpf_coro_reserve {
+	struct bpf_coro_reserve_cache __percpu *cache;
+	raw_spinlock_t lock;
+	/* the shared stack: free[0..nr_free) */
+	u32 nr_free;
+	void **free;
+	/* nr slots of size bytes */
+	void *mem;
+	u32 nr, size;
+};
+
+/**
+ * bpf_coro_reserve_free - free a reserve whose slots are all back
+ * @r: the reserve, or NULL
+ *
+ * Process context.
+ */
+void bpf_coro_reserve_free(struct bpf_coro_reserve *r)
+{
+	if (!r)
+		return;
+	free_percpu(r->cache);
+	kvfree(r->free);
+	kvfree(r->mem);
+	kfree(r);
+}
+
+/**
+ * bpf_coro_reserve_new - a reserve of slots
+ * @nr: how many slots
+ * @size: how large each is, a multiple of 8 bytes
+ *
+ * Process context: the calling task pays for the memory, which is charged to its memory
+ * cgroup. Returns the reserve, or NULL.
+ */
+struct bpf_coro_reserve *bpf_coro_reserve_new(u32 nr, u32 size)
+{
+	struct bpf_coro_reserve *r;
+	u32 i;
+
+	if (!nr || !size || size % sizeof(u64))
+		return NULL;
+	r = kzalloc(sizeof(*r), GFP_KERNEL_ACCOUNT);
+	if (!r)
+		return NULL;
+	raw_spin_lock_init(&r->lock);
+	r->cache = alloc_percpu_gfp(struct bpf_coro_reserve_cache, GFP_KERNEL_ACCOUNT);
+	r->free = kvmalloc_array(nr, sizeof(*r->free), GFP_KERNEL_ACCOUNT);
+	r->mem = kvmalloc_array(nr, size, GFP_KERNEL_ACCOUNT);
+	if (!r->cache || !r->free || !r->mem) {
+		bpf_coro_reserve_free(r);
+		return NULL;
+	}
+	for (i = 0; i < nr; i++)
+		r->free[i] = r->mem + (size_t)i * size;
+	r->nr_free = nr;
+	r->nr = nr;
+	r->size = size;
+	return r;
+}
+
+/**
+ * bpf_coro_reserve_owns - whether memory is a slot of a reserve
+ * @r: the reserve
+ * @p: the memory
+ *
+ * For a kfunc that finds its slot where it may find something else.
+ */
+bool bpf_coro_reserve_owns(const struct bpf_coro_reserve *r, const void *p)
+{
+	unsigned long off = (unsigned long)p - (unsigned long)r->mem;
+
+	return off < (unsigned long)r->nr * r->size && !(off % r->size);
+}
+
+/**
+ * bpf_coro_reserve_take - a free slot of a reserve
+ * @r: the reserve
+ *
+ * Any context. Never allocates. Returns the slot, or NULL where the reserve has none free.
+ */
+void *bpf_coro_reserve_take(struct bpf_coro_reserve *r)
+{
+	struct bpf_coro_reserve_cache *c;
+	unsigned long flags;
+	void *slot = NULL;
+	u32 n;
+
+	local_irq_save(flags);
+	c = this_cpu_ptr(r->cache);
+	if (unlikely(!c->nr)) {
+		raw_spin_lock(&r->lock);
+		n = min(r->nr_free, BPF_CORO_RESERVE_CACHE / 2);
+		r->nr_free -= n;
+		memcpy(c->slots, &r->free[r->nr_free], n * sizeof(*c->slots));
+		raw_spin_unlock(&r->lock);
+		c->nr = n;
+	}
+	if (likely(c->nr))
+		slot = c->slots[--c->nr];
+	local_irq_restore(flags);
+	return slot;
+}
+
+/**
+ * bpf_coro_reserve_put - give a slot back to its reserve
+ * @r: the reserve
+ * @slot: the slot, one that bpf_coro_reserve_take() gave
+ *
+ * Any context.
+ */
+void bpf_coro_reserve_put(struct bpf_coro_reserve *r, void *slot)
+{
+	struct bpf_coro_reserve_cache *c;
+	unsigned long flags;
+	u32 n = BPF_CORO_RESERVE_CACHE / 2;
+
+	local_irq_save(flags);
+	c = this_cpu_ptr(r->cache);
+	if (unlikely(c->nr == BPF_CORO_RESERVE_CACHE)) {
+		c->nr -= n;
+		raw_spin_lock(&r->lock);
+		memcpy(&r->free[r->nr_free], &c->slots[c->nr], n * sizeof(*c->slots));
+		r->nr_free += n;
+		raw_spin_unlock(&r->lock);
+	}
+	c->slots[c->nr++] = slot;
+	local_irq_restore(flags);
 }
 
 /**
