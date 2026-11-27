@@ -11577,7 +11577,7 @@ static bool in_callback_frames(struct bpf_verifier_env *env)
  * any is live, except a bpf_iter_num, whose state lives entirely on the stack
  * and whose next and destroy touch nothing else.
  */
-static int check_park_stack_objects(struct bpf_verifier_env *env, int insn_idx)
+static int check_park_stack_objects(struct bpf_verifier_env *env, int insn_idx, const char *park)
 {
 	struct bpf_verifier_state *vstate = env->cur_state;
 	int i, spi;
@@ -11594,8 +11594,8 @@ static int check_park_stack_objects(struct bpf_verifier_env *env, int insn_idx)
 				/* Report the slot the program named, not the second half. */
 				if (!st->dynptr.first_slot)
 					continue;
-				verbose(env, "bpf_task_park() with a live dynptr at frame %d fp%d\n",
-					i, -(spi + 1) * BPF_REG_SIZE);
+				verbose(env, "%s() with a live dynptr at frame %d fp%d\n",
+					park, i, -(spi + 1) * BPF_REG_SIZE);
 				break;
 			case STACK_ITER:
 				if (!st->id)
@@ -11603,8 +11603,8 @@ static int check_park_stack_objects(struct bpf_verifier_env *env, int insn_idx)
 				if (st->iter.btf == btf_vmlinux &&
 				    !strcmp(iter_type_str(st->iter.btf, st->iter.btf_id), "num"))
 					continue;
-				verbose(env, "bpf_task_park() with a live %s iterator at frame %d fp%d\n",
-					iter_type_str(st->iter.btf, st->iter.btf_id), i,
+				verbose(env, "%s() with a live %s iterator at frame %d fp%d\n",
+					park, iter_type_str(st->iter.btf, st->iter.btf_id), i,
 					-(spi + 1) * BPF_REG_SIZE);
 				break;
 			default:
@@ -11692,7 +11692,7 @@ static bool ref_survives_park(struct bpf_verifier_env *env, struct bpf_reference
  * states are references too, but a sleepable kfunc is refused under them
  * before it gets here.
  */
-static int check_park_references(struct bpf_verifier_env *env, int insn_idx)
+static int check_park_references(struct bpf_verifier_env *env, int insn_idx, const char *park)
 {
 	struct bpf_verifier_state *vstate = env->cur_state;
 	const char *name;
@@ -11704,11 +11704,11 @@ static int check_park_references(struct bpf_verifier_env *env, int insn_idx)
 		if (ref->type != REF_TYPE_PTR || ref_survives_park(env, ref, &name))
 			continue;
 		if (name)
-			verbose(env, "bpf_task_park() with a reference from %s() acquired at insn %d\n",
-				name, ref->insn_idx);
+			verbose(env, "%s() with a reference from %s() acquired at insn %d\n",
+				park, name, ref->insn_idx);
 		else
-			verbose(env, "bpf_task_park() with a reference acquired at insn %d\n",
-				ref->insn_idx);
+			verbose(env, "%s() with a reference acquired at insn %d\n",
+				park, ref->insn_idx);
 		bpf_diag_res(env, insn_idx, "reference held across bpf_task_park()",
 			     "A reference may be held across the sleep in bpf_task_park() only when it is known to keep its object on its own: a task, a cgroup, a cpumask, an object the program allocated or a kptr taken out of a map. Others may stand for memory the sleep lets go, or for a section that may not be held that long.",
 			     "Release the reference before calling bpf_task_park().");
@@ -12776,10 +12776,10 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 						"Call the function from the main program, from the body of a BPF kthread, or from a function either calls directly, not from any other callback.");
 				return -EINVAL;
 			}
-			err = check_park_stack_objects(env, *insn_idx);
+			err = check_park_stack_objects(env, *insn_idx, "bpf_task_park");
 			if (err)
 				return err;
-			err = check_park_references(env, *insn_idx);
+			err = check_park_references(env, *insn_idx, "bpf_task_park");
 			if (err)
 				return err;
 		}
@@ -15061,6 +15061,7 @@ enum special_kfunc_type {
 	KF_bpf_arena_free_pages,
 	KF_bpf_session_is_return,
 	KF_bpf_task_park,
+	KF_bpf_sys_call,
 };
 
 BTF_ID_LIST(special_kfunc_list)
@@ -15171,6 +15172,11 @@ BTF_ID(func, bpf_session_is_return)
 BTF_ID_UNUSED
 #endif
 BTF_ID(func, bpf_task_park)
+#if defined(CONFIG_X86_64) && !defined(CONFIG_UML)
+BTF_ID(func, bpf_sys_call)
+#else
+BTF_ID_UNUSED
+#endif
 
 static bool is_bpf_cast_to_kern_ctx_kfunc(const struct bpf_call_arg_meta *meta)
 {
@@ -15187,15 +15193,21 @@ static bool is_bpf_iter_css_task_new_kfunc(const struct bpf_call_arg_meta *meta)
 	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_iter_css_task_new]);
 }
 
+/*
+ * The kfuncs that are a park for the verifier: bpf_task_park(), and
+ * bpf_sys_call(), which leaves the program's read section for the time of a
+ * system call as the park does for its sleep.
+ */
 static bool is_bpf_task_park_kfunc(u32 btf_id)
 {
-	return btf_id == special_kfunc_list[KF_bpf_task_park];
+	return btf_id == special_kfunc_list[KF_bpf_task_park] ||
+	       btf_id == special_kfunc_list[KF_bpf_sys_call];
 }
 
 /* The kfuncs that sleep or wait with migration enabled. */
 static bool is_migrating_kfunc(u32 btf_id)
 {
-	return btf_id == special_kfunc_list[KF_bpf_task_park] ||
+	return is_bpf_task_park_kfunc(btf_id) ||
 	       btf_id == special_kfunc_list[KF_bpf_kthread_create] ||
 	       btf_id == special_kfunc_list[KF_bpf_kthread_stop] ||
 	       btf_id == special_kfunc_list[KF_bpf_kthread_bind] ||
@@ -15321,7 +15333,7 @@ bool bpf_is_kfunc_pkt_changing(struct bpf_call_arg_meta *meta)
 
 bool bpf_is_task_park_kfunc(struct bpf_call_arg_meta *meta)
 {
-	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_task_park]);
+	return is_kfunc(meta) && is_bpf_task_park_kfunc(meta->func_id);
 }
 
 static u32 kfunc_abi_slots(const struct btf_func_model *fm)
@@ -17185,15 +17197,16 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 
 	if (is_bpf_task_park_kfunc(meta.func_id)) {
 		if (in_callback_frames(env)) {
-			verbose(env, "bpf_task_park() is not allowed in a callback\n");
-			bpf_diag_policy(env, insn_idx, "kfunc bpf_task_park", "the call is in a callback",
-					"Call bpf_task_park() from the main program, from the body of a BPF kthread, or from a function either calls directly, not from any other callback.");
+			verbose(env, "%s() is not allowed in a callback\n", func_name);
+			operation = bpf_diag_fmt(env, "kfunc %s", func_name);
+			bpf_diag_policy(env, insn_idx, operation, "the call is in a callback",
+					"Call the kfunc from the main program, from the body of a BPF kthread, or from a function either calls directly, not from any other callback.");
 			return -EINVAL;
 		}
-		err = check_park_stack_objects(env, insn_idx);
+		err = check_park_stack_objects(env, insn_idx, func_name);
 		if (err)
 			return err;
-		err = check_park_references(env, insn_idx);
+		err = check_park_references(env, insn_idx, func_name);
 		if (err)
 			return err;
 		invalidate_regs_across_park(env);
