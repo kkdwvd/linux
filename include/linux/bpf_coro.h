@@ -34,6 +34,7 @@
 #include <linux/types.h>
 #include <uapi/linux/bpf.h>
 
+struct bpf_coro_reserve;
 struct bpf_prog;
 struct bpf_prog_aux;
 
@@ -51,6 +52,11 @@ int bpf_coro_host_room(u32 kfunc);
 bool bpf_coro_host_bare(u32 kfunc);
 enum bpf_prog_type bpf_coro_host_kept(u32 kfunc);
 void *bpf_coro_frame_in(void *mem, const struct bpf_prog_aux *aux);
+struct bpf_coro_reserve *bpf_coro_reserve_new(u32 nr, u32 size);
+void bpf_coro_reserve_free(struct bpf_coro_reserve *r);
+void *bpf_coro_reserve_take(struct bpf_coro_reserve *r);
+void bpf_coro_reserve_put(struct bpf_coro_reserve *r, void *slot);
+bool bpf_coro_reserve_owns(const struct bpf_coro_reserve *r, const void *p);
 int bpf_coro_frames_init(struct bpf_prog *prog);
 void bpf_coro_frames_stop(struct bpf_prog *prog);
 void bpf_coro_frames_free(struct bpf_prog *prog);
