@@ -32,6 +32,7 @@
 #define _LINUX_BPF_CORO_H
 
 #include <linux/types.h>
+#include <uapi/linux/bpf.h>
 
 struct bpf_prog;
 struct bpf_prog_aux;
@@ -43,10 +44,12 @@ struct bpf_prog_aux;
 void bpf_coro_frame_free(void *frame);
 u64 bpf_coro_frame_size(struct bpf_prog_aux *aux, u64 size);
 void bpf_coro_frames_hosted(struct bpf_prog_aux *aux);
+int bpf_coro_register_host_type(u32 kfunc, u32 room, bool bare, enum bpf_prog_type kept);
 int bpf_coro_register_host(u32 kfunc, u32 room);
 int bpf_coro_register_bare_host(u32 kfunc, u32 room);
 int bpf_coro_host_room(u32 kfunc);
 bool bpf_coro_host_bare(u32 kfunc);
+enum bpf_prog_type bpf_coro_host_kept(u32 kfunc);
 void *bpf_coro_frame_in(void *mem, const struct bpf_prog_aux *aux);
 int bpf_coro_frames_init(struct bpf_prog *prog);
 void bpf_coro_frames_stop(struct bpf_prog *prog);
