@@ -594,31 +594,56 @@ u64 bpf_coro_frame_size(struct bpf_prog_aux *aux, u64 size)
 	return class << 32 | size;
 }
 
-/* The kfuncs that give out a frame in their host, and the largest frame that such a host has */
+/*
+ * The kfuncs that give out a frame in their host: the largest frame that such a host has, and
+ * the type of program whose context the keepers of its frames resume them in
+ */
 static struct {
 	u32 kfunc;
 	u32 room;
 	bool bare;	/* no header in front of the frame, see bpf_coro_register_bare_host() */
-} bpf_coro_hosts[4];
+	enum bpf_prog_type kept;
+} bpf_coro_hosts[16];
 static u32 bpf_coro_nr_hosts;
+
+/**
+ * bpf_coro_register_host_type - register a kfunc that gives out coroutine frames in a host
+ * @kfunc: the BTF id of the kfunc, one of vmlinux
+ * @room: the largest frame that a host of its kind can lend, behind the header if it has one
+ * @bare: the frame has no header, see bpf_coro_register_bare_host()
+ * @kept: the type of program whose context the kernel resumes the host's frames in, where a
+ *	kfunc with a __coro_defer or __coro_offer argument keeps one
+ *
+ * The kfunc is KF_ACQUIRE | KF_RET_NULL and returns void *. It takes the size of the frame
+ * as a constant first, which the verifier checks against @room, and the host in an argument
+ * with the suffix __coro_host. It gets the frame from bpf_coro_frame_in(). The keepers of the
+ * host's subsystem resume a kept frame where the kfuncs of @kept are valid, and the verifier
+ * verifies its continuation as code of such a program, whatever code suspended it: the
+ * suspension decides the context of what follows it. While the kernel boots, from an
+ * initcall.
+ */
+int __init bpf_coro_register_host_type(u32 kfunc, u32 room, bool bare, enum bpf_prog_type kept)
+{
+	if (bpf_coro_nr_hosts == ARRAY_SIZE(bpf_coro_hosts))
+		return -ENOSPC;
+	bpf_coro_hosts[bpf_coro_nr_hosts].kfunc = kfunc;
+	bpf_coro_hosts[bpf_coro_nr_hosts].room = round_down(room, sizeof(u64));
+	bpf_coro_hosts[bpf_coro_nr_hosts].bare = bare;
+	bpf_coro_hosts[bpf_coro_nr_hosts++].kept = kept;
+	return 0;
+}
 
 /**
  * bpf_coro_register_host - register a kfunc that gives out coroutine frames in a host
  * @kfunc: the BTF id of the kfunc, one of vmlinux
  * @room: the largest frame that a host of its kind can lend, behind the header
  *
- * The kfunc is KF_ACQUIRE | KF_RET_NULL and returns void *. It takes the size of the frame
- * as a constant first, which the verifier checks against @room, and the host in an argument
- * with the suffix __coro_host. It gets the frame from bpf_coro_frame_in(). While the kernel
- * boots, from an initcall.
+ * bpf_coro_register_host_type() for a host whose kept frames the kernel resumes on a receive
+ * path: with bottom halves off and a network context, as an XDP program runs.
  */
 int __init bpf_coro_register_host(u32 kfunc, u32 room)
 {
-	if (bpf_coro_nr_hosts == ARRAY_SIZE(bpf_coro_hosts))
-		return -ENOSPC;
-	bpf_coro_hosts[bpf_coro_nr_hosts].kfunc = kfunc;
-	bpf_coro_hosts[bpf_coro_nr_hosts++].room = round_down(room, sizeof(u64));
-	return 0;
+	return bpf_coro_register_host_type(kfunc, room, false, BPF_PROG_TYPE_XDP);
 }
 
 /**
@@ -634,11 +659,7 @@ int __init bpf_coro_register_host(u32 kfunc, u32 room)
  */
 int __init bpf_coro_register_bare_host(u32 kfunc, u32 room)
 {
-	int ret = bpf_coro_register_host(kfunc, room);
-
-	if (!ret)
-		bpf_coro_hosts[bpf_coro_nr_hosts - 1].bare = true;
-	return ret;
+	return bpf_coro_register_host_type(kfunc, room, true, BPF_PROG_TYPE_XDP);
 }
 
 /* How large a frame the kfunc of vmlinux with BTF id @kfunc gives. -ENOENT: it gives none. */
@@ -650,6 +671,20 @@ int bpf_coro_host_room(u32 kfunc)
 		if (bpf_coro_hosts[i].kfunc == kfunc)
 			return bpf_coro_hosts[i].room;
 	return -ENOENT;
+}
+
+/*
+ * The type of program whose context the frames that the kfunc of vmlinux with BTF id @kfunc
+ * gives are resumed in where they are kept. BPF_PROG_TYPE_UNSPEC: it gives none.
+ */
+enum bpf_prog_type bpf_coro_host_kept(u32 kfunc)
+{
+	u32 i;
+
+	for (i = 0; i < bpf_coro_nr_hosts; i++)
+		if (bpf_coro_hosts[i].kfunc == kfunc)
+			return bpf_coro_hosts[i].kept;
+	return BPF_PROG_TYPE_UNSPEC;
 }
 
 /* Are the frames that the kfunc of vmlinux with BTF id @kfunc gives bare? */
