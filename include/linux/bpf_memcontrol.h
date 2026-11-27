@@ -60,7 +60,16 @@ struct bpf_memcg_ops {
  * @over_limit:	first memcg found over memory.high or swap.high, or NULL
  * @gfp_mask:	the charge's gfp mask
  */
+#ifdef CONFIG_BPF_SYSCALL
 u32 bpf_memcg_high_policy(struct mem_cgroup *memcg,
 			  struct mem_cgroup *over_limit, gfp_t gfp_mask);
+#else
+static inline u32 bpf_memcg_high_policy(struct mem_cgroup *memcg,
+					struct mem_cgroup *over_limit,
+					gfp_t gfp_mask)
+{
+	return BPF_MEMCG_HIGH_NO_OPINION;
+}
+#endif
 
 #endif /* _LINUX_BPF_MEMCONTROL_H */
