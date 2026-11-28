@@ -57,13 +57,19 @@ enum bpf_blk_mq_place {
  *	graph (Documentation/bpf/computation_graph.rst) and has no kfuncs. Its return
  *	value is an end: the kernel completes the request natively, at the queue that the
  *	value names. The request cannot change its queue after that: its tag is the queue's.
- * @dev: the disk, MKDEV() of the major and minor of its sysfs dev; not a partition
+ * @dev: the disk whose queue allocates the requests, MKDEV() of the major and minor of
+ *	its sysfs dev; not a partition. A disk that allocates no requests of its own, as NVMe
+ *	multipath's head, which hands each bio on to a path's disk, is refused
  * @flags: 0
+ * @disk: or the disk by its name, which a hidden disk, without a block device or a device
+ *	number, has as well: NVMe multipath's paths, nvmeXcYnZ, whose queues allocate what
+ *	is submitted to the head; it is used where it is not empty
  */
 struct bpf_blk_mq_ops {
 	u32 (*place)(struct request_queue *q, u32 opf, u32 ioprio, u32 cpu);
 	u32 dev;
 	u32 flags;
+	char disk[DISK_NAME_LEN];
 };
 
 DEFINE_STATIC_KEY_FALSE(blk_mq_place_key);
@@ -76,9 +82,9 @@ static u32 blk_mq_place_native(struct request_queue *q, u32 opf, u32 ioprio, u32
 DEFINE_STATIC_CALL(blk_mq_place_call, blk_mq_place_native);
 
 static DEFINE_MUTEX(blk_mq_place_mutex);
-/* the attached ops, its disk, and the disk's queue, which an allocation compares its own with */
+/* the attached ops, its disk's device, and the disk's queue, which an allocation compares its own with */
 static const struct bpf_blk_mq_ops *blk_mq_place_ops;
-static struct block_device *blk_mq_place_bdev;
+static struct device *blk_mq_place_dev;
 static struct request_queue *blk_mq_place_q;
 
 /*
@@ -173,6 +179,11 @@ static int bpf_blk_mq_ops_init_member(const struct btf_type *t, const struct btf
 			return -EINVAL;
 		ops->flags = uops->flags;
 		return 1;
+	case offsetof(struct bpf_blk_mq_ops, disk):
+		if (strnlen(uops->disk, sizeof(uops->disk)) == sizeof(uops->disk))
+			return -EINVAL;
+		memcpy(ops->disk, uops->disk, sizeof(ops->disk));
+		return 1;
 	}
 	return 0;
 }
@@ -181,22 +192,32 @@ static int bpf_blk_mq_ops_validate(void *kdata)
 {
 	struct bpf_blk_mq_ops *ops = kdata;
 
-	return ops->place && ops->dev ? 0 : -EINVAL;
+	return ops->place && (ops->dev || ops->disk[0]) ? 0 : -EINVAL;
 }
 
+/*
+ * The disk is found in the block class, by its name, which hidden disks have too, or by
+ * its device number; the reference on its device keeps the disk and its queue while the
+ * placement is attached.
+ */
 static int bpf_blk_mq_ops_reg(void *kdata, struct bpf_link *link)
 {
 	struct bpf_blk_mq_ops *ops = kdata;
 	struct block_device *bdev;
 	struct request_queue *q;
+	struct device *dev;
 	int err = 0;
 
-	bdev = blkdev_get_no_open(ops->dev, false);
-	if (!bdev)
+	if (ops->disk[0])
+		dev = class_find_device_by_name(&block_class, ops->disk);
+	else
+		dev = class_find_device_by_devt(&block_class, ops->dev);
+	if (!dev)
 		return -ENODEV;
+	bdev = dev_to_bdev(dev);
 	q = bdev_get_queue(bdev);
 	if (bdev_is_partition(bdev) || !queue_is_mq(q) || blk_queue_is_zoned(q)) {
-		blkdev_put_no_open(bdev);
+		put_device(dev);
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&blk_mq_place_mutex);
@@ -204,14 +225,14 @@ static int bpf_blk_mq_ops_reg(void *kdata, struct bpf_link *link)
 		err = -EBUSY;
 	} else {
 		blk_mq_place_ops = ops;
-		blk_mq_place_bdev = bdev;
+		blk_mq_place_dev = dev;
 		static_call_update(blk_mq_place_call, ops->place);
 		WRITE_ONCE(blk_mq_place_q, q);
 		static_branch_enable(&blk_mq_place_key);
 	}
 	mutex_unlock(&blk_mq_place_mutex);
 	if (err)
-		blkdev_put_no_open(bdev);
+		put_device(dev);
 	return err;
 }
 
@@ -222,20 +243,19 @@ static int bpf_blk_mq_ops_reg(void *kdata, struct bpf_link *link)
  */
 static void bpf_blk_mq_ops_unreg(void *kdata, struct bpf_link *link)
 {
-	struct block_device *bdev = NULL;
+	struct device *dev = NULL;
 
 	mutex_lock(&blk_mq_place_mutex);
 	if (blk_mq_place_ops == kdata) {
 		static_branch_disable(&blk_mq_place_key);
 		WRITE_ONCE(blk_mq_place_q, NULL);
 		static_call_update(blk_mq_place_call, blk_mq_place_native);
-		bdev = blk_mq_place_bdev;
-		blk_mq_place_bdev = NULL;
+		dev = blk_mq_place_dev;
+		blk_mq_place_dev = NULL;
 		blk_mq_place_ops = NULL;
 	}
 	mutex_unlock(&blk_mq_place_mutex);
-	if (bdev)
-		blkdev_put_no_open(bdev);
+	put_device(dev);
 }
 
 static struct bpf_struct_ops bpf_bpf_blk_mq_ops = {
