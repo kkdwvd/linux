@@ -8956,6 +8956,14 @@ tc_cls_act_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 static const struct bpf_func_proto *
 xdp_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 {
+	/*
+	 * The round has no packet, and no verdict of its return is carried out, see
+	 * net/core/napi_bpf.c: nothing it could redirect, and no driver that would.
+	 */
+	if (prog->expected_attach_type == BPF_XDP_ROUND &&
+	    (func_id == BPF_FUNC_redirect || func_id == BPF_FUNC_redirect_map))
+		return NULL;
+
 	switch (func_id) {
 	case BPF_FUNC_perf_event_output:
 		return &bpf_xdp_event_output_proto;

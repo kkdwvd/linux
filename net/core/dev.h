@@ -407,6 +407,7 @@ int napi_bpf_poll_owned(struct napi_struct *napi);
 void napi_bpf_leave_work(struct napi_struct *napi, int work);
 void napi_schedule_local(struct napi_struct *napi);
 void napi_schedule_native(struct napi_struct *napi);
+void backlog_schedule(void);
 
 /*
  * The queue "thread" of a NAPI, for the BPF kthread that the NAPI is bound to. The first bind
@@ -578,6 +579,20 @@ static inline bool napi_ext_waits(const struct napi_struct *napi)
 	t = READ_ONCE(napi->bpf_thread);
 	return t && bpf_coro_instance_pending(&t->inst);
 }
+
+/* The round of the CPU, see net/core/napi_bpf.c */
+DECLARE_PER_CPU(bool, napi_round_due);
+void napi_round_run(struct napi_struct *napi, bool completed);
+
+/*
+ * The poll of @napi is over, and the driver let the NAPI go if @completed: the round, if a
+ * program asked for one on this CPU. Only where the poll has more to do than the kernel's own.
+ */
+static inline void napi_round_poll(struct napi_struct *napi, bool completed)
+{
+	if (unlikely(__this_cpu_read(napi_round_due)))
+		napi_round_run(napi, completed);
+}
 #else
 static inline int napi_ext_enter(struct napi_struct *napi, u32 reason)
 {
@@ -638,6 +653,10 @@ static inline bool napi_ext_look(struct napi_struct *napi)
 static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
 	return false;
+}
+
+static inline void napi_round_poll(struct napi_struct *napi, bool completed)
+{
 }
 #endif
 
