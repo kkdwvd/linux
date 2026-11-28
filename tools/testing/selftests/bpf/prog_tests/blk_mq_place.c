@@ -11,6 +11,13 @@
  * queue type. Then the choices the kernel declines (a poll queue for reads that are not
  * polled, a CPU that does not exist), a second attachment, a disk that does not exist,
  * and the kernel's choice again once the program is detached.
+ *
+ * With NVMe multipath, which the kernel's target makes since it reports a subsystem of
+ * several controllers, /dev/nvmeXnY is the head, which allocates no requests and hands each
+ * bio on to the disk of a path, nvmeXcYnZ, hidden, without a block device or a device
+ * number: the reads go to the head, the placement names the path's disk, and an attachment
+ * to the head's device number is refused. Without multipath the placement is attached by
+ * the disk's device number. A name that is no disk's is refused as well.
  */
 #include <fcntl.h>
 #include <pthread.h>
@@ -30,6 +37,12 @@
 #define SUBSYS NVMET "/subsystems/" NQN
 #define PORTDIR NVMET "/ports/8"
 #define LOAD_MS 400
+
+/*
+ * The disk member of the placement: the skeleton has no type for an array member of a
+ * struct_ops and names it by its number, 3.
+ */
+#define PLACEMENT_DISK(skel) ((skel)->struct_ops.placement->__unsupported_3)
 
 /* Mirrors the program's modes. */
 enum { MODE_CLASSES, MODE_POLL, MODE_NO_CPU };
@@ -75,39 +88,60 @@ static int target_up(void)
 	return 0;
 }
 
-/* The block device of the namespace of the controller to NQN, or an empty string. */
-static void find_dev(char *dev, size_t len)
+/*
+ * The namespace of the controller to NQN: the block device to read, /dev/nvmeXnY, an empty
+ * string if there is none yet, and in @disk the name of the disk whose queue allocates the
+ * requests, its directory under the controller's: the same disk, whose device number then
+ * is in *devt, or with multipath the path's disk nvmeXcYnZ, which has none, and *path set.
+ */
+static void find_dev(char *dev, size_t len, char *disk, size_t disk_len, dev_t *devt, bool *path)
 {
-	char path[256], nqn[256];
+	char path_name[256], nqn[256];
 	struct dirent *e, *n;
 	bool found = false;
+	unsigned int ma, mi;
 	DIR *d, *c;
 	FILE *f;
 
 	dev[0] = 0;
+	disk[0] = 0;
+	*devt = 0;
 	d = opendir("/sys/class/nvme");
 	if (!d)
 		return;
 	while ((e = readdir(d)) && !found) {
 		if (strncmp(e->d_name, "nvme", 4))
 			continue;
-		snprintf(path, sizeof(path), "/sys/class/nvme/%s/subsysnqn", e->d_name);
-		f = fopen(path, "r");
+		snprintf(path_name, sizeof(path_name), "/sys/class/nvme/%s/subsysnqn", e->d_name);
+		f = fopen(path_name, "r");
 		if (!f)
 			continue;
 		found = fgets(nqn, sizeof(nqn), f) && !strncmp(nqn, NQN, strlen(NQN));
 		fclose(f);
 		if (!found)
 			continue;
-		snprintf(path, sizeof(path), "/sys/class/nvme/%s", e->d_name);
-		c = opendir(path);
+		snprintf(path_name, sizeof(path_name), "/sys/class/nvme/%s", e->d_name);
+		c = opendir(path_name);
 		while (c && (n = readdir(c))) {
-			int a, ns;
+			int a, b, ns, end = 0;
 
-			if (sscanf(n->d_name, "nvme%dn%d", &a, &ns) == 2) {
+			if (sscanf(n->d_name, "nvme%dc%dn%d%n", &a, &b, &ns, &end) == 3 && !n->d_name[end]) {
+				snprintf(dev, len, "/dev/nvme%dn%d", a, ns);
+				*path = true;
+			} else if (sscanf(n->d_name, "nvme%dn%d%n", &a, &ns, &end) == 2 && !n->d_name[end]) {
 				snprintf(dev, len, "/dev/%s", n->d_name);
-				break;
+				*path = false;
+			} else {
+				continue;
 			}
+			snprintf(disk, disk_len, "%s", n->d_name);
+			snprintf(path_name, sizeof(path_name), "/sys/class/nvme/%s/%s/dev", e->d_name, n->d_name);
+			f = fopen(path_name, "r");
+			if (f && fscanf(f, "%u:%u", &ma, &mi) == 2)
+				*devt = makedev(ma, mi);
+			if (f)
+				fclose(f);
+			break;
 		}
 		if (c)
 			closedir(c);
@@ -186,12 +220,34 @@ static void check_native(struct blk_mq_place *skel, struct reader *r, const char
 	ASSERT_EQ(s[RT][DEFAULT] + s[OTHER][DEFAULT] + s[RT][POLL] + s[OTHER][POLL], 0, what);
 }
 
+/* A placement of its own for the disk @devt, or @name, which is to be refused with @err. */
+static void attach_refused(dev_t devt, const char *name, int err, const char *what)
+{
+	struct blk_mq_place *skel = blk_mq_place__open();
+	struct bpf_link *link;
+
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	skel->struct_ops.placement->dev = major(devt) << 20 | minor(devt);
+	snprintf(PLACEMENT_DISK(skel), sizeof(PLACEMENT_DISK(skel)), "%s", name);
+	if (ASSERT_OK(blk_mq_place__load(skel), "load")) {
+		link = bpf_map__attach_struct_ops(skel->maps.placement);
+		if (!ASSERT_ERR_PTR(link, what))
+			bpf_link__destroy(link);
+		else
+			ASSERT_EQ(errno, err, what);
+	}
+	blk_mq_place__destroy(skel);
+}
+
 void test_blk_mq_place(void)
 {
-	struct blk_mq_place *skel = NULL, *other = NULL;
+	struct blk_mq_place *skel = NULL;
 	struct bpf_link *link = NULL, *again;
+	char dev[64] = "", disk[32] = "";
+	bool path = false;
 	struct reader r[2];
-	char dev[64] = "";
+	dev_t devt = 0;
 	struct stat st;
 	int err, i;
 
@@ -213,22 +269,32 @@ void test_blk_mq_place(void)
 		       "nvme connect"))
 		goto out;
 	for (i = 0; i < 100; i++) {
-		find_dev(dev, sizeof(dev));
-		if (dev[0] && !stat(dev, &st))
+		find_dev(dev, sizeof(dev), disk, sizeof(disk), &devt, &path);
+		if (dev[0] && (path || devt) && !stat(dev, &st))
 			break;
 		usleep(50 * 1000);
 	}
-	if (!ASSERT_TRUE(dev[0] && !stat(dev, &st), "namespace"))
+	if (!ASSERT_TRUE(dev[0] && (path || devt) && !stat(dev, &st), "namespace"))
 		goto out;
+	if (env.verbosity > VERBOSE_NONE)
+		printf("reads through %s, requests of disk %s%s\n", dev, disk, path ? ", a multipath path" : "");
+	if (path) {
+		ASSERT_EQ(devt, 0, "the path's disk has no device number");
+		attach_refused(st.st_rdev, "", EOPNOTSUPP, "attach to the multipath head");
+	} else {
+		ASSERT_EQ(st.st_rdev, devt, "the namespace's disk");
+	}
 
 	skel = blk_mq_place__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
 		goto out;
-	skel->struct_ops.placement->dev = major(st.st_rdev) << 20 | minor(st.st_rdev);
+	if (path)
+		snprintf(PLACEMENT_DISK(skel), sizeof(PLACEMENT_DISK(skel)), "%s", disk);
+	else
+		skel->struct_ops.placement->dev = major(devt) << 20 | minor(devt);
 	if (!ASSERT_OK(blk_mq_place__load(skel), "load"))
 		goto out;
-	skel->bss->major = major(st.st_rdev);
-	skel->bss->minor = minor(st.st_rdev);
+	snprintf(skel->bss->disk_name, sizeof(skel->bss->disk_name), "%s", disk);
 	skel->links.start = bpf_program__attach(skel->progs.start);
 	if (!ASSERT_OK_PTR(skel->links.start, "attach fentry"))
 		goto out;
@@ -270,20 +336,11 @@ void test_blk_mq_place(void)
 	check_native(skel, r, "a CPU there is not is declined");
 	ASSERT_GT(skel->bss->placed, 0, "placements on no CPU asked");
 
-	other = blk_mq_place__open();
-	if (ASSERT_OK_PTR(other, "open the other")) {
-		/* major 4095, minor 0xfffff: no such disk */
-		other->struct_ops.placement->dev = 4095U << 20 | 0xfffff;
-		if (ASSERT_OK(blk_mq_place__load(other), "load the other")) {
-			bpf_link__destroy(link);
-			link = NULL;
-			again = bpf_map__attach_struct_ops(other->maps.placement);
-			if (!ASSERT_ERR_PTR(again, "attach to no disk"))
-				bpf_link__destroy(again);
-			else
-				ASSERT_EQ(errno, ENODEV, "no disk");
-		}
-	}
+	bpf_link__destroy(link);
+	link = NULL;
+	/* major 4095, minor 0xfffff: no such disk */
+	attach_refused(makedev(4095, 0xfffff), "", ENODEV, "attach to no disk");
+	attach_refused(0, "nvme9999n9999", ENODEV, "attach to no disk by name");
 
 	bpf_link__destroy(link);
 	link = NULL;
@@ -293,7 +350,6 @@ void test_blk_mq_place(void)
 	ASSERT_EQ(skel->bss->calls, 0, "no place() after the detachment");
 out:
 	bpf_link__destroy(link);
-	blk_mq_place__destroy(other);
 	blk_mq_place__destroy(skel);
 	system("nvme disconnect -n " NQN " >/dev/null 2>&1");
 	target_down();
