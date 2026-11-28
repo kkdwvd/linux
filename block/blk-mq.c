@@ -580,6 +580,9 @@ retry:
 	if (data->flags & BLK_MQ_REQ_RESERVED)
 		data->rq_flags |= RQF_RESV;
 
+	if (blk_mq_placed())
+		blk_mq_place(data);
+
 	/*
 	 * Try batched alloc if we want more than 1 tag.
 	 */

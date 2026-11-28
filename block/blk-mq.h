@@ -3,6 +3,7 @@
 #define INT_BLK_MQ_H
 
 #include <linux/blk-mq.h>
+#include <linux/jump_label.h>
 #include "blk-stat.h"
 
 struct blk_mq_tag_set;
@@ -173,6 +174,18 @@ struct blk_mq_alloc_data {
 	struct blk_mq_ctx *ctx;
 	struct blk_mq_hw_ctx *hctx;
 };
+
+#if IS_ENABLED(CONFIG_BPF_SYSCALL) && IS_ENABLED(CONFIG_BPF_JIT)
+/* A BPF struct_ops chooses where a disk's requests go: blk-mq-bpf.c */
+DECLARE_STATIC_KEY_FALSE(blk_mq_place_key);
+void blk_mq_place(struct blk_mq_alloc_data *data);
+#define blk_mq_placed()	static_branch_unlikely(&blk_mq_place_key)
+#else
+#define blk_mq_placed()	false
+static inline void blk_mq_place(struct blk_mq_alloc_data *data)
+{
+}
+#endif
 
 struct blk_mq_tags *blk_mq_init_tags(unsigned int nr_tags,
 		unsigned int reserved_tags, unsigned int flags, int node);
