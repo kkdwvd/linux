@@ -19,7 +19,7 @@ enum {
 };
 
 int mode;			/* set by the test */
-__u32 major, minor;		/* set by the test: the disk */
+char disk_name[32];		/* set by the test: the disk whose queue allocates the requests */
 __u64 calls, placed;		/* place() calls, and those that chose a queue */
 __u64 started[2][3];		/* requests of the disk started, by class (RT, other) and queue type */
 __u64 queue_of[2];		/* the number of the hardware queue each class last started on */
@@ -52,12 +52,18 @@ struct bpf_blk_mq_ops placement = {
 SEC("fentry/blk_mq_start_request")
 int BPF_PROG(start, struct request *rq)
 {
-	struct gendisk *disk = BPF_CORE_READ(rq, q, disk);
 	struct blk_mq_hw_ctx *hctx = rq->mq_hctx;
-	unsigned int type, rt;
+	unsigned int type, rt, i;
+	char name[32] = {};
 
-	if (!disk || BPF_CORE_READ(disk, major) != major || BPF_CORE_READ(disk, first_minor) != minor || !hctx)
+	if (!hctx || BPF_CORE_READ_STR_INTO(&name, rq, q, disk, disk_name) <= 0)
 		return 0;
+	for (i = 0; i < sizeof(name); i++) {
+		if (name[i] != disk_name[i])
+			return 0;
+		if (!name[i])
+			break;
+	}
 	rt = BPF_CORE_READ(rq, bio, bi_ioprio) >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_RT ? 0 : 1;
 	type = BPF_CORE_READ(hctx, type);
 	if (type < 3)
