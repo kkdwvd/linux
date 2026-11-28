@@ -962,6 +962,11 @@ LIBBPF_API struct bpf_link *
 bpf_program__attach_sockmap(const struct bpf_program *prog, int map_fd);
 LIBBPF_API struct bpf_link *
 bpf_program__attach_xdp(const struct bpf_program *prog, int ifindex);
+/* The round, which the kernel runs after a NAPI's poll on a CPU where an XDP
+ * program asked for it: a program of SEC("xdp.round").
+ */
+LIBBPF_API struct bpf_link *
+bpf_program__attach_xdp_round(const struct bpf_program *prog);
 LIBBPF_API struct bpf_link *
 bpf_program__attach_freplace(const struct bpf_program *prog,
 			     int target_fd, const char *attach_func_name);
