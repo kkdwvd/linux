@@ -8882,8 +8882,11 @@ static __always_inline int ____napi_poll(struct napi_struct *n, bool *repoll, co
 
 			xdp_do_check_flushed(n);
 		}
-		if (hooked)
+		if (hooked) {
 			napi_poll_end();
+			/* the poll is over: the round, where a program asked for one */
+			napi_round_poll(n, work < weight);
+		}
 	}
 
 	if (unlikely(work > weight))
@@ -11569,6 +11572,10 @@ static int dev_xdp_install(struct net_device *dev, enum bpf_xdp_mode mode,
 		}
 		if (prog->expected_attach_type == BPF_XDP_CPUMAP) {
 			NL_SET_ERR_MSG(extack, "BPF_XDP_CPUMAP programs can not be attached to a device");
+			return -EINVAL;
+		}
+		if (prog->expected_attach_type == BPF_XDP_ROUND) {
+			NL_SET_ERR_MSG(extack, "BPF_XDP_ROUND programs can not be attached to a device");
 			return -EINVAL;
 		}
 	}

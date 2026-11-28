@@ -500,6 +500,20 @@ static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
 	return bpf_coro_instance_pending(&napi->bpf_thread);
 }
+
+/* The round of the CPU, see net/core/napi_bpf.c */
+DECLARE_PER_CPU(bool, napi_round_due);
+void napi_round_run(struct napi_struct *napi, bool completed);
+
+/*
+ * The poll of @napi is over, and the driver let the NAPI go if @completed: the round, if a
+ * program asked for one on this CPU. Only where the poll has more to do than the kernel's own.
+ */
+static inline void napi_round_poll(struct napi_struct *napi, bool completed)
+{
+	if (unlikely(__this_cpu_read(napi_round_due)))
+		napi_round_run(napi, completed);
+}
 #else
 static inline int napi_ext_enter(struct napi_struct *napi, u32 reason)
 {
@@ -541,6 +555,10 @@ static inline bool napi_ext_take_back(struct napi_struct *napi)
 static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
 	return false;
+}
+
+static inline void napi_round_poll(struct napi_struct *napi, bool completed)
+{
 }
 #endif
 
