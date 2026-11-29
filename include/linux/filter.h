@@ -860,8 +860,9 @@ struct bpf_timed_may_goto {
 	u64 timestamp;
 	/*
 	 * Who has set count and timestamp: what an async callback saved the old ones in, see
-	 * bpf_timed_may_goto_save(), and the main prog of a prog with async callbacks, which does
-	 * the same in its first insns, see bpf_do_misc_fixups(). 0: the main prog of another prog.
+	 * bpf_timed_may_goto_save(), and the continuation of a parked coroutine frame and the
+	 * main prog of a prog with async callbacks, which do the same in their first insns, see
+	 * bpf_do_misc_fixups(). 0: the main prog of another prog.
 	 */
 	void *owner;
 };
