@@ -3451,6 +3451,22 @@ void bpf_pads_mark_used(struct bpf_verifier_env *env)
 }
 
 /*
+ * The site of @plan at insn @i has no pad, which is an error. It is raised only if the hidden words
+ * that were given without a check fit: if they do not, the pass is repeated, and a real check per
+ * subprog decides which sites have no pad. Returns 1 if the error is raised, 0 if the pass is
+ * repeated.
+ */
+static int reject_plan(struct bpf_verifier_env *env, int i, const struct bpf_pad_plan *plan)
+{
+	int err = bpf_hidden_slots_settle(env);
+
+	if (err)
+		return min(err, 0);
+	bpf_pad_log(env, i, plan);
+	return 1;
+}
+
+/*
  * A pass that counts is over: all states have visited the plans. A state whose visit made a
  * conflict ended at the site, see unwind_frame(): as an unproven insn if the program has the site
  * for sure. A conflict that shows only now, at a site that the program has, is an error of the
@@ -3498,7 +3514,9 @@ int bpf_pads_settle(struct bpf_verifier_env *env)
 			}
 			plan->conflict = err;
 			if (plan_rejects(env, plan)) {
-				bpf_pad_log(env, i, plan);
+				err = reject_plan(env, i, plan);
+				if (err <= 0)
+					return err;
 				failed = true;
 				continue;
 			}
@@ -3513,15 +3531,20 @@ int bpf_pads_settle(struct bpf_verifier_env *env)
 			if (err)
 				return err;
 			if (!env->faults_late) {
-				bpf_pad_log(env, i, plan);
-				return -EINVAL;
+				err = reject_plan(env, i, plan);
+				return err > 0 ? -EINVAL : err;
 			}
 		}
 	}
 	if (failed)
 		return -EINVAL;
+	if (env->faults_late)
+		return 0;
+	err = bpf_hidden_slots_settle(env);
+	if (err)
+		return min(err, 0);
 	/* all accesses of the program to its stack are known: the hidden words go below them */
-	for (s = 0; !env->faults_late && s < env->subprog_cnt; s++) {
+	for (s = 0; s < env->subprog_cnt; s++) {
 		sub = &env->subprog_info[s];
 		if (sub->hidden_words)
 			bpf_stack_take_hidden_words(sub);
