@@ -6499,10 +6499,14 @@ static int try_max_stack_depth(struct bpf_verifier_env *env, bool with_slots)
  * check_max_stack_depth() fails without the hidden words as well: that error is not about them,
  * and check_after_pass() reports it.
  */
-int bpf_hidden_slots_fit(struct bpf_verifier_env *env)
+static int hidden_slots_fit(struct bpf_verifier_env *env)
 {
-	int err = try_max_stack_depth(env, true);
+	int err;
 
+	err = bpf_add_cost_and_check(env, env->prog->len + env->subprog_cnt, BPF_COST_COPY);
+	if (err)
+		return err;
+	err = try_max_stack_depth(env, true);
 	if (!err)
 		return 1;
 	if (err != -ENOMEM)
@@ -6510,6 +6514,39 @@ int bpf_hidden_slots_fit(struct bpf_verifier_env *env)
 	if (err == -ENOMEM)
 		return err;
 	return !!err;
+}
+
+/*
+ * Returns 1 if the stack has room for the hidden words that a subprog just got, 0 if not.
+ * bpf_pads_settle() asks once per subprog, and a whole check_max_stack_depth() each time costs too
+ * much. So the answer is 1 at first, and bpf_hidden_slots_settle() checks all subprogs at once.
+ * Only if that fails, the pass is repeated with a real check per subprog.
+ */
+int bpf_hidden_slots_fit(struct bpf_verifier_env *env)
+{
+	if (env->ask_hidden_slots)
+		return hidden_slots_fit(env);
+	env->hidden_slots_unasked = true;
+	return 1;
+}
+
+/*
+ * Check the hidden words that bpf_hidden_slots_fit() accepted without a check. Returns 1 if the
+ * stack has no room for them. The pass is then repeated.
+ */
+int bpf_hidden_slots_settle(struct bpf_verifier_env *env)
+{
+	int err;
+
+	if (!env->hidden_slots_unasked)
+		return 0;
+	env->hidden_slots_unasked = false;
+	err = hidden_slots_fit(env);
+	if (err)
+		return min(err, 0);
+	env->ask_hidden_slots = true;
+	env->slots_late = true;
+	return 1;
 }
 
 static int __check_buffer_access(struct bpf_verifier_env *env,
@@ -23246,7 +23283,7 @@ process_bpf_exit:
 static bool pass_needs_restart(struct bpf_verifier_env *env)
 {
 	return (env->restart && bpf_flow_loops_lost_bound(env)) || env->guards_late ||
-	       env->pads_late || env->faults_late;
+	       env->pads_late || env->faults_late || env->slots_late;
 }
 
 /*
