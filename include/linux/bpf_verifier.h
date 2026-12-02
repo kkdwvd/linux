@@ -604,6 +604,7 @@ struct bpf_pad_plan {
 	bool failed;			/* a state made the conflict an error of the pass */
 	/* bpf_pads_settle() found the conflict behind its error: it is no error of the pass */
 	bool behind;
+	bool left;			/* a frame left to its caller in the program here */
 	/*
 	 * How many sections of each class the frame has entered since its call. Less than 0: it
 	 * has left that many sections of its callers, and the pad enters them again.
@@ -2525,7 +2526,7 @@ int bpf_pad_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
 void bpf_pad_log(struct bpf_verifier_env *env, int insn_idx, const struct bpf_pad_plan *plan);
 void bpf_pad_log_handed_over(struct bpf_verifier_env *env, int subprog, u8 args);
 void bpf_pad_note_left(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
-		       const struct bpf_pad_plan *plan, enum bpf_site_kind kind);
+		       struct bpf_pad_plan *plan, enum bpf_site_kind kind);
 bool bpf_pad_must_unwind(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan);
 int bpf_pads_must_unwind(struct bpf_verifier_env *env);
 void bpf_pads_mark_used(struct bpf_verifier_env *env);

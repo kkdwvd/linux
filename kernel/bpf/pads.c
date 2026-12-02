@@ -3330,11 +3330,14 @@ void bpf_pad_log(struct bpf_verifier_env *env, int insn_idx, const struct bpf_pa
 /*
  * A state leaves a frame of @sub at the site of @plan, which is of @kind. Record the kind in
  * 'left_at', for the callers. bpf_pads_settle() computes it again for the sites that are kept.
+ * There is no @plan at an access to arena where no state holds anything.
  */
 void bpf_pad_note_left(struct bpf_verifier_env *env, struct bpf_subprog_info *sub,
-		       const struct bpf_pad_plan *plan, enum bpf_site_kind kind)
+		       struct bpf_pad_plan *plan, enum bpf_site_kind kind)
 {
 	sub->left_at |= bpf_site_is_call(kind) ? sites_below(env, plan) : BIT(kind);
+	if (plan)
+		plan->left = true;
 }
 
 /* Did bpf_pad_skip_faults() walk @sub, and has no call in or below it got a new callee since? */
