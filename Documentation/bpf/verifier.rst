@@ -1387,6 +1387,10 @@ nothing more to give:
    be what stands in the way. Calls then hand over again what the passes ask
    for.
 
+A callee asks in step 1 if the pass has no landing pad for its call, also where
+another site is the first one that fails. Which step a call gets does not
+depend on the order of the sites in the program.
+
 `Calls that release for the caller`_ explains the hand-over and the slots. This
 is no partition: it changes which function releases a reference. Steps 1 and 2
 come before the partition, because no precision gives a landing pad a location

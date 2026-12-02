@@ -25046,7 +25046,7 @@ static int log_failing_path(struct bpf_verifier_env *env, struct bpf_snapshot *i
 
 /*
  * A function asks for an argument ('asks_args', see note_causes() in pads.c) if it releases a
- * reference that its caller holds and the last pass with an error failed at the landing pad of its
+ * reference that its caller holds and the last pass with an error had no landing pad for its
  * call. From the next pass on the function owns that reference from its entry, see
  * hand_over_refs(). A hand-over can cost a location, where the caller has one for the pointer and
  * the callee has none, so try_more() can take it back. Returns true if a function owns more than
