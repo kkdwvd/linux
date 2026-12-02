@@ -19842,7 +19842,8 @@ static void mark_ptr_or_null_regs(struct bpf_verifier_state *vstate, u32 regno,
 		if (ref)
 			ref->found_null = true;
 		else
-			/* regs[regno] is in the " == NULL" branch.
+			/*
+			 * regs[regno] is in the " == NULL" branch.
 			 * No one could have freed the reference state before
 			 * doing the NULL check.
 			 */
@@ -20130,7 +20131,7 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	if (bpf_is_unwind_goto(insn)) {
 		if (!env->cur_state->unwound)
 			return 0;
-		/* what the kernel unwinds does not get here, see check_unwound_arrival() */
+		/* a cancelled state does not get here, see check_unwound_arrival() */
 		if (verifier_bug_if(env->cur_state->unwound != BPF_UNWOUND, env,
 				    "unwind_goto at insn %d is taken for cancel_exit", *insn_idx))
 			return -EFAULT;
@@ -22126,9 +22127,9 @@ int bpf_flow_start_leftover(struct bpf_verifier_env *env)
 
 /*
  * @st came back from a call unwound and is at the insn behind the call. It does not go on there:
- * the frame is unwound in turn, at the call, see check_unwound_arrival(). What the kernel unwound
- * always, whatever the insn is. What left with unwind_exit of the program unless the program has
- * unwind_goto there, which is a jump for it.
+ * the frame is unwound in turn, at the call, see check_unwound_arrival(). After a cancellation
+ * that is always so, whatever the insn is. After unwind_exit of the program it is so unless the
+ * program has unwind_goto there, which is a jump for the state.
  */
 static bool unwound_in_turn(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st)
 {
@@ -22314,9 +22315,9 @@ static enum bpf_pad_conflict frame_cannot_unwind(struct bpf_verifier_env *env,
 }
 
 /*
- * The current frame calls @subprog, with a call, callx or a helper that has an unwind label. If the
- * frame cannot be cancelled, or its function is 'stuck' and has a caller in the program, a
- * cancellation of @subprog would have nowhere to go. So mark @subprog 'stuck' too, see
+ * The current frame calls @subprog, with a call, callx, or a helper or kfunc that calls it as a
+ * callback. If the frame cannot be cancelled, or its function is 'stuck' and has a caller in the
+ * program, a cancellation of @subprog would have nowhere to go. So mark @subprog 'stuck' too, see
  * check_may_goto_site(). If a state has left @subprog before, or a frame of @subprog has made a
  * call before, the pass is repeated with the mark set from its start.
  */
@@ -24953,8 +24954,10 @@ static int check_funcs(struct bpf_verifier_env *env, struct bpf_snapshot *initia
 			initial->subprogs[i].did_cancel |= env->subprog_info[i].did_cancel;
 		}
 		/*
-		 * A repeated run starts with bail_unwinds as subprog_cannot_unwind() left it. Any
-		 * other run starts from the first value: it may not get to the call that clears it.
+		 * A run that is repeated because of faults_late starts with bail_unwinds as
+		 * subprog_cannot_unwind() left it. A run that is repeated for another reason starts
+		 * as the run before it did. Any other run starts from the first value: it may not
+		 * get to the call that clears it.
 		 */
 		if (!env->pass_again)
 			initial->subprogs[i].bail_unwinds =

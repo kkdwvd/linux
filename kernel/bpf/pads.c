@@ -62,11 +62,13 @@
  *
  *	t = bpf_task_from_pid(pid);		   +	   *(u64 *)(r10 - 8) = 0
  *	own = !!t;					   call bpf_task_from_pid
- *	if (!t)					   +	   *(u64 *)(r10 - 8) = r0
- *		t = bpf_get_current_task_btf();		   ...
- *	v = wait(t);					   call wait
- *	if (own)				   +	   cancel_goto pad
- *		bpf_task_release(t);			   ...
+ *	if (!t)					   +	   ax = *(u64 *)(r10 - 8)
+ *		t = bpf_get_current_task_btf();	   +	   if ax != 0 goto +1
+ *	v = wait(t);				   +	   *(u64 *)(r10 - 8) = r0
+ *	if (own)					   ...
+ *		bpf_task_release(t);			   call wait
+ *						   +	   cancel_goto pad
+ *							   ...
  *						   +	   ax = *(u64 *)(r10 - 8)
  *						   +	   if ax != r1 goto +1
  *						   +	   *(u64 *)(r10 - 8) = 0
@@ -82,7 +84,8 @@
  * not compare which insn acquired a reference when it merges two states. Slots go by group (enum
  * bpf_pad_group): RCU sections, preempt sections, locks and irq flags, references. A function gets
  * slots for a group only if one of its sites cannot do without them, see settle_slots(). All its
- * pads then release that group through the slots alone.
+ * pads then release that group through the slots alone. The store of a reference tests its slot
+ * first, see set_insns().
  *
  * The frames of a program are cancelled one at a time. The pad of a function that the program calls
  * ends in cancel_exit. That returns to the cancel_goto after the call, which leads to the pad of
@@ -1626,9 +1629,9 @@ bool bpf_pad_reg_is_handle(const struct bpf_reg_state *reg, const struct bpf_ref
  * False if the call cannot do that: no frame of this state holds the reference, no argument had
  * the pointer at offset 0, the call took another reference before, or a callback is on the way,
  * which returns to a helper.
- * And false until the program would be rejected without it: these are stores on the normal path,
- * and a call that hands the reference over needs none in its caller, see try_more() in
- * verifier.c.
+ * And false until take_refs() in verifier.c turns it on, after a pass failed at a landing pad
+ * because of a reference: these are stores on the normal path, and a call that hands the
+ * reference over needs none in its caller, so the hand-over is tried first.
  */
 static bool took_ref_of_caller(struct bpf_verifier_env *env, int idx)
 {
@@ -1648,7 +1651,7 @@ static bool took_ref_of_caller(struct bpf_verifier_env *env, int idx)
 	for (j = f + 1; j <= st->curframe; j++)
 		if (st->frame[j]->in_callback_fn)
 			return false;
-	/* try_more() has something to turn on, if a landing pad turns out to need it */
+	/* take_refs() has something to turn on, if a landing pad turns out to need it */
 	env->could_take_refs = true;
 	if (!env->takes_refs)
 		return false;
@@ -2082,9 +2085,10 @@ void bpf_pad_note_return(struct bpf_verifier_env *env, const struct bpf_verifier
 
 	head = plain ? pad_note_get(env, call_idx) : NULL;
 	/*
-	 * No store follows this return: the frame is a callback, which returns to its helper, it
-	 * left with unwind_exit, or there is no memory for the note. The caller gets no slots for
-	 * what the frame returns with, nor for a lock that the frame has released for it.
+	 * No store follows this return: the frame is a callback, which returns to its helper, or
+	 * it left with unwind_exit. The caller gets no slots for what the frame returns with, nor
+	 * for a lock that the frame has released for it. Without memory for the note the return is
+	 * not recorded, and the caller gets no slots at all.
 	 */
 	if (!head) {
 		/* the stores after the call would be made from the other returns alone */
@@ -2655,10 +2659,11 @@ static bool plan_is_stuck(const struct bpf_pad_plan *plan)
 }
 
 /*
- * Is the conflict of @plan an error? It is one at every site: a prog that goes on from a loop that
- * was out of time, or from an access that faulted, was not verified. But not where the frame cannot
- * unwind and the site has another way out, see bpf_pad_must_unwind(): what comes back to a call
- * there is stuck, see bpf_pad_skip_faults().
+ * Is the conflict of @plan an error? It is one at every site. No state took the jump of a may_goto
+ * of the program, so a prog that goes on there was not verified. A prog that goes on from an
+ * access that faulted was verified, but then a prog that loads would not tell which of its faults
+ * end it. The conflict is no error where the frame cannot unwind and the site has another way out,
+ * see bpf_pad_must_unwind(): what comes back to a call there is stuck, see bpf_pad_skip_faults().
  */
 static bool plan_rejects(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan)
 {
@@ -3033,9 +3038,10 @@ int bpf_pad_entry_insns(const struct bpf_pad_note **notes, int nr, struct bpf_in
 
 /*
  * Emit the stores that fill a hidden slot of the call of @note with R@src, the pointer that the
- * release takes. The slot of a section takes 1. The store has no condition: 0 in R0 means that
+ * release takes. The slot of a section takes 1. The store does not test R@src: 0 in R0 means that
  * nothing was acquired, and 0 in a slot means the same. If the call has several slots, the first
  * one that is 0 is filled. One is free, because the frame holds no more than 'held' of the group.
+ * A reference is stored only into a slot that is 0, also if the call has one slot.
  */
 static int set_insns(const struct bpf_pad_note *note, int src, struct bpf_insn *buf)
 {
@@ -3281,7 +3287,7 @@ static void print_plan(struct bpf_verifier_env *env, int i, const struct bpf_pad
 	};
 	int j;
 
-	/* a call has one for what the kernel unwinds, and one for unwind_exit of the program */
+	/* a call has one for a cancellation, and one for unwind_exit of the program */
 	verbose(env, "landing pad of %s at %d%s: ", site_kind[plan->kind], i,
 		plan->kind == BPF_SITE_CALL ? " for unwind_exit" : "");
 	for (j = plan->nr_ents - 1; !plan->conflict && j >= 0; j--)
@@ -3657,10 +3663,10 @@ static void note_causes(struct bpf_verifier_env *env, int insn_idx, const struct
 }
 
 /*
- * Record the causes of the errors of the pass in the functions that note_causes() and
- * note_entered() marked, and in the functions that were cancelled below them: the calls, accesses
- * to arena and may_gotos of the program at which a function is cancelled, and the conditional jumps
- * that leave a loop which has a may_goto of the verifier. One walk serves all errors.
+ * Record the causes of the errors of the pass in the functions that note_causes() marked, and in
+ * the functions that were cancelled below them: the calls, accesses to arena and may_gotos of the
+ * program at which a function is cancelled, and the conditional jumps that leave a loop which has
+ * a may_goto of the verifier. One walk serves all errors.
  */
 static void note_causes_below(struct bpf_verifier_env *env)
 {
