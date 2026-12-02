@@ -9436,10 +9436,14 @@ static int bpf_scx_validate(void *kdata)
 }
 
 /*
- * @prog, an op of a scheduler or an async callback of one, was unwound.
- * The op returns 0 without having computed it, which would be taken for a
- * CPU or for success, so this is as fatal to the scheduler as scx_bpf_error().
- * The rq lock of the op's caller may be held here. scx_error() only
+ * The kernel cancelled @prog, a callback of a scheduler or an async callback of
+ * one: it ended the program early, at a loop that ran out of time, at a fault
+ * in arena or at bpf_throw(). The program has not finished its work. It returns
+ * 0, the argument of bpf_throw() or the value of its exception callback, and
+ * the caller of the callback cannot rely on any of them. So this is as fatal to
+ * the scheduler as scx_bpf_error(), also when the program called bpf_throw().
+ *
+ * The rq lock of the callback's caller may be held here. scx_error() only
  * claims the exit and leaves the disabling to irq_work and the helper kthread.
  */
 static void bpf_scx_cancelled(const struct bpf_prog *prog)
@@ -9450,7 +9454,7 @@ static void bpf_scx_cancelled(const struct bpf_prog *prog)
 
 	sch = scx_prog_sched(prog->aux);
 	if (sch)
-		scx_error(sch, "program %s (ops.%s, id %u) was unwound, see its stderr stream",
+		scx_error(sch, "program %s (ops.%s, id %u) was unwound; its stderr stream says why unless it called bpf_throw()",
 			  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
 }
 
