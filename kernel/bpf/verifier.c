@@ -3407,9 +3407,49 @@ static bool is_indirect_call(const struct bpf_insn *insn)
 }
 
 /*
+ * Frames of @sub left to their callers at sites without a fallback, and now a call finds that @sub
+ * cannot unwind. That is an error if the program keeps one of the sites for sure. A may_goto of the
+ * verifier is a guess until a state has gone around its loop without a trip count, see
+ * bpf_flow_guard_is_guess(): if it is dropped, the frames that left at it are states that the
+ * program does not have.
+ *
+ * Returns -EINVAL if a site is certain. Returns 1 if every site is a guess for a loop of @sub
+ * itself. Each gets the conflict of a frame that cannot unwind, which rejects the program if it
+ * keeps the may_goto, so nothing has to be verified again. Returns 0 if @sub also left at a call
+ * or at a site that has a fallback: the pass is repeated.
+ */
+static int left_at_guesses(struct bpf_verifier_env *env, const struct bpf_subprog_info *sub)
+{
+	/* an access to arena where nothing is held has no record */
+	bool own = sub->left_at == BIT(BPF_SITE_GUARD);
+	struct bpf_pad_plan *plan;
+	int i;
+
+	if (sub->must_unwind || (sub->left_at & (BIT(BPF_SITE_THROW) | BIT(BPF_SITE_RECURSION))))
+		return -EINVAL;
+	bpf_add_cost(env, sub[1].start - sub->start, BPF_COST_SCAN);
+	for (i = sub->start; i < sub[1].start; i++) {
+		for (plan = env->insn_aux_data[i].pad_plans; plan; plan = plan->next) {
+			if (!plan->left)
+				continue;
+			if (plan->kind != BPF_SITE_GUARD) {
+				own = false;
+				continue;
+			}
+			if (!bpf_flow_guard_is_guess(env, i))
+				return -EINVAL;
+			if (!plan->conflict)
+				plan->conflict = BPF_CONFLICT_CANNOT_UNWIND;
+		}
+	}
+	return own;
+}
+
+/*
  * The helper or kfunc at this insn cannot pass on a callback that unwinds, so its callback @subprog
  * must not leave with unwind_exit or cancel_exit. Mark @subprog 'stuck': its may_goto jumps and its
- * accesses to arena are skipped. Fails if @subprog already left at a site without such a fallback.
+ * accesses to arena are skipped. Fails if @subprog already left at a site without such a fallback
+ * that the program keeps for sure, see left_at_guesses().
  */
 static int subprog_cannot_unwind(struct bpf_verifier_env *env, int subprog)
 {
@@ -3421,9 +3461,13 @@ static int subprog_cannot_unwind(struct bpf_verifier_env *env, int subprog)
 	if (err)
 		return err;
 	if (did_unwind && (sub->must_unwind || sub->must_cancel)) {
-		verbose(env, "callback cannot unwind at insn %d: %s() does\n",
-			env->insn_idx, bpf_subprog_name(env, subprog));
-		return -EINVAL;
+		err = left_at_guesses(env, sub);
+		if (err < 0) {
+			verbose(env, "callback cannot unwind at insn %d: %s() does\n",
+				env->insn_idx, bpf_subprog_name(env, subprog));
+			return err;
+		}
+		did_unwind = !err;
 	}
 	/* If a state left @subprog or a frame of it made a call before, the pass is repeated. */
 	env->faults_late |= did_unwind || ((sub->soft_unwinds || sub->made_calls) && !sub->stuck);
