@@ -46,6 +46,11 @@
 #include <linux/filter.h>
 #include <linux/stringify.h>
 
+/* sparse has no __builtin_dwarf_cfa(), and checks little of a file after an error */
+#ifdef __CHECKER__
+#define __builtin_dwarf_cfa()	__builtin_frame_address(0)
+#endif
+
 /* UML on x86-64 has no JIT, and the x86 headers below are not for it */
 #if defined(CONFIG_X86_64) && !defined(CONFIG_UML) && defined(CONFIG_CC_HAS_ASM_GOTO_OUTPUT)
 
