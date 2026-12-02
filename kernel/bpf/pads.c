@@ -136,8 +136,8 @@
  * lasts, and the pads of the callee release it. This serves a caller that passes a pointer to a
  * subprog which releases it, and keeps no copy. Take 'consume(t)', where consume() waits in a loop
  * and then calls bpf_task_release(t): the pad of the loop in consume() releases t, and the pad
- * after the call of consume() releases nothing. A hand-over is tried only where the program would
- * be rejected without it, see bpf_pad_handed_ref() and try_more() in verifier.c.
+ * after the call of consume() releases nothing. A hand-over is tried only after a pass had no
+ * landing pad for the call, see bpf_pad_handed_ref() and do_check_all() in verifier.c.
  */
 #include <linux/bpf.h>
 #include <linux/bpf_verifier.h>
@@ -3452,12 +3452,14 @@ void bpf_pads_mark_used(struct bpf_verifier_env *env)
  * conflict ended at the site, see unwind_frame(): as an unproven insn if the program has the site
  * for sure. A conflict that shows only now, at a site that the program has, is an error of the
  * pass as well, and its site is an unproven insn for the next one, see
- * bpf_find_unproven_after_pass().
+ * bpf_find_unproven_after_pass(). Only the first such site is: the sites behind it are settled
+ * for the hand-overs that their calls ask for ('behind'), see note_causes().
  */
 int bpf_pads_settle(struct bpf_verifier_env *env)
 {
 	struct bpf_subprog_info *sub;
 	struct bpf_pad_plan *plan;
+	bool failed = false;
 	int i, s, err;
 
 	err = bpf_pads_must_unwind(env) ?: sites_of_subprogs(env);
@@ -3482,14 +3484,20 @@ int bpf_pads_settle(struct bpf_verifier_env *env)
 				continue;
 			err = settle_plan(env, plan);
 			sub = bpf_find_containing_subprog(env, i);
-			if (!err && plan_saves_value(env, plan, sub - env->subprog_info))
+			if (!err && !failed && plan_saves_value(env, plan, sub - env->subprog_info))
 				err = take_value_word(env, sub);
 			if (err < 0)
 				return err;
+			if (failed) {
+				plan->behind = err && !plan->conflict;
+				plan->conflict = err;
+				continue;
+			}
 			plan->conflict = err;
 			if (plan_rejects(env, plan)) {
 				bpf_pad_log(env, i, plan);
-				return -EINVAL;
+				failed = true;
+				continue;
 			}
 			if (!plan->conflict)
 				continue;
@@ -3507,6 +3515,8 @@ int bpf_pads_settle(struct bpf_verifier_env *env)
 			}
 		}
 	}
+	if (failed)
+		return -EINVAL;
 	/* all accesses of the program to its stack are known: the hidden words go below them */
 	for (s = 0; !env->faults_late && s < env->subprog_cnt; s++) {
 		sub = &env->subprog_info[s];
@@ -3522,7 +3532,7 @@ bool bpf_pads_conflict(struct bpf_verifier_env *env, const struct bpf_insn_aux_d
 	const struct bpf_pad_plan *plan;
 
 	for (plan = aux->pad_plans; plan; plan = plan->next)
-		if (plan->used && plan_rejects(env, plan))
+		if (plan->used && !plan->behind && plan_rejects(env, plan))
 			return true;
 	return false;
 }
@@ -3593,7 +3603,10 @@ static bool left_at_insn(const struct bpf_insn_aux_data *aux)
  * No pass that keeps more apart gives the frame of the call a place for a pointer that it passed
  * on and kept no copy of, or a way to tell whether the callee has released it. Where that is the
  * conflict, see conflict_of_ref(), and the callee is one that releases what the call could hand
- * over, the callee asks for it, see hand_over_more() in verifier.c.
+ * over, the callee asks for it, see hand_over_more() in verifier.c. It asks also where another
+ * site is the error of the pass ('behind'). Otherwise take_refs() in verifier.c would come before
+ * the hand-over for a call whose site is not the first one that fails, and the order of the
+ * sites would decide which of the two a call gets.
  * @insn_idx: the site of @plan.
  */
 static void note_causes(struct bpf_verifier_env *env, int insn_idx, const struct bpf_pad_plan *plan)
@@ -3601,14 +3614,16 @@ static void note_causes(struct bpf_verifier_env *env, int insn_idx, const struct
 	struct bpf_subprog_info *sub = env->subprog_info;
 	int s;
 
-	/* what try_more() in verifier.c is for, see 'ref_conflict' */
-	env->ref_conflict |= conflict_of_ref(env, plan) ||
-			     plan->conflict == BPF_CONFLICT_NO_RELEASE;
 	if ((plan->kind == BPF_SITE_CALL || plan->kind == BPF_SITE_CANCEL_CALL) &&
 	    conflict_of_ref(env, plan)) {
 		bpf_pad_for_each_callee(plan, s)
 			sub[s].asks_args |= sub[s].releases_args;
 	}
+	if (plan->behind)
+		return;
+	/* what take_refs() and try_more() in verifier.c are for, see 'ref_conflict' */
+	env->ref_conflict |= conflict_of_ref(env, plan) ||
+			     plan->conflict == BPF_CONFLICT_NO_RELEASE;
 	if (plan->kind != BPF_SITE_CANCEL_CALL)
 		return;
 	bpf_pad_for_each_callee(plan, s)
