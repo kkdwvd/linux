@@ -929,7 +929,8 @@ The kernel *cancels* a program when it has to end the program before the
 program returns by itself: a ``may_goto`` is taken, the stack check of a
 recursive function fails, an access to arena faults, or the program calls
 ``bpf_throw()``. Each frame of the program then releases what it holds, and the
-program returns a value that the kernel chooses.
+program returns a value that the kernel chooses, or the argument of
+``bpf_throw()``.
 
 An insn at which the kernel can cancel the program is a *site*: one of these
 four insns, or a call whose callee can be cancelled. For each site the verifier
@@ -978,7 +979,20 @@ helper that cannot pass a cancellation on, or if its caller cannot be
 cancelled. In such a function a loop that needs a ``may_goto`` of the verifier,
 a recursion and ``bpf_throw()`` reject the program, and a ``may_goto`` of the
 program is a plain jump. An access to arena that faults is skipped there, and
-in every function on a JIT without the two insns.
+in every function on a JIT without the two insns. On such a JIT, and in a
+program that is offloaded, ``bpf_throw()`` rejects the program in every
+function.
+
+A helper passes a cancellation on only in a kernel that is built with
+``CONFIG_CC_HAS_ASM_GOTO_OUTPUT``, which depends on the compiler. In any other
+kernel no callback of a helper can be cancelled, and such a callback rejects
+the program if it leaves with ``unwind_exit``.
+
+Attaching is limited for a function that has a site or that can leave with
+``unwind_exit``. If the program calls the function, only fentry can attach to
+it: ``cancel_exit`` and ``unwind_exit`` would return to the trampoline of any
+other tracing program. An extension cannot replace such a function, the main
+function included.
 
 Landing pads
 ------------
@@ -986,9 +1000,10 @@ Landing pads
 A state that gets to a site leaves its frame there, see ``unwind_frame()``. The
 verifier does not check the insns of the landing pad. The pad is a fixed list
 of calls, so it has to be right for all states at its site. It makes at most 8
-releases, and it calls only what the program could call at the site, for
-example under a lock of a caller. For each release the pad has to know two
-things:
+releases. Sections do not count as releases: the pad makes at most 8 calls that
+leave or enter an RCU section, and at most 8 for preempt sections. It calls
+only what the program could call at the site, for example under a lock of a
+caller. For each release the pad has to know two things:
 
 - Where the pointer is that the release takes. The pad loads it from a
   *location*: a register or a stack slot of the program that is live at the
@@ -1042,16 +1057,18 @@ callee returns with it, the caller holds it again, see ``hand_over_refs()``::
                                            r2 = 0
                                            cancel_exit
 
-The landing pad of the call releases nothing, and nothing is added at run time.
-A call hands over a pointer in one of ``R1`` - ``R5`` that the callee reads and
-that cannot be NULL. It does not hand over an iterator, a dynptr, a reference
-that was made from another one, or one that another one was made from. It hands
-nothing over to a recursive function or to a callback.
+The landing pad of the call releases nothing, and nothing is added at run time
+unless the callee has hidden slots for references, see below. A call hands over
+a pointer in one of ``R1`` - ``R5`` that the callee reads and that cannot be
+NULL. It does not hand over an iterator, a dynptr, a reference that was made
+from another one, or one that another one was made from. It hands nothing over
+to a recursive function or to a callback.
 
 The program is still rejected if the callee has no location for the pointer at
-one of its sites, if a landing pad of the callee would release under a lock of
-the caller what the program could not release there, or if the callee leaves
-with ``unwind_exit`` while it owns the reference.
+one of its sites and cannot have a hidden slot for it, if a landing pad of the
+callee would release under a lock of the caller what the program could not
+release there, or if the callee leaves with ``unwind_exit`` while it owns the
+reference.
 
 Where a call hands over, the caller and the functions above it get no hidden
 slots for references: a slot of the caller would keep the pointer that the

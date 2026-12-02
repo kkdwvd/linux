@@ -444,14 +444,6 @@ static inline u64 bpf_xreg(u32 frameno, u32 xregno)
 	return (u64)frameno << 32 | xregno;
 }
 
-/*
- * A state in a loop, see bpf_flow_loop_enter()
- *
- * entry -> [0] -> [1] -> ... -> [d-1] -> +----------+ <--+
- *          peeled trips, kept apart      | LEFTOVER |    |
- *                                        |  widened |----+
- *                                        +----------+
- */
 /* Landing pads that the verifier generates, see the head comment of kernel/bpf/pads.c */
 
 /*
@@ -534,8 +526,10 @@ enum bpf_stuck_by {
 /*
  * The limits of a landing pad. BPF_PAD_MAX_INSNS: a release is two insns per argument, a test and
  * the call. The 8 are two insns that save the value, three that tell the struct_ops, two that
- * load the value, and 'r2 = 0'. emit_pad() adds the insn that leaves the frame, or the call of
- * the exception callback.
+ * load the value, and 'r2 = 0'. emit_pad() adds the insn that leaves the frame. In the main
+ * program it adds three more: the call of the exception callback, its unwind_goto and its
+ * cancel_goto. They fit in BPF_PAD_MAX_INSNS + 2 because the main program returns one register:
+ * its pad saves and loads one value, and has no 'r2 = 0'.
  */
 #define BPF_PAD_MAX_SECTIONS	8
 #define BPF_PAD_MAX_ENTS	8
@@ -718,6 +712,14 @@ struct bpf_pads_moved {
 	struct bpf_pad_note *note;
 };
 
+/*
+ * A state in a loop, see bpf_flow_loop_enter()
+ *
+ * entry -> [0] -> [1] -> ... -> [d-1] -> +----------+ <--+
+ *          peeled trips, kept apart      | LEFTOVER |    |
+ *                                        |  widened |----+
+ *                                        +----------+
+ */
 struct loop_stack_entry {
 	struct bpf_loop *loop;
 	struct bpf_header_state *header_state;	/* see failing_path_trip() */
@@ -748,9 +750,6 @@ static inline bool bpf_trip_is_saved(const struct loop_stack_entry *entry)
 
 #define LOOP_STACK_SIZE 16
 
-/* state of the program:
- * type of all registers and stack info
- */
 /* What an argument register had when a frame was called. All 0 if it is no such pointer. */
 struct bpf_pad_arg {
 	s16 off;
@@ -758,6 +757,10 @@ struct bpf_pad_arg {
 	bool stack;	/* a pointer to the stack of 'frame', at the constant offset 'off' */
 };
 
+/*
+ * state of the program:
+ * type of all registers and stack info
+ */
 struct bpf_func_state {
 	struct bpf_reg_state regs[MAX_BPF_REG];
 	/* equal in states that have a join, see bpf_same_join_key() */
@@ -1371,7 +1374,10 @@ struct bpf_insn_aux_data {
 	/* below flags are initialized once */
 	u32 bb_end:1; /* last instruction of a basic block */
 	u32 guard_place:1; /* it is the place for may_goto if the loop needs one */
-	/* a may_goto that jumps over nothing but may_gotos: bpf_opt_remove_nops() removes it */
+	/*
+	 * a may_goto that jumps over nothing but nops, may_gotos and casts that may be removed: it
+	 * is no site, see bpf_mark_may_goto_nops()
+	 */
 	u32 may_goto_nop:1;
 	/* true if instruction is a call to a helper function that
 	 * accepts callback function as a parameter.
@@ -1609,7 +1615,8 @@ struct bpf_subprog_info {
 	bool on_its_own: 1;
 	/*
 	 * It can leave with unwind_exit and cancel_exit: the verifier adds the gotos that its calls
-	 * lack. Not if a helper without an unwind label calls it, see subprog_cannot_unwind().
+	 * lack. Not if the helper or kfunc that calls it cannot pass a cancellation on, see
+	 * subprog_cannot_unwind().
 	 */
 	bool bail_unwinds: 1;
 	/* bail_unwinds as it was before the first pass, see check_funcs() */
@@ -1902,8 +1909,8 @@ struct bpf_verifier_env {
 	bool for_log;			/* the verdict is known, see do_check_all() */
 	/*
 	 * A call clears the hidden slot of a reference that its callee releases, see
-	 * took_ref_of_caller(). try_more() turns it on when a hand-over does not make the program
-	 * load.
+	 * took_ref_of_caller(). take_refs() turns it on after a pass failed at a landing pad
+	 * because of a reference, when no hand-over is left to try.
 	 */
 	bool takes_refs;
 	/* with takes_refs off, a callee released a reference that its call had in a register */
@@ -1911,7 +1918,8 @@ struct bpf_verifier_env {
 	/*
 	 * The last pass with an error had a landing pad that has no location for a reference,
 	 * cannot tell whether it is held, or can call nothing that releases what the frame holds,
-	 * see bpf_pads_note_causes(). Only then has try_more() more to try than a hand-over.
+	 * see bpf_pads_note_causes(). Only then is there more to try than a hand-over, see
+	 * take_refs() and try_more().
 	 */
 	bool ref_conflict;
 	bool handed_back;		/* what was handed over was taken back, see try_more() */
@@ -2418,7 +2426,6 @@ void bpf_flow_new_pass(struct bpf_verifier_env *env);
 void bpf_flow_drop_guards(struct bpf_verifier_env *env);
 bool bpf_flow_guard_is_guess(struct bpf_verifier_env *env, int idx);
 int bpf_flow_place_guards(struct bpf_verifier_env *env);
-void bpf_mark_may_goto_nops(struct bpf_verifier_env *env);
 /* verifier.c, for flow.c */
 int bpf_flow_loop_enter(struct bpf_verifier_env *env, struct bpf_loop **backedge_loop,
 			bool *starts_leftover);
@@ -3192,6 +3199,7 @@ int bpf_remove_fastcall_spills_fills(struct bpf_verifier_env *env);
 int bpf_optimize_bpf_loop(struct bpf_verifier_env *env);
 void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env);
 int bpf_opt_remove_dead_code(struct bpf_verifier_env *env);
+void bpf_mark_may_goto_nops(struct bpf_verifier_env *env);
 int bpf_opt_remove_nops(struct bpf_verifier_env *env);
 void bpf_lower_cast_mov(struct bpf_verifier_env *env);
 int bpf_insert_arena_stack(struct bpf_verifier_env *env);
