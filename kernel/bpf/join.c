@@ -32,6 +32,45 @@ struct join {
 #define JOIN_NO_XREG	U32_MAX
 
 /*
+ * How often a number in a slot that a reference owns is joined as it is before the bound that
+ * moved is widened, see join_slot_growth()
+ */
+#define BPF_SLOT_MAX_GROWTHS	16
+
+/*
+ * A slot that a reference owns can come around where no loop is. The continuation of a coroutine
+ * that suspends again is entered with what it left in the frame, see push_coro_resume_cb() in
+ * verifier.c, and the state at its entry is joined with the one that is there:
+ *
+ *	if (++f[2] < 3)				the test bounds the register, not the slot
+ *		keep(bpf_coro_park_xdp(f));	the continuation is entered with one more
+ *
+ * No header says that the number is on a cycle, and none has thresholds for it. Without an end
+ * the range grows by one with each walk of the continuation, until the pass is over its limit.
+ * So a number that has grown BPF_SLOT_MAX_GROWTHS times in the state that it is joined into
+ * is taken for one on such a cycle, and the bound that moved goes as far as it can, as at a
+ * header that has no threshold for it. A counter that the continuation tests before it stores
+ * it stays exact for that many walks.
+ */
+static void join_slot_growth(struct bpf_reg_state *dst, const struct bpf_reg_state *old)
+{
+	s64 min_threshold = S64_MIN, max_threshold = S64_MAX;
+
+	if (old->slot_grew < BPF_SLOT_MAX_GROWTHS) {
+		dst->slot_grew = old->slot_grew + 1;
+		return;
+	}
+	/* two pointers are compared by their offsets up to there */
+	if (dst->type != SCALAR_VALUE) {
+		if (reg_smax(dst) < BPF_MAX_VAR_OFF)
+			max_threshold = BPF_MAX_VAR_OFF - 1;
+		if (reg_smin(dst) > -BPF_MAX_VAR_OFF)
+			min_threshold = -BPF_MAX_VAR_OFF + 1;
+	}
+	scalar_widen(scalar_of(dst), scalar_of(old), min_threshold, max_threshold);
+}
+
+/*
  * A number can grow in each trip. The bound that moved goes to a threshold. The constants of
  * the loop give the thresholds:
  *	do { a[i] = 0; i += 3; } while (i < 30);		29 at most comes back to the header
@@ -83,6 +122,9 @@ static void join_range(struct join *j, struct bpf_reg_state *dst, const struct b
 		scalar_widen(scalar_of(dst), scalar_of(&old), min_threshold, max_threshold);
 out:
 		dst->grew_once = true;
+	} else if (!loop && j->xregno == JOIN_NO_XREG &&
+		   !scalar_equal(scalar_of(dst), scalar_of(&old))) {
+		join_slot_growth(dst, &old);
 	}
 	if (!bpf_scalar_subsumes(dst, &old) || !bpf_scalar_subsumes(dst, src))
 		scalar_set_unknown(scalar_of(dst));
