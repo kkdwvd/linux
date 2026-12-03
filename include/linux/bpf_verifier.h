@@ -96,6 +96,8 @@ struct scalar {
 	u16 step;
 	/* Not a part of the value: it grew once at a loop header, see join_range() */
 	bool grew_once;
+	/* Nor is this: how often it grew in a slot that a reference owns, see join_slot_growth() */
+	u8 slot_grew;
 	/* The value comes from an unproven insn (its check failed), see skip_unproven_insn() */
 	bool from_unproven;
 };
