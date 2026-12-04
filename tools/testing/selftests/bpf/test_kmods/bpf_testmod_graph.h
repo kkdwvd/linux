@@ -22,6 +22,12 @@
  * syscall programs resume the queue "sys_slow". A continuation of these queues can call
  * bpf_testmod_job_wait(), which sleeps.
  *
+ * A program that is no member of the struct_ops opens a job with bpf_testmod_job_open(). A
+ * syscall program can pin such a job inside a region of bpf_local_bh_disable(). A prepared
+ * job can wait in the queue "worker", which a worker of the module resumes. That queue
+ * states that its continuations are code of a syscall program, whichever program suspends
+ * the job. It has two levels, and a job of the lower level leaves first.
+ *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
  */
@@ -42,6 +48,7 @@ enum {
 	JOB_NAPPED,	/* resumed by the module, where it may sleep */
 	JOB_SLOW,	/* resumed by serve(), where it may sleep */
 	JOB_SENT_SLOW,	/* resumed by a syscall program, where it may sleep */
+	JOB_WORKED,	/* resumed by the worker of the module, as code of a syscall program */
 };
 
 /* resources */
@@ -59,11 +66,14 @@ enum {
 	JOB_Q_NAP,
 	JOB_Q_SLOW,
 	JOB_Q_SYS_SLOW,
+	JOB_Q_WORKER,
 };
 
 /* The room of each queue of the module. A job that finds a queue full is taken back. */
 #define JOB_Q_CAP	16
 #define JOB_Q_POLICY	.cap = JOB_Q_CAP, .full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_ABANDON
+/* The levels of the queue "worker". */
+#define JOB_Q_LEVELS	2
 
 static const char *const bpf_testmod_job_nodes[] = {
 	[JOB_NEW] = "new",
@@ -76,6 +86,7 @@ static const char *const bpf_testmod_job_nodes[] = {
 	[JOB_NAPPED] = "napped",
 	[JOB_SLOW] = "slow",
 	[JOB_SENT_SLOW] = "sent_slow",
+	[JOB_WORKED] = "worked",
 };
 
 static const struct bpf_compute_resource bpf_testmod_job_res[] = {
@@ -99,6 +110,9 @@ static const struct bpf_compute_queue bpf_testmod_job_queues[] = {
 	[JOB_Q_SYS_SLOW] = BPF_COMPUTE_PROG_QUEUE("sys_slow", BPF_COMPUTE_CTX_TASK,
 						  BPF_PROG_TYPE_SYSCALL, "bpf_testmod_job_sys_slow",
 						  .flags = BPF_COMPUTE_Q_SLEEPS, JOB_Q_POLICY),
+	[JOB_Q_WORKER] = BPF_COMPUTE_KERNEL_QUEUE("worker", BPF_COMPUTE_CTX_TASK,
+						  .type = BPF_PROG_TYPE_SYSCALL,
+						  .levels = JOB_Q_LEVELS, JOB_Q_POLICY),
 };
 
 static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
@@ -134,6 +148,10 @@ static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
 	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_NAPPED, .ctx = BPF_COMPUTE_CTX_TASK),
 	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_SLOW, .ctx = BPF_COMPUTE_CTX_TASK),
 	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_SENT_SLOW, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_OPEN("bpf_testmod_job_open", JOB_READY, .acq = BIT(JOB_BUF),
+			 .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_work", JOB_READY, JOB_WORKED, JOB_Q_WORKER),
+	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_WORKED, .ctx = BPF_COMPUTE_CTX_TASK),
 };
 
 static const struct bpf_compute_entry bpf_testmod_job_entries[] = {
