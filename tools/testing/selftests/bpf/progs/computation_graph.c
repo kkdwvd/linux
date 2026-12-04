@@ -15,6 +15,8 @@
  *
  * A syscall program is no member of the struct_ops. It opens a job of its own and suspends
  * it into the queue "worker", which a worker of the module resumes.
+ * That queue states that its continuations are code of a syscall program, also for a job
+ * that start() suspends into it.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -37,6 +39,8 @@ char _license[] SEC("license") = "GPL";
 #define JOB_ID_SEND	18
 /* The continuation of a job with this id throws at "worked". */
 #define JOB_ID_THROW_WORKED	20
+/* start() suspends a job with this id into the queue "worker". */
+#define JOB_ID_WORK	22
 
 __u32 job_id;
 /* serve() drops the continuations that it takes out, it does not call them. */
@@ -146,10 +150,17 @@ static __noinline __used void job_later(void *frame)
 /* The worker of the module resumed the job, in a kernel thread. */
 static __noinline __used void job_worked(void *frame)
 {
+	static const char name[] = "bpf_coro_run";
 	__u64 *f = frame;
 	__u32 id = bpf_testmod_job_id((struct bpf_testmod_job *)f[2]);
+	__u64 addr;
 
 	worked++;
+	/*
+	 * The queue states that this is code of a syscall program, in a frame of the member
+	 * start() as well. So it can call a helper that only a syscall program has.
+	 */
+	bpf_kallsyms_lookup_name(name, sizeof(name), 0, &addr);
 	/* The landing pad ends the job with the end that the graph has for "worked". */
 	if (id == JOB_ID_THROW_WORKED)
 		bpf_throw(0);
@@ -183,6 +194,11 @@ int BPF_PROG(job_start, struct bpf_testmod_job *job)
 	if (bpf_testmod_job_id(job) == JOB_ID_SEND) {
 		f[0] = (__u64)job_sent;
 		bpf_testmod_job_send(f);
+		return 0;
+	}
+	if (bpf_testmod_job_id(job) == JOB_ID_WORK) {
+		f[0] = (__u64)job_worked;
+		bpf_testmod_job_work(work_level, f);
 		return 0;
 	}
 	bpf_testmod_job_defer(f);

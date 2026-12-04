@@ -1412,3 +1412,122 @@ int open_hands_served(void *ctx)
 	SUSPEND(job, bpf_testmod_job_defer, ok_later, destroy);
 	return 0;
 }
+
+/* A helper that only a syscall program has. */
+static __always_inline void syscall_helper(void)
+{
+	static const char name[] = "bpf_coro_run";
+	__u64 addr;
+
+	bpf_kallsyms_lookup_name(name, sizeof(name), 0, &addr);
+}
+
+/*
+ * The queue "worker" states the type of a syscall program. Its continuation is code of
+ * such a program, also in a frame of the member start(): it calls a helper that only a
+ * syscall program has, and it takes a continuation out of the queue "sys".
+ */
+static __noinline __used void worked_as_syscall(void *frame)
+{
+	struct bpf_testmod_job_sys *cont;
+	__u64 *f = frame;
+
+	syscall_helper();
+	cont = bpf_testmod_job_sys_next();
+	if (cont)
+		bpf_testmod_job_sys_drop(cont);
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(ok_queue_type, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, job_work_first, worked_as_syscall, destroy);
+	return 0;
+}
+CASE(case_ok_queue_type, START(ok_queue_type));
+
+/* The destroy function of such a frame is code of a syscall program too. */
+static __noinline __used void destroy_as_syscall(void *frame)
+{
+	__u64 *f = frame;
+
+	syscall_helper();
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(ok_queue_type_destroy, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, job_work_first, ok_worked, destroy_as_syscall);
+	return 0;
+}
+CASE(case_ok_queue_type_destroy, START(ok_queue_type_destroy));
+
+/* It is not code of a member any more, so the queue "served" is not for it. */
+static __noinline __used void worked_takes_served(void *frame)
+{
+	struct bpf_testmod_job_cont *cont = bpf_testmod_job_next();
+	__u64 *f = frame;
+
+	if (cont)
+		bpf_testmod_job_cont_drop(cont);
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(queue_type_not_member, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, job_work_first, worked_takes_served, destroy);
+	return 0;
+}
+CASE(case_queue_type_not_member, START(queue_type_not_member));
+
+/*
+ * The queue "later" states no type. Its continuation is code of the program that suspended
+ * the job, here a member of the struct_ops, which does not have the helper.
+ */
+static __noinline __used void later_as_syscall(void *frame)
+{
+	__u64 *f = frame;
+
+	syscall_helper();
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(queue_no_type, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_defer, later_as_syscall, destroy);
+	return 0;
+}
+CASE(case_queue_no_type, START(queue_no_type));
+
+/* Nor can such code take a continuation out of the queue "sys". */
+static __noinline __used void later_takes_sys(void *frame)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+	__u64 *f = frame;
+
+	if (cont)
+		bpf_testmod_job_sys_drop(cont);
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(queue_no_type_sys, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_defer, later_takes_sys, destroy);
+	return 0;
+}
+CASE(case_queue_no_type_sys, START(queue_no_type_sys));
