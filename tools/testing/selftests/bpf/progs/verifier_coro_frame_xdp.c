@@ -245,7 +245,7 @@ int frame_in_callback(struct xdp_md *ctx)
 
 SEC("xdp")
 __description("coro_frame in a packet: a loop cannot have one in each trip")
-__failure __msg("acquires more than it releases")
+__failure __msg("R2 has a coro_frame in its memory already: a host lends its memory once")
 int frame_in_loop(struct xdp_md *ctx)
 {
 	__u64 *f;
