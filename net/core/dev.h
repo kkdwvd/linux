@@ -522,4 +522,25 @@ enum gro_result rx_ext_gro_receive(struct gro_node *gro, struct sk_buff *skb);
 DECLARE_STATIC_KEY_FALSE(rx_ext_merge_key);
 int rx_ext_merge(struct sk_buff *p, struct sk_buff *skb);
 
+bool rx_ext_steered(struct sk_buff *skb);
+bool backlog_enqueue(struct sk_buff *skb, int cpu);
+
+/*
+ * The control block of a packet that waits in the queue "backlog" with a frame suspended in
+ * its head. Nothing else stores the address in @owner there.
+ */
+struct rx_ext_cb {
+	const void *owner;
+	u32 gen;	/* the attachment of the frame, see rx_ext_gen */
+};
+
+#define RX_EXT_CB(skb)	((struct rx_ext_cb *)(skb)->cb)
+
+/* Did an extension put @skb, which comes off a backlog, there? */
+static inline bool rx_ext_backlogged(const struct sk_buff *skb)
+{
+	return RX_EXT && static_branch_unlikely(&rx_ext_key) &&
+	       RX_EXT_CB(skb)->owner == &rx_ext_gen;
+}
+
 #endif

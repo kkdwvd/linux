@@ -133,9 +133,14 @@ static struct bpf_computation_graph napi_graph = {
  * "complete": the packet is behind GRO. A flushed packet stands for all that were merged
  * into it.
  *
+ * "steered": the packet came off the backlog of the CPU that it was steered to.
+ *
  * At every node:
+ * - bpf_rx_backlog() suspends the packet into the queue "backlog" of a CPU, as RPS does.
+ *   process_backlog() resumes the continuation there at "steered". The kfunc declines if
+ *   the backlog is full, the CPU is not online or the device is down.
  * - bpf_rx_deliver() ends the invocation and hands the packet to the stack, past GRO: on
- *   the batch of its NAPI.
+ *   the batch of its NAPI in a poll, by __netif_receive_skb() in process_backlog().
  * - bpf_rx_native() ends the invocation with the kernel's own remainder of the path. For a
  *   packet at "arrived" that is GRO, with no frame. Elsewhere it is bpf_rx_deliver().
  * - bpf_rx_state() and bpf_rx_set_state() read and write the word of state that the
@@ -152,6 +157,7 @@ static struct bpf_computation_graph napi_graph = {
 enum {
 	RX_ARRIVED,	/* arrive() gets the packet here */
 	RX_COMPLETE,	/* resumed by GRO */
+	RX_STEERED,	/* resumed by process_backlog() */
 };
 
 /* resources */
@@ -162,21 +168,26 @@ enum {
 /* queues */
 enum {
 	RX_Q_GRO,
+	RX_Q_BACKLOG,
 };
 
 /* The packets that the node of a NAPI holds at most: GRO_HASH_BUCKETS * MAX_GRO_SKBS */
 #define RX_GRO_CAP	64
+/* The default of the sysctl netdev_max_backlog, which is the limit of a backlog */
+#define RX_BACKLOG_CAP	1000
 
 static const char *const rx_nodes[] = {
 	[RX_ARRIVED] = "arrived",
 	[RX_COMPLETE] = "complete",
+	[RX_STEERED] = "steered",
 };
 
 static const struct bpf_compute_resource rx_res[] = {
 	/*
 	 * The packet, with its device and its memory of a page pool. The keep time is
-	 * nominal: only a queue of the kernel takes a packet, and GRO's flush bounds the
-	 * wait. It is finite so that a program cannot park a packet in a queue of its own.
+	 * nominal: only queues of the kernel take a packet, and GRO's flush and the softirq
+	 * of the backlog's CPU bound the wait. It is finite so that a program cannot park a
+	 * packet in a queue of its own.
 	 */
 	[RX_RES_PACKET] = BPF_COMPUTE_RESOURCE("packet", 1000000000ULL,
 					       .ctx = BPF_COMPUTE_CTX_ATOMIC),
@@ -192,6 +203,11 @@ static const struct bpf_compute_queue rx_queues[] = {
 	[RX_Q_GRO] = BPF_COMPUTE_KERNEL_QUEUE("gro", BPF_COMPUTE_CTX_ATOMIC, .cap = RX_GRO_CAP,
 					      .full = BPF_COMPUTE_FOLD,
 					      .drop = BPF_COMPUTE_COMPLETE),
+	/* softnet_data::input_pkt_queue of a CPU, and the capacity counts for each CPU */
+	[RX_Q_BACKLOG] = BPF_COMPUTE_KERNEL_QUEUE("backlog", BPF_COMPUTE_CTX_ATOMIC,
+						  .cap = RX_BACKLOG_CAP,
+						  .full = BPF_COMPUTE_DECLINE,
+						  .drop = BPF_COMPUTE_COMPLETE),
 };
 
 static const struct bpf_compute_edge rx_edges[] = {
@@ -199,6 +215,12 @@ static const struct bpf_compute_edge rx_edges[] = {
 	BPF_COMPUTE_READ("bpf_rx_state"),
 	BPF_COMPUTE_READ("bpf_rx_set_state"),
 	BPF_COMPUTE_ENQ("bpf_rx_gro", RX_ARRIVED, RX_COMPLETE, RX_Q_GRO),
+	BPF_COMPUTE_ENQ("bpf_rx_backlog", RX_ARRIVED, RX_STEERED, RX_Q_BACKLOG,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_ENQ("bpf_rx_backlog", RX_COMPLETE, RX_STEERED, RX_Q_BACKLOG,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_ENQ("bpf_rx_backlog", RX_STEERED, RX_STEERED, RX_Q_BACKLOG,
+			.flags = BPF_COMPUTE_E_DECLINES),
 	/* The first end from every node is the one that a landing pad calls. */
 	BPF_COMPUTE_END("bpf_rx_native", BPF_COMPUTE_ANY),
 	BPF_COMPUTE_END("bpf_rx_deliver", BPF_COMPUTE_ANY),
