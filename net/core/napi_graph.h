@@ -138,9 +138,14 @@ static struct bpf_computation_graph napi_graph = {
  *   the batch of its NAPI.
  * - bpf_rx_native() ends the invocation with the kernel's own remainder of the path. For a
  *   packet at "arrived" that is GRO, with no frame. Elsewhere it is bpf_rx_deliver().
+ * - bpf_rx_state() and bpf_rx_set_state() read and write the word of state that the
+ *   packet has beside its frame.
  *
  * bpf_rx_native() is the end that a landing pad calls. No end abandons: an extension
  * cannot drop a packet.
+ *
+ * bpf_rx_ops.merge() combines the words of state of two packets where GRO merges them. It
+ * gets no invocation, so it calls no kfunc of the path.
  */
 
 /* nodes */
@@ -191,6 +196,8 @@ static const struct bpf_compute_queue rx_queues[] = {
 
 static const struct bpf_compute_edge rx_edges[] = {
 	BPF_COMPUTE_OP("bpf_coro_frame_alloc_skb", RX_ARRIVED, RX_ARRIVED),
+	BPF_COMPUTE_READ("bpf_rx_state"),
+	BPF_COMPUTE_READ("bpf_rx_set_state"),
 	BPF_COMPUTE_ENQ("bpf_rx_gro", RX_ARRIVED, RX_COMPLETE, RX_Q_GRO),
 	/* The first end from every node is the one that a landing pad calls. */
 	BPF_COMPUTE_END("bpf_rx_native", BPF_COMPUTE_ANY),
