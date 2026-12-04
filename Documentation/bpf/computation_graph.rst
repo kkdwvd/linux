@@ -634,6 +634,164 @@ that it runs cannot come back to it. There are two such cases:
 The test module shows all of this except a host, see
 ``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.
 
+The keeper of a queue
+~~~~~~~~~~~~~~~~~~~~~
+
+A subsystem does not have to write the code of a queue that programs resume.
+The kernel has a keeper for such a queue, in ``kernel/bpf/coro_queue.c`` and
+``<linux/bpf_coro_queue.h>``. The subsystem states the queue in its graph, and
+the keeper holds the queue to the rules above.
+
+The keeper has three parts. A ``struct bpf_coro_queue`` stands for one queue
+of one graph, and ``bpf_coro_queue_init()`` reads its rules from the graph. A
+``struct bpf_coro_instance`` is one instance of the queue: the queue of one
+device, of one thread or of one key. A ``struct bpf_coro_link`` is the place
+of one invocation in an instance. The subsystem embeds it in the object of the
+invocation, so a suspension allocates nothing.
+
+The subsystem writes this much for a queue:
+
+- The kfunc that suspends calls ``bpf_coro_queue_enqueue()`` for a frame with
+  a destroy function (``__coro_suspend``), or
+  ``bpf_coro_queue_enqueue_hosted()`` for a frame in its host
+  (``__coro_defer``, ``__coro_offer``). A bare frame is a frame in its host.
+- The dequeue kfunc calls ``bpf_coro_queue_dequeue()`` and returns the frame
+  of the link.
+- The drop kfunc calls ``bpf_coro_queue_drop()``. It finds the link of a
+  frame of the program with ``bpf_coro_queue_taken()``, and the link of a
+  frame in a host in the object around the frame.
+- Every end kfunc of the path calls ``bpf_coro_queue_done()`` first, and so
+  does a kfunc that suspends into a queue that the keeper does not keep. If
+  it returns false, the keeper is taking the invocation back and the kfunc
+  does nothing.
+- One callback, ``drop`` of the queue, ends an object by the drop path that
+  the graph gives the queue.
+- ``bpf_coro_instance_close()`` when an instance goes away, and for every
+  instance when the programs are detached.
+
+The keeper enforces the following.
+
+Capacity.
+  The capacity of the graph counts for each instance. An invocation that
+  finds its instance full follows the full policy. With
+  ``BPF_COMPUTE_DECLINE`` the enqueue function returns an error and nothing
+  has happened, so the kfunc declines. With ``BPF_COMPUTE_DROP_NEW`` the
+  invocation ends by the drop path. With ``BPF_COMPUTE_FOLD`` the capacity
+  counts for each object instead. An object has one link, so one invocation
+  of it is pending at most, and an instance takes any number of objects.
+  Before the subsystem starts an invocation for a request, it calls
+  ``bpf_coro_queue_fold()``. If an invocation of the object is pending, the
+  request becomes part of it under the lock of the instance, and no second
+  invocation starts.
+
+Order.
+  The queue has the levels that its graph states, four at most. Lower levels
+  leave first, and one level is first in, first out. An invocation whose key
+  is out of range does not wait.
+
+Who may resume.
+  A dequeue hands out the first invocation that the calling program may
+  resume by the rule of ``bpf_coro_prog_resumed_by()``, and skips the others.
+  A program that is not bound to the programs of the frames gets nothing.
+  The kfunc that suspends a frame in a host names the program of the frame,
+  so the rule holds for a bare frame too.
+
+The lease.
+  The lease of a queue is the smallest keep time of the resources that an
+  invocation holds at a node from which an edge suspends into the queue.
+  Each instance has one timer, for the invocation whose lease runs out
+  first. When it does, the keeper takes the invocation back. The instance is
+  stalled then: it takes no invocation until a program asks it for a
+  continuation again, because the programs did not serve it in time and the
+  next invocation would wait as long. A borrowed resource does not count for
+  the lease: its lease runs from the join of the opener.
+
+Taking back.
+  The keeper takes a pending invocation back when its lease runs out and
+  when its instance is closed. It ends an invocation the same way when a
+  program drops the handle, and when ``bpf_coro_queue_enqueue()`` cannot let
+  it wait. In each case the keeper runs the destroy function of the frame,
+  in the context that the graph gives the queue, and then calls ``drop``
+  with the cause. Both happen in a work item of the instance, on the
+  workqueue that the subsystem names, with no lock held. The callback is in
+  a read section of RCU, so it does not sleep. No destroy function runs for
+  a frame in a host. A program that holds the continuation of a frame can
+  call its destroy function, with the invocation at the target node of the
+  edge, and the function ends the invocation there.
+
+Continuations that programs hold.
+  The keeper counts an invocation that a program took out until the program
+  has given it back: it ended it, suspended it again, or dropped the handle.
+  ``bpf_coro_instance_close()`` takes back what is pending and waits for the
+  rest, and for the callbacks. It also waits for the kfuncs that took these
+  invocations from the programs, see "Letting go" below. An instance that
+  was closed can be freed.
+
+Queues that sleep.
+  The keeper keeps a queue with ``BPF_COMPUTE_Q_SLEEPS`` like any other. A
+  program calls a continuation of such a queue where it may sleep, and the
+  keeper holds no lock while the continuation runs. A program does not sleep
+  with a continuation in its hands, so a close waits for one call of each
+  continuation that is out, and that call may sleep. The destroy function of
+  a frame does not sleep, and the keeper runs it from its work item as for
+  every other queue. The close of such a queue waits for the programs that
+  may sleep, see "Letting go" below, so a program does not close it.
+
+One object.
+  ``bpf_coro_queue_take_back()`` takes one invocation back by its object, if
+  it is still pending. The caller ends it in its own context, and no
+  callback follows. This is for an opener at its join, and for a completion
+  that finds its request waiting. It works for a frame in a host.
+
+A busy object.
+  ``bpf_coro_link_idle()`` tells whether the keeper has an invocation of an
+  object: it waits, a program holds its continuation, or the keeper gives it
+  back. An object that is the host of its frame has one frame, so it starts
+  no invocation with a frame while its link is busy. A subsystem with a lock
+  of the object can fold on this, with no lock of the keeper. A request
+  comes with the lock of the object held. Whoever ends the invocation takes
+  that lock once the link is idle, and looks at the object then. So that
+  look serves every request that found the link busy, also while a program
+  holds the continuation. An end kfunc of an object that has one invocation
+  at a time can ask before it calls ``bpf_coro_queue_done()``: an idle link
+  means that the invocation was never suspended, and a busy one that the
+  caller is a function of the frame.
+
+Letting go.
+  The keeper lets go of an object when its link turns idle, and of an
+  instance when a close finds nothing of it left. Code that was under way at
+  that moment may use the object or the instance a little longer: the end
+  kfunc that called ``bpf_coro_queue_done()``, a kfunc that suspended the
+  invocation again or dropped its handle, and the work item that calls
+  ``drop``. All of it runs in a read section of RCU. The verifier has a
+  program call a continuation or a destroy function in one,
+  ``bpf_coro_queue_drop()`` enters one, and the work item enters one before
+  the link turns idle. A drop kfunc that ends the object in line enters one
+  itself. The resume function of a queue with ``BPF_COMPUTE_Q_SLEEPS`` is
+  the exception: the program that calls it may sleep, and runs in a read
+  section of RCU Tasks Trace. ``bpf_coro_queue_synchronize()`` waits for
+  these sections, so no such code runs when it returns.
+  ``bpf_coro_instance_close()`` calls it, unless no program has taken a
+  continuation out of the instance since the last close. A subsystem that
+  frees one object while its instance stays lets no invocation of the object
+  start any more, waits until ``bpf_coro_link_idle()`` is true, and calls it
+  then. For a queue that sleeps the wait is for every program that may
+  sleep, so no program waits that way, and no code that holds a lock that
+  such a program needs.
+
+All functions except ``bpf_coro_instance_close()`` and
+``bpf_coro_queue_synchronize()`` can be called from process context, from
+softirq context and with interrupts off: the lock of an instance is a raw
+spinlock.
+
+The keeper does not keep an ordered queue, a custom queue, a queue with
+``BPF_COMPUTE_WAIT`` or a queue that only the kernel resumes. A path whose
+programs can park an invocation after they took it out of a kept queue cannot
+use it either, because no kfunc sees such an invocation leave the program.
+
+The test module has a path whose queues the keeper keeps, see
+``tools/testing/selftests/bpf/test_kmods/bpf_testmod_item.c``.
+
 4. Limits
 =========
 
