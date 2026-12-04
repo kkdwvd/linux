@@ -430,6 +430,14 @@ memory that it found a frame with ``bpf_coro_frame_in()``::
                                                     struct napi_struct *napi__coro_host,
                                                     struct bpf_prog_aux *aux)
 
+A host lends its memory once. The verifier refuses a call of the kfunc with a
+host that has a frame of the program in its memory, also in a continuation of
+that frame. A second frame would be the same memory as the first. A global
+function and an extension program are verified on their own, and do not see a
+frame that their caller has in the program context. So the kfunc of a host that
+is the program context refuses at run time as well, as
+``bpf_coro_frame_alloc_xdp()`` does.
+
 2.3.11 __coro_suspend Annotation
 --------------------------------
 
