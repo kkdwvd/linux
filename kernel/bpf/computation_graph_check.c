@@ -49,7 +49,10 @@
  *    relies on this.
  *
  * 7. Borrowing. A child path borrows a resource under the same name, with the same keep
- *    and context, as its opener lends it.
+ *    and context, as its opener lends it. An edge of the opener releases each resource
+ *    that it lends, or ends the invocation at a node that holds it. That edge is the join,
+ *    where the kernel waits for the children. Without it nothing says when the children
+ *    have to be done.
  *
  * 8. Order. An invocation cannot pass an ordered queue in line. At a node that suspends
  *    into an ordered queue, the only edges that a program can take are suspensions into
@@ -616,6 +619,29 @@ static void compute_prog_nodes(struct compute_check *c)
 	c->d->prog_nodes = nodes;
 }
 
+/*
+ * Return true if an edge releases resource @res. An end at a node that holds the resource
+ * releases it too.
+ */
+static bool compute_releases(struct compute_check *c, u32 res)
+{
+	const struct bpf_computation_graph *g = c->g;
+	const struct bpf_compute_edge *e;
+	u32 i, j;
+
+	for (i = 0, e = g->edges; i < g->nr_edges; i++, e++) {
+		if (e->rel & BIT(res))
+			return true;
+		if (e->kind != BPF_COMPUTE_END)
+			continue;
+		for (j = 0; j < g->nr_nodes; j++)
+			if ((e->from == BPF_COMPUTE_ANY || e->from == j) &&
+			    (c->d->held[j] & BIT(res)))
+				return true;
+	}
+	return false;
+}
+
 /* Rule 7 */
 static void compute_check_spawns(struct compute_check *c)
 {
@@ -637,6 +663,10 @@ static void compute_check_spawns(struct compute_check *c)
 		for (j = 0, r = g->res; j < g->nr_res; j++, r++) {
 			if (!(s->borrows & BIT(j)))
 				continue;
+			/* The edge that releases a lent resource is the join. */
+			if (!compute_releases(c, j))
+				compute_bad(c, "resource %s is lent to path %s, but no edge releases it, so there is no join",
+					    r->name, s->child);
 			for (k = 0, cr = child->res; k < child->nr_res; k++, cr++)
 				if (!strcmp(cr->name, r->name))
 					break;

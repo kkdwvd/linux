@@ -408,6 +408,13 @@ struct bpf_compute_entry {
  * The opener may have children for as long as it holds every resource in @borrows. The
  * edge that releases one of them is the join: the kernel waits there until every child has
  * ended. An opener that lends nothing does not wait for its children.
+ *
+ * An end at a node that holds a lent resource releases it, so it is a join too. The graph
+ * has a join for each resource in @borrows.
+ *
+ * The lease of a borrowed resource runs from the join. A child may wait in a queue while
+ * its opener does other work, and that time does not count. Once the opener is at the join,
+ * a child may stay pending for the keep of the resource. Then the kernel takes it back.
  */
 struct bpf_compute_spawn {
 	const char *child;

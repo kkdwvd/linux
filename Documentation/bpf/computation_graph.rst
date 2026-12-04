@@ -316,6 +316,14 @@ edge that releases a lent resource is the join: the kernel waits there until
 every child has ended. An opener that lends nothing does not wait for its
 children.
 
+An end at a node that holds a lent resource releases it, so it is a join too.
+The graph has a join for each resource that it lends.
+
+The lease of a borrowed resource runs from the join. A child may wait in a
+queue while its opener does other work, and that time does not count. Once
+the opener is at the join, a child may stay pending for the keep time of the
+resource. Then the kernel takes it back.
+
 3. Who enforces what
 ====================
 
@@ -354,7 +362,8 @@ message. The rules are:
 6. Every node at which a program can hold an invocation has an end. Every
    program queue has a dequeue kfunc and a drop kfunc.
 7. A child path borrows a resource with the same name, keep time and context
-   as its opener lends it.
+   as its opener lends it. An edge of the opener releases each resource that
+   it lends, or ends the invocation at a node that holds it.
 8. An invocation cannot pass an ordered queue in line. An ordered queue that
    programs resume is of struct_ops type.
 9. A queue whose continuations may sleep is served in a task, in a context
