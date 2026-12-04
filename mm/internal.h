@@ -1233,6 +1233,25 @@ unsigned long reclaim_pages(struct list_head *folio_list);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					    struct list_head *folio_list);
 
+struct swap_io_ctx;
+
+/* What reclaim_folio_write() left to do with a folio. */
+enum folio_write {
+	/* Not written, and locked. Keep it. */
+	FOLIO_WRITE_KEEP,
+	/* Not written, and locked. Activate it. */
+	FOLIO_WRITE_ACTIVATE,
+	/* Written, and unlocked: under writeback, or dirty again. Keep it. */
+	FOLIO_WRITE_PENDING,
+	/* Written at once and locked again, but dirty or under writeback. Keep it. */
+	FOLIO_WRITE_REDIRTIED,
+	/* Clean, and locked. Try to free it. */
+	FOLIO_WRITE_CLEAN,
+};
+
+enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list);
+
 enum ttu_flags;
 struct tlbflush_unmap_batch;
 
