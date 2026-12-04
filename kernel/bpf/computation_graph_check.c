@@ -15,14 +15,15 @@
  * 1. Resources depend only on the node. Every route to a node must leave the invocation
  *    holding the same resources. An edge can only release a resource that is held, and can
  *    only acquire one that is not held. The verifier can then tell what a program holds
- *    from the node alone, and a loop in the graph cannot leak a resource.
+ *    from the node alone, and a loop in the graph cannot leak a resource. An open is a
+ *    route too: it brings a new invocation to its node with what the edge acquires.
  *
  * 2. Resources and context. A resource can require context properties. An entry at a node
  *    that holds the resource must provide them, and so must a queue that takes an
  *    invocation holding it. The verifier requires them from the caller of an operation that
- *    acquires or releases the resource, and of an end at a node that holds it (see
- *    bpf_compute_edge_ctx()). With BPF_COMPUTE_CTX_SELF this keeps a resource of the
- *    entering task with that task.
+ *    acquires or releases the resource, of an end at a node that holds it, and of an open
+ *    that acquires it (see bpf_compute_edge_ctx()). With BPF_COMPUTE_CTX_SELF this keeps a
+ *    resource of the entering task with that task.
  *
  * 3. Leases. An invocation can only be suspended at a node where everything it holds may
  *    wait (keep > 0). If the lease there is finite, the queue needs a capacity, so that the
@@ -91,6 +92,7 @@ static const char *compute_kind_str(u8 kind)
 		[BPF_COMPUTE_PARK]	= "park",
 		[BPF_COMPUTE_DEQ]	= "dequeue",
 		[BPF_COMPUTE_DROP]	= "drop",
+		[BPF_COMPUTE_OPEN]	= "open",
 	};
 
 	return kind < ARRAY_SIZE(str) ? str[kind] : "edge";
@@ -272,6 +274,17 @@ static void compute_check_edge(struct compute_check *c, const struct bpf_compute
 		if (!any || e->to != BPF_COMPUTE_ANY || res)
 			compute_bad(c, "%s %s must not name a node or resources", kind, name);
 		break;
+	case BPF_COMPUTE_OPEN:
+		kfunc = false;
+		if (!e->kfunc)
+			compute_bad(c, "an open has no kfunc");
+		/* The invocation is new: it comes from no node and has nothing to release. */
+		if (e->from != BPF_COMPUTE_NONE || e->rel)
+			compute_bad(c, "%s %s must not name a source node or resources to release",
+				    kind, name);
+		if (e->to >= g->nr_nodes)
+			compute_bad(c, "%s %s does not name a node of the graph", kind, name);
+		break;
 	default:
 		compute_bad(c, "edge %s has an unknown kind", name);
 		return;
@@ -333,6 +346,9 @@ static void compute_check_kfuncs(struct compute_check *c)
 			if (a->kind != b->kind)
 				compute_bad(c, "kfunc %s is used as a %s and as a %s", a->kfunc,
 					    compute_kind_str(b->kind), compute_kind_str(a->kind));
+			/* The verifier gives the new invocation its node from the kfunc alone. */
+			else if (a->kind == BPF_COMPUTE_OPEN)
+				compute_bad(c, "kfunc %s has two open edges", a->kfunc);
 			else if (a->from == b->from || a->from == BPF_COMPUTE_ANY ||
 				 b->from == BPF_COMPUTE_ANY)
 				compute_bad(c, "kfunc %s has two edges from %s", a->kfunc,
@@ -360,7 +376,10 @@ static bool compute_reach(struct compute_check *c, u8 node, u32 held,
 	return false;
 }
 
-/* Derive the resources held and the lease at every node, starting from node 0. */
+/*
+ * Derive the resources held and the lease at every node, starting from node 0 and from the
+ * nodes of the opens.
+ */
 static void compute_derive(struct compute_check *c)
 {
 	const struct bpf_computation_graph *g = c->g;
@@ -371,6 +390,10 @@ static void compute_derive(struct compute_check *c)
 
 	c->reached = BIT(0);
 	c->d->held[0] = g->held;
+	/* An open brings a new invocation to its node, with what the edge acquires. */
+	for (i = 0, e = g->edges; i < g->nr_edges; i++, e++)
+		if (e->kind == BPF_COMPUTE_OPEN)
+			compute_reach(c, e->to, e->acq, e);
 	while (more && !c->nerr) {
 		more = false;
 		for (i = 0, e = g->edges; i < g->nr_edges; i++, e++) {
@@ -469,6 +492,9 @@ static void compute_check_order(struct compute_check *c)
 		    (g->queues[e->queue].flags & BPF_COMPUTE_Q_ORDERED))
 			ordered |= BIT(e->from);
 	for (i = 0, e = g->edges; i < g->nr_edges; i++, e++) {
+		/* An open starts at no node. */
+		if (e->kind == BPF_COMPUTE_OPEN)
+			continue;
 		/* An edge from every node does not move the invocation. The kernel runs the rest. */
 		if (e->from == BPF_COMPUTE_ANY || !(ordered & BIT(e->from)) ||
 		    e->kind == BPF_COMPUTE_END || (e->kind == BPF_COMPUTE_OP && !e->kfunc))
@@ -557,13 +583,19 @@ static void compute_check_entries(struct compute_check *c)
 	}
 }
 
-/* Find every node that a program can take an invocation to, starting from the entries. */
+/*
+ * Find every node that a program can take an invocation to, starting from the entries and
+ * from the nodes of the opens.
+ */
 static void compute_prog_nodes(struct compute_check *c)
 {
 	const struct bpf_computation_graph *g = c->g;
 	const struct bpf_compute_edge *e;
 	u32 i, nodes = c->d->prog_nodes, old;
 
+	for (i = 0, e = g->edges; i < g->nr_edges; i++, e++)
+		if (e->kind == BPF_COMPUTE_OPEN)
+			nodes |= BIT(e->to);
 	do {
 		old = nodes;
 		for (i = 0, e = g->edges; i < g->nr_edges; i++, e++) {

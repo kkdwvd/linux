@@ -247,9 +247,18 @@ Kind                     What the kfunc does
                          invocation at a node, for a custom queue.
 ``BPF_COMPUTE_DEQ``      takes a continuation out of a program queue
 ``BPF_COMPUTE_DROP``     gives a continuation back without resuming it
+``BPF_COMPUTE_OPEN``     returns a new invocation at a node
 ======================== ==================================================
 
 An edge from ``BPF_COMPUTE_ANY`` is allowed at every node.
+
+An open kfunc returns a new invocation. Its edge names the node that the
+invocation starts at and the resources that it starts with. The caller takes
+these resources over, so it needs the context that they require, like the
+caller of an operation that acquires them. The kfunc is ``KF_ACQUIRE``, and
+``KF_RET_NULL`` if it can fail. A kfunc has one open edge. The invocation
+enters the path in the code that calls the kfunc: on its CPU, in its address
+space, and inside the call that this code runs in.
 
 An edge can have three flags:
 
@@ -272,6 +281,10 @@ An entry names a struct_ops member that the kernel calls with an invocation.
 The invocation is the member's ``__ref`` argument that points to the object
 of the path. A server is a member that gets no invocation. The kernel calls
 it to serve a program queue, for example from a worker.
+
+A program that is no struct_ops member has no entry. It gets an invocation
+from an open kfunc, see 2.4. A member can call an open kfunc too, to make a
+request of a path.
 
 2.6 Children
 ------------
@@ -303,7 +316,7 @@ A graph that would fail to register then fails the build with the same
 message. The rules are:
 
 1. Resources depend only on the node. Every route to a node leaves the
-   invocation with the same resources.
+   invocation with the same resources. An open is a route to its node.
 2. An entry or a queue provides the context that the resources held there
    require.
 3. An invocation is only suspended where everything it holds may wait. A
@@ -337,6 +350,10 @@ the code started in. It checks that:
 - A kfunc of the graph is called with the invocation that the program holds,
   at a node that the kfunc has an edge from, in a context that has what the
   edge requires.
+- An open kfunc returns an invocation at the node of its edge, in a context
+  that has what the edge and the resources of the new invocation require. If
+  the kfunc may return NULL, the program has the invocation once it has
+  checked the pointer.
 - An operation moves the invocation to the target node. An operation that
   may decline leaves two outcomes, and the program has to handle both. The
   verifier knows the byte that the ``bool`` is returned in and nothing of the
