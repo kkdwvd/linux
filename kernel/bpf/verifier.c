@@ -1750,7 +1750,10 @@ static void release_reference_state(struct bpf_verifier_state *state, int idx)
 	return;
 }
 
-/* bpf_rcu_read_unlock() or bpf_preempt_enable() is done, see release_reference_state() */
+/*
+ * bpf_rcu_read_unlock(), bpf_preempt_enable() or bpf_local_bh_enable() is done, see
+ * release_reference_state()
+ */
 static void release_context_state(struct bpf_verifier_state *state)
 {
 	struct bpf_func_state *frame;
@@ -1761,6 +1764,7 @@ static void release_context_state(struct bpf_verifier_state *state)
 		frame->entry_rcu_locks = min(frame->entry_rcu_locks, state->active_rcu_locks);
 		frame->entry_preempt_locks = min(frame->entry_preempt_locks,
 						 state->active_preempt_locks);
+		frame->entry_bh_locks = min(frame->entry_bh_locks, state->active_bh_locks);
 	}
 }
 
@@ -5449,15 +5453,33 @@ static bool in_sleepable(struct bpf_verifier_env *env)
 }
 
 /*
+ * Can @st not turn bottom halves on or off? local_bh_enable() wants IRQs on. On PREEMPT_RT the
+ * first local_bh_disable() of a task takes a lock of the cpu only if the task can be preempted,
+ * and the last local_bh_enable() gives it back only then: with preemption off another task of
+ * the cpu may be in such a region, whose count the call upsets. Elsewhere preemption may be off,
+ * see bpf_local_bh_disable().
+ */
+static bool bh_turn_refused(const struct bpf_verifier_state *st)
+{
+	return st->active_irq_id || (IS_ENABLED(CONFIG_PREEMPT_RT) && st->active_preempt_locks);
+}
+
+/* The regions of two units take an eighth of the softirq count, see BPF_MAX_BH_REGIONS. */
+static_assert(2 * BPF_MAX_BH_REGIONS * SOFTIRQ_DISABLE_OFFSET <= SOFTIRQ_MASK / 8);
+
+/*
  * The non-sleepable programs and sleepable programs with explicit bpf_rcu_read_lock()
- * can dereference RCU protected pointers and result is PTR_TRUSTED. Code whose context has
- * bottom halves disabled is in a read section of RCU as well, see BPF_COMPUTE_CTX_BH_OFF:
- * local_bh_disable() takes rcu_read_lock() where it does not disable preemption.
+ * can dereference RCU protected pointers and result is PTR_TRUSTED. A region with preemption
+ * or bottom halves off is a read section of RCU as well, and bpf_local_bh_disable() takes
+ * rcu_read_lock() for what asks lockdep. So is code whose context has bottom halves disabled,
+ * see BPF_COMPUTE_CTX_BH_OFF: local_bh_disable() takes rcu_read_lock() where it does not
+ * disable preemption.
  */
 static bool in_rcu_cs(struct bpf_verifier_env *env)
 {
 	return env->cur_state->active_rcu_locks ||
 	       env->cur_state->active_preempt_locks ||
+	       env->cur_state->active_bh_locks ||
 	       env->cur_state->active_locks ||
 	       env->cur_state->active_irq_id ||
 	       !in_sleepable(env) ||
@@ -12956,8 +12978,10 @@ static int setup_func_entry(struct bpf_verifier_env *env, int subprog, int calls
 	callee->entry_refs = state->acquired_refs;
 	callee->entry_rcu_locks = state->active_rcu_locks;
 	callee->entry_preempt_locks = state->active_preempt_locks;
+	callee->entry_bh_locks = state->active_bh_locks;
 	callee->call_rcu_locks = state->active_rcu_locks;
 	callee->call_preempt_locks = state->active_preempt_locks;
+	callee->call_bh_locks = state->active_bh_locks;
 	bpf_pad_note_args(callee, caller);
 	err = set_callee_state_cb(env, caller, callee, callsite);
 	if (err)
@@ -13424,7 +13448,8 @@ static bool func_is_on_its_own(struct bpf_verifier_env *env, struct bpf_verifier
 	if (env->path_sensitive)
 		return false;
 	if (sub->releases_inherited &&
-	    (state->acquired_refs || state->active_rcu_locks || state->active_preempt_locks))
+	    (state->acquired_refs || state->active_rcu_locks || state->active_preempt_locks ||
+	     state->active_bh_locks))
 		return false;
 	/* what must not be done in that callback is refused by looking at the frames */
 	if (in_rbtree_lock_required_cb(env))
@@ -13511,8 +13536,10 @@ static int call_func_on_its_own(struct bpf_verifier_env *env, int subprog, int i
 	callee->entry_refs = entry.acquired_refs;
 	callee->entry_rcu_locks = entry.active_rcu_locks;
 	callee->entry_preempt_locks = entry.active_preempt_locks;
+	callee->entry_bh_locks = entry.active_bh_locks;
 	callee->call_rcu_locks = entry.active_rcu_locks;
 	callee->call_preempt_locks = entry.active_preempt_locks;
+	callee->call_bh_locks = entry.active_bh_locks;
 	bpf_pad_note_args(callee, NULL);
 
 	account_current_path(env);
@@ -13657,7 +13684,8 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 	moved = callee->entry_refs == nheld && moved_invocation_of_caller(caller, exit);
 	if (callee->entry_refs < nheld || (exit->invalidated_non_owning && nheld) ||
 	    callee->entry_rcu_locks < caller->active_rcu_locks ||
-	    callee->entry_preempt_locks < caller->active_preempt_locks || found_null || moved) {
+	    callee->entry_preempt_locks < caller->active_preempt_locks ||
+	    callee->entry_bh_locks < caller->active_bh_locks || found_null || moved) {
 		if (exit->speculative)
 			return -EACCES;
 		if (env->log.level & BPF_LOG_LEVEL2)
@@ -13903,6 +13931,27 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			operation = bpf_diag_fmt(env, "global function %s()", sub_name);
 			bpf_diag_ctx_active(env, *insn_idx, operation, BPF_DIAG_CONTEXT_LOCK,
 					    "Release the lock before calling the global function, or use a static function instead.");
+			return -EINVAL;
+		}
+
+		/*
+		 * It is verified without what its caller holds, and the two kfuncs are not for
+		 * a region with IRQs off, nor on PREEMPT_RT with preemption off, see
+		 * check_kfunc_call().
+		 */
+		if (env->subprog_info[subprog].might_disable_bh && bh_turn_refused(state)) {
+			verbose(env, "global function %s() may disable bottom halves, and cannot be called with IRQs off%s\n",
+				sub_name, IS_ENABLED(CONFIG_PREEMPT_RT) ? " or preemption off" : "");
+			return -EINVAL;
+		}
+		/*
+		 * Its regions would open inside those of its caller, and those of what it calls
+		 * inside its own: a chain of global functions has no end that bounds the sum, see
+		 * BPF_MAX_BH_REGIONS.
+		 */
+		if (env->subprog_info[subprog].might_disable_bh && state->active_bh_locks) {
+			verbose(env, "global function %s() may disable bottom halves, and cannot be called in a region with bottom halves off\n",
+				sub_name);
 			return -EINVAL;
 		}
 
@@ -14238,6 +14287,11 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	}
 	if (st->active_locks || st->active_irq_id) {
 		verbose(env, "a parked coro_frame cannot be called with a lock held or with IRQs off\n");
+		return -EACCES;
+	}
+	/* its continuation may disable bottom halves, see bpf_local_bh_disable() */
+	if (bh_turn_refused(st)) {
+		verbose(env, "a parked coro_frame cannot be called with preemption off on PREEMPT_RT\n");
 		return -EACCES;
 	}
 	err = require_callx_jit(env);
@@ -15034,6 +15088,14 @@ static int check_resource_leak(struct bpf_verifier_env *env, bool check_lock, co
 		return -EINVAL;
 	}
 
+	if (check_lock && env->cur_state->active_bh_locks) {
+		verbose(env, "%s cannot be used inside bpf_local_bh_disable-ed region\n", prefix);
+		bpf_diag_ctx_active(
+			env, env->insn_idx, prefix, BPF_DIAG_CONTEXT_BH,
+			"Call bpf_local_bh_enable() before this operation on every path.");
+		return -EINVAL;
+	}
+
 	return 0;
 }
 
@@ -15219,6 +15281,8 @@ static const char *non_sleepable_context_description(struct bpf_verifier_env *en
 			return "rcu_read_lock region";
 		if (env->cur_state->active_preempt_locks)
 			return "non-preemptible region";
+		if (env->cur_state->active_bh_locks)
+			return "bottom-half-disabled region";
 		if (env->cur_state->active_irq_id)
 			return "IRQ-disabled region";
 		if (env->cur_state->active_locks)
@@ -16453,6 +16517,8 @@ enum special_kfunc_type {
 	KF_bpf_wq_set_callback,
 	KF_bpf_preempt_disable,
 	KF_bpf_preempt_enable,
+	KF_bpf_local_bh_disable,
+	KF_bpf_local_bh_enable,
 	KF_bpf_iter_css_task_new,
 	KF_bpf_session_cookie,
 	KF_bpf_get_kmem_cache,
@@ -16544,6 +16610,8 @@ BTF_ID(func, bpf_throw)
 BTF_ID(func, bpf_wq_set_callback)
 BTF_ID(func, bpf_preempt_disable)
 BTF_ID(func, bpf_preempt_enable)
+BTF_ID(func, bpf_local_bh_disable)
+BTF_ID(func, bpf_local_bh_enable)
 #ifdef CONFIG_CGROUPS
 BTF_ID(func, bpf_iter_css_task_new)
 #else
@@ -16928,6 +16996,16 @@ static bool is_kfunc_bpf_preempt_enable(struct bpf_call_arg_meta *meta)
 	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_preempt_enable]);
 }
 
+static bool is_kfunc_bpf_local_bh_disable(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_local_bh_disable]);
+}
+
+static bool is_kfunc_bpf_local_bh_enable(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_local_bh_enable]);
+}
+
 /* These write to what their first argument, a dynptr, points to */
 BTF_SET_START(dynptr_write_kfuncs)
 BTF_ID(func, bpf_dynptr_copy)
@@ -16963,6 +17041,23 @@ bool bpf_is_kfunc_pkt_changing(struct bpf_call_arg_meta *meta)
 bool bpf_is_task_park_kfunc(struct bpf_call_arg_meta *meta)
 {
 	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_task_park]);
+}
+
+/*
+ * Does the kfunc give the program a coroutine frame that it can call, see check_coro_callx()?
+ * It parks a frame, which the program takes out of a map later, or it takes a continuation
+ * out of a queue of a computation graph.
+ */
+bool bpf_is_coro_frame_kfunc(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_coro_park_xdp]) ||
+	       is_kfunc_call(meta, special_kfunc_list[KF_bpf_coro_park_syscall]) ||
+	       (meta->kfunc_flags & KF_CORO_DEQ);
+}
+
+bool bpf_is_local_bh_kfunc(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_bpf_local_bh_disable(meta) || is_kfunc_bpf_local_bh_enable(meta);
 }
 
 static u32 kfunc_abi_slots(const struct btf_func_model *fm)
@@ -19696,6 +19791,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
 	bool sleepable, rcu_lock, rcu_unlock, preempt_disable, preempt_enable, nmi_prog;
+	bool bh_disable, bh_enable;
 	struct bpf_reg_state *regs = cur_regs(env), unwound_r0;
 	bool hosted = false;
 	int host_id = 0;
@@ -19969,6 +20065,21 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	preempt_disable = is_kfunc_bpf_preempt_disable(&meta);
 	preempt_enable = is_kfunc_bpf_preempt_enable(&meta);
 
+	bh_disable = is_kfunc_bpf_local_bh_disable(&meta);
+	bh_enable = is_kfunc_bpf_local_bh_enable(&meta);
+	/*
+	 * local_bh_enable() runs the softirqs that are pending, with IRQs on, and no kfunc is
+	 * called with a lock held but those that are named, see do_check_insn(). Preemption
+	 * may be off, and the region nests with one of preemption in either order, as two
+	 * regions of preemption do. Not on PREEMPT_RT, where local_bh_disable() counts on a task
+	 * that can be preempted, see bh_turn_refused().
+	 */
+	if ((bh_disable || bh_enable) && bh_turn_refused(env->cur_state)) {
+		verbose(env, "%s cannot be called with IRQs off%s\n", func_name,
+			IS_ENABLED(CONFIG_PREEMPT_RT) ? " or preemption off" : "");
+		return -EINVAL;
+	}
+
 	if (rcu_lock) {
 		bpf_pad_note_section(env, BPF_PAD_RCU, true);
 		env->cur_state->active_rcu_locks++;
@@ -19990,6 +20101,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		if (!in_rcu_cs(env))
 			invalidate_rcu_protected_refs(env);
 	} else if (preempt_disable) {
+		/* the count shares a word with that of bpf_local_bh_disable() */
+		if (env->cur_state->active_preempt_locks == U16_MAX) {
+			verbose(env, "too many nested calls of %s\n", func_name);
+			return -E2BIG;
+		}
 		bpf_pad_note_section(env, BPF_PAD_PREEMPT, true);
 		env->cur_state->active_preempt_locks++;
 		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_PREEMPT, true,
@@ -20007,6 +20123,32 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		release_context_state(env->cur_state);
 		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_PREEMPT, false,
 					env->cur_state->active_preempt_locks);
+		if (!in_rcu_cs(env))
+			invalidate_rcu_protected_refs(env);
+	} else if (bh_disable) {
+		if (env->cur_state->active_bh_locks >= BPF_MAX_BH_REGIONS) {
+			verbose(env, "too many nested calls of %s: at most %d regions are open at a time\n",
+				func_name, BPF_MAX_BH_REGIONS);
+			return -E2BIG;
+		}
+		bpf_pad_note_section(env, BPF_PAD_BH, true);
+		env->cur_state->active_bh_locks++;
+		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_BH, true,
+					env->cur_state->active_bh_locks);
+	} else if (bh_enable) {
+		if (env->cur_state->active_bh_locks == 0) {
+			verbose(env, "unmatched attempt to enable bottom halves (kernel function %s)\n",
+				func_name);
+			bpf_diag_ctx_underflow(
+				env, insn_idx, func_name, BPF_DIAG_CONTEXT_BH,
+				"Remove the extra bpf_local_bh_enable() call, or ensure this path first disables bottom halves.");
+			return -EINVAL;
+		}
+		bpf_pad_note_section(env, BPF_PAD_BH, false);
+		env->cur_state->active_bh_locks--;
+		release_context_state(env->cur_state);
+		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_BH, false,
+					env->cur_state->active_bh_locks);
 		if (!in_rcu_cs(env))
 			invalidate_rcu_protected_refs(env);
 	}
@@ -25127,7 +25269,8 @@ static void note_error(struct bpf_verifier_env *env, int err);
 
 static u32 held_cnt(const struct bpf_verifier_state *st)
 {
-	return st->acquired_refs + st->active_rcu_locks + st->active_preempt_locks;
+	return st->acquired_refs + st->active_rcu_locks + st->active_preempt_locks +
+	       st->active_bh_locks;
 }
 
 /* The current state enters @loop in @frame. It is in trip 0. */
@@ -25675,7 +25818,8 @@ static bool frame_holds_resources(const struct bpf_verifier_state *st)
 
 	return st->acquired_refs != frame->entry_refs || frame->took_locks ||
 	       st->active_rcu_locks != frame->call_rcu_locks ||
-	       st->active_preempt_locks != frame->call_preempt_locks;
+	       st->active_preempt_locks != frame->call_preempt_locks ||
+	       st->active_bh_locks != frame->call_bh_locks;
 }
 
 /*
@@ -25927,7 +26071,7 @@ static int release_frame_resources(struct bpf_verifier_env *env, const struct bp
 {
 	struct bpf_verifier_state *st = env->cur_state;
 	struct bpf_func_state *frame = cur_func(env);
-	u32 rcu, preempt, refs = st->acquired_refs;
+	u32 rcu, preempt, bh, refs = st->acquired_refs;
 	struct bpf_reference_state *ref;
 	int id, err;
 
@@ -25962,17 +26106,21 @@ static int release_frame_resources(struct bpf_verifier_env *env, const struct bp
 	 */
 	rcu = min(st->active_rcu_locks, frame->call_rcu_locks);
 	preempt = min(st->active_preempt_locks, frame->call_preempt_locks);
+	bh = min(st->active_bh_locks, frame->call_bh_locks);
 	if (plan) {
 		rcu -= min(rcu, plan->outside[BPF_PAD_RCU]);
 		preempt -= min(preempt, plan->outside[BPF_PAD_PREEMPT]);
+		bh -= min(bh, plan->outside[BPF_PAD_BH]);
 	}
 	st->active_rcu_locks = rcu;
 	st->active_preempt_locks = preempt;
+	st->active_bh_locks = bh;
 	if (!in_rcu_cs(env))
 		invalidate_rcu_protected_refs(env);
 	/* After the pad the caller is in the sections of its call, wherever the callee left. */
 	st->active_rcu_locks = frame->call_rcu_locks;
 	st->active_preempt_locks = frame->call_preempt_locks;
+	st->active_bh_locks = frame->call_bh_locks;
 	return 0;
 }
 
@@ -29577,6 +29725,14 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 			if (prog->aux->might_sleep && !tgt_might_sleep) {
 				bpf_log(log,
 					"Extension program may sleep, while original does not\n");
+				return -EINVAL;
+			}
+			/* the callers of the original were verified with what it may do */
+			if (prog->aux->might_disable_bh &&
+			    !(aux->func ? aux->func[subprog]->aux->might_disable_bh
+					: aux->might_disable_bh)) {
+				bpf_log(log,
+					"Extension program may disable bottom halves, while original does not\n");
 				return -EINVAL;
 			}
 		}
