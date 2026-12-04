@@ -432,6 +432,42 @@ extern void bpf_testmod_turn_drop(struct bpf_testmod_turn_cont *cont) __weak __k
 extern void bpf_testmod_turn_done(struct bpf_testmod_turn *turn) __weak __ksym;
 extern void bpf_testmod_turn_abandon(struct bpf_testmod_turn *turn) __weak __ksym;
 extern int bpf_testmod_turn_result(void) __weak __ksym;
+/* The path "testmod_item", see bpf_testmod_item.c */
+struct bpf_testmod_item;
+struct bpf_testmod_item_on_shelf;
+struct bpf_testmod_item_in_batch;
+struct bpf_testmod_item_at_desk;
+
+extern __u32 bpf_testmod_item_id(struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_nap(struct bpf_testmod_item *item) __weak __ksym;
+extern bool bpf_testmod_item_busy(struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_lend(struct bpf_testmod_item *item) __weak __ksym;
+extern bool bpf_testmod_item_shelve(void *frame, struct bpf_testmod_item *item,
+				    __u32 level) __weak __ksym;
+extern struct bpf_testmod_item_on_shelf *bpf_testmod_item_shelf_next(__u32 key) __weak __ksym;
+extern void bpf_testmod_item_shelf_drop(struct bpf_testmod_item_on_shelf *cont) __weak __ksym;
+extern void bpf_testmod_item_batch(void *frame, struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_batch_hosted(void *frame,
+					  struct bpf_testmod_item *item) __weak __ksym;
+extern struct bpf_testmod_item_in_batch *bpf_testmod_item_batch_next(__u32 key) __weak __ksym;
+extern void bpf_testmod_item_batch_drop(struct bpf_testmod_item_in_batch *cont) __weak __ksym;
+extern void bpf_testmod_item_desk(void *frame, struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_desk_hosted(void *frame,
+					 struct bpf_testmod_item *item) __weak __ksym;
+extern struct bpf_testmod_item_at_desk *bpf_testmod_item_desk_next(__u32 key) __weak __ksym;
+extern void bpf_testmod_item_desk_drop(struct bpf_testmod_item_at_desk *cont) __weak __ksym;
+extern void bpf_testmod_item_done(struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_abandon(struct bpf_testmod_item *item) __weak __ksym;
+extern int bpf_testmod_item_run(__u32 id) __weak __ksym;
+extern int bpf_testmod_item_result(__u32 id) __weak __ksym;
+extern int bpf_testmod_item_live_nr(void) __weak __ksym;
+extern int bpf_testmod_item_waiting(__u32 queue, __u32 key) __weak __ksym;
+extern void bpf_testmod_item_open(void) __weak __ksym;
+extern void bpf_testmod_item_close_async(void) __weak __ksym;
+extern int bpf_testmod_item_closing(void) __weak __ksym;
+extern int bpf_testmod_item_closing_nap(void) __weak __ksym;
+extern int bpf_testmod_item_closed(void) __weak __ksym;
+extern int bpf_testmod_item_take_back(__u32 id) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;
