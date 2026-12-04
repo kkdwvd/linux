@@ -15,6 +15,7 @@
 #include "coro_park_ext.skel.h"
 #include "coro_park_fail.skel.h"
 #include "coro_park_sys.skel.h"
+#include "coro_park_bound.skel.h"
 #include "progs/coro_park.h"
 
 static char log_buf[64 * 1024];
@@ -335,6 +336,61 @@ static void test_bound(void)
 out:
 	coro_park__destroy(other);
 	coro_park__destroy(skel);
+}
+
+/*
+ * A program that is bound to several programs uses the maps of one of them that can hold
+ * parked frames. With the maps of two it could move a frame of one program into a map of the
+ * other.
+ */
+static void test_bound_several(void)
+{
+	struct coro_park_bound *skel = coro_park_bound__open();
+	struct bpf_program *prog;
+	int fds[2];
+
+	if (!ASSERT_OK_PTR(skel, "coro_park_bound__open"))
+		return;
+	bpf_object__for_each_program(prog, skel->obj)
+		if (prog != skel->progs.owns_first && prog != skel->progs.owns_second &&
+		    !ASSERT_OK(bpf_program__set_load_strategy(prog, BPF_PROG_LOAD_STRATEGY_MANUAL),
+			       "set_load_strategy"))
+			goto out;
+	if (!ASSERT_OK(coro_park_bound__load(skel), "coro_park_bound__load"))
+		goto out;
+	fds[0] = bpf_program__fd(skel->progs.owns_first);
+	fds[1] = bpf_program__fd(skel->progs.owns_second);
+
+	log_buf[0] = 0;
+	prog = skel->progs.uses_first;
+	if (!ASSERT_OK(bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf)), "set_log_buf") ||
+	    !ASSERT_OK(bpf_program__set_coro_prog_fds(prog, fds, 2), "set_coro_prog_fds"))
+		goto out;
+	ASSERT_OK(bpf_program__load(prog), "the map of one program");
+
+	log_buf[0] = 0;
+	prog = skel->progs.moves;
+	if (!ASSERT_OK(bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf)), "set_log_buf") ||
+	    !ASSERT_OK(bpf_program__set_coro_prog_fds(prog, fds, 2), "set_coro_prog_fds"))
+		goto out;
+	ASSERT_ERR(bpf_program__load(prog), "the maps of two programs");
+	ASSERT_HAS_SUBSTR(log_buf,
+			  "map 'second' holds the parked coro_frames of another program than map 'first': a bound program uses such maps of one program",
+			  "the maps of two programs");
+	/* Bound to the first owner alone, it has no use of the map of the second. */
+	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(prog, fds, 1), "set_coro_prog_fds"))
+		goto out;
+	ASSERT_ERR(bpf_program__load(prog), "the map of another program");
+	ASSERT_HAS_SUBSTR(log_buf, "map 'second' can hold parked coro_frames and is not a map of a program that this one is bound to",
+			  "the map of another program");
+
+	/* libbpf takes file descriptors of programs, and none for a program that is loaded. */
+	fds[1] = 0;
+	ASSERT_EQ(bpf_program__set_coro_prog_fds(prog, fds, 2), -EINVAL, "no file descriptor");
+	ASSERT_EQ(bpf_program__set_coro_prog_fds(prog, NULL, 2), -EINVAL, "no array");
+	ASSERT_EQ(bpf_program__set_coro_prog_fds(skel->progs.uses_first, fds, 1), -EBUSY, "loaded");
+out:
+	coro_park_bound__destroy(skel);
 }
 
 /*
@@ -979,4 +1035,6 @@ void test_coro_park(void)
 		test_resume();
 	if (test__start_subtest("destroy"))
 		test_destroy();
+	if (test__start_subtest("bound_several"))
+		test_bound_several();
 }
