@@ -203,10 +203,16 @@ static void compute_check_queues(struct compute_check *c)
 			compute_bad(c, "queue %s has continuations that sleep, so its context needs task and cannot have bh_off or net",
 				    q->name);
 		if (!q->handle) {
-			/* The type would be ignored: the host or the suspending code decides. */
-			if (q->type != BPF_PROG_TYPE_UNSPEC)
-				compute_bad(c, "queue %s sets a program type, but only the kernel resumes from it",
+			/*
+			 * The kernel resumes the continuations where programs of the type run.
+			 * Each struct_ops has kfuncs of its own, so that type names no such place.
+			 * A member that suspends keeps its own type if the queue states none.
+			 */
+			if (q->type == BPF_PROG_TYPE_STRUCT_OPS)
+				compute_bad(c, "queue %s is resumed by the kernel, so its type cannot be struct_ops",
 					    q->name);
+			if (q->type >= __MAX_BPF_PROG_TYPE)
+				compute_bad(c, "queue %s has an unknown program type", q->name);
 			continue;
 		}
 		/* The verifier can verify a continuation as code of one of these types. */

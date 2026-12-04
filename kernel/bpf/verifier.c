@@ -19393,6 +19393,20 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 		if (verifier_bug_if(!type, env, "deferred coro_frame of a host with no type"))
 			return -EFAULT;
 	}
+	/*
+	 * A queue that the kernel resumes can state the type of program whose context it
+	 * resumes in. That decides, whatever the code that suspends is, and whatever the host
+	 * of the frame is kept for.
+	 */
+	if (enq && !parked && cc->g->queues[cc->e->queue].type) {
+		type = cc->g->queues[cc->e->queue].type;
+		/* This kernel may be built without the type. That is a bug of the subsystem. */
+		if (type >= ARRAY_SIZE(bpf_verifier_ops) || !bpf_verifier_ops[type]) {
+			verbose(env, "queue %s states a program type that this kernel does not have\n",
+				cc->g->queues[cc->e->queue].name);
+			return -EFAULT;
+		}
+	}
 	type = type ?: state_prog_type(env, cur);
 	callee->coro_prog_type = type == resolve_prog_type(env->prog) ? 0 : type;
 	/* The destroy function of a suspended invocation ends it, see check_compute_suspend(). */

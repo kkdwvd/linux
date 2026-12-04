@@ -188,6 +188,15 @@ There are three kinds of queues:
   frame with ``bpf_coro_park_xdp()`` or ``bpf_coro_park_syscall()`` and keeps
   the pointer in a map or an object with ``bpf_kptr_xchg()``.
 
+A continuation is verified as code of one program type, which decides the
+helpers and kfuncs that it can call. For a program queue and a custom queue
+this is the type of the programs that resume. For a kernel queue it is the
+type of the code that suspends, or the type that the host of the frame is
+kept for. A kernel queue can state a type of its own instead. The kernel then
+resumes the continuations of the queue, and runs their destroy functions,
+where programs of that type run. This type cannot be struct_ops, because each
+struct_ops has kfuncs of its own.
+
 A queue states the context in which it is served. A continuation is verified
 with that context. A queue can state a capacity, what happens when it is full
 (decline, fold the new invocation into a pending one, drop the new one, or
