@@ -3609,6 +3609,61 @@ __bpf_kfunc void bpf_preempt_enable(void)
 	preempt_enable();
 }
 
+/**
+ * bpf_local_bh_disable - disable bottom halves on this CPU
+ *
+ * No softirq runs on this CPU until the matching bpf_local_bh_enable(): a packet that arrives
+ * waits for it, and so does a timer. The verifier treats the region as one of
+ * bpf_preempt_disable(): it counts it, the region is a read section of RCU and nests, also with
+ * regions of preemption in either order, the program calls nothing that may sleep in it, and
+ * leaves it before it returns. Where the kernel unwinds the program, the landing pad leaves it,
+ * and leaves a region of a caller around a release that may sleep and enters it again. The pad
+ * restores IRQs first and leaves regions with preemption off before those with bottom halves
+ * off, and enters them again the other way round.
+ *
+ * The region is a read section of RCU for lockdep too: local_bh_disable() alone is one for the
+ * grace period and not for rcu_read_lock_held(), which a kfunc that the verifier allows in the
+ * region may ask.
+ *
+ * A program has few regions open at a time, see BPF_MAX_BH_REGIONS: the softirq count has room
+ * for 127.
+ *
+ * It is called with IRQs on and with no lock held, as bpf_local_bh_enable() is, and on
+ * PREEMPT_RT with preemption on: the verifier sees to it, also for a global function and for the
+ * continuation of a parked coroutine frame, which do not know their caller. So on PREEMPT_RT a
+ * region with preemption off is always inside the region with bottom halves off, and the order of
+ * the pad is the reverse of the program's. Elsewhere the two nest in any order, and any order of
+ * leaving them is right. The verifier does not see the IRQ state of the kernel code that calls a
+ * program: whoever runs code that can call this, a syscall program or a continuation that is
+ * verified as one, runs it with IRQs on and outside hardirq context. The assertion is for a
+ * subsystem that does not.
+ *
+ * On PREEMPT_RT the task stays preemptible in the region and only cannot migrate. With
+ * PREEMPT_RT_NEEDS_BH_LOCK the first call takes the lock of the CPU that softirqs take, which
+ * sleeps, so that no softirq and no other such region of the CPU runs before the last
+ * bpf_local_bh_enable(). Without it nothing is excluded, as for local_bh_disable() anywhere in
+ * such a kernel: softirq handlers run in threads that may preempt the region.
+ */
+__bpf_kfunc void bpf_local_bh_disable(void)
+{
+	lockdep_assert_irqs_enabled();
+	local_bh_disable();
+	rcu_read_lock();
+}
+
+/**
+ * bpf_local_bh_enable - enable bottom halves on this CPU again
+ *
+ * Leaves the region of the last bpf_local_bh_disable(). When it was the outermost one and the
+ * program does not run in softirq context, the softirqs that are pending run before this returns,
+ * also with preemption off where that may be.
+ */
+__bpf_kfunc void bpf_local_bh_enable(void)
+{
+	rcu_read_unlock();
+	local_bh_enable();
+}
+
 struct bpf_iter_bits {
 	__u64 __opaque[2];
 } __aligned(8);
@@ -5381,6 +5436,20 @@ BTF_ID(struct, cgroup)
 BTF_ID(func, bpf_cgroup_release_dtor)
 #endif
 
+/*
+ * A syscall program runs in a task, in a kernel thread that it made or in a callback of softirq
+ * context, never in hardirq context or with IRQs off: bottom halves are its to disable.
+ */
+BTF_KFUNCS_START(bh_btf_ids)
+BTF_ID_FLAGS(func, bpf_local_bh_disable)
+BTF_ID_FLAGS(func, bpf_local_bh_enable)
+BTF_KFUNCS_END(bh_btf_ids)
+
+static const struct btf_kfunc_id_set bh_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set   = &bh_btf_ids,
+};
+
 BTF_KFUNCS_START(common_btf_ids)
 BTF_ID_FLAGS(func, bpf_cast_to_kern_ctx, KF_FASTCALL)
 BTF_ID_FLAGS(func, bpf_rdonly_cast, KF_FASTCALL | KF_PERFMON)
@@ -5508,6 +5577,7 @@ static int __init kfunc_init(void)
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &generic_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &generic_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &generic_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &bh_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_CGROUP_SKB, &generic_kfunc_set);
 	ret = ret ?: register_btf_id_dtor_kfuncs(generic_dtors,
 						  ARRAY_SIZE(generic_dtors),

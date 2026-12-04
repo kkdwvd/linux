@@ -195,9 +195,10 @@ What is held
 ------------
 
 Some calls give the program something that it has to give back: a reference, a
-spin lock, the RCU lock, disabled preemption, a dynptr, an iterator, an irq
-flag. All of that is *held*. At ``exit`` of the program all references and locks
-have to be released. A release makes all copies of the pointer unusable.
+spin lock, the RCU lock, disabled preemption, disabled bottom halves, a dynptr,
+an iterator, an irq flag. All of that is *held*. At ``exit`` of the program all
+references and locks have to be released. A release makes all copies of the
+pointer unusable.
 
 Some dynptrs have no reference and need no release. They count as held too.
 

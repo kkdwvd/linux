@@ -158,6 +158,7 @@
 BTF_ID_LIST(pad_kfuncs)
 BTF_ID(func, bpf_rcu_read_unlock)
 BTF_ID(func, bpf_preempt_enable)
+BTF_ID(func, bpf_local_bh_enable)
 BTF_ID(func, bpf_local_irq_restore)
 BTF_ID(func, bpf_res_spin_unlock)
 BTF_ID(func, bpf_res_spin_unlock_irqrestore)
@@ -166,6 +167,7 @@ BTF_ID(func, bpf_res_spin_unlock_irqrestore)
 BTF_ID_LIST(pad_enter_kfuncs)
 BTF_ID(func, bpf_rcu_read_lock)
 BTF_ID(func, bpf_preempt_disable)
+BTF_ID(func, bpf_local_bh_disable)
 
 BTF_ID_LIST(pad_obj_drop)
 BTF_ID(func, bpf_obj_drop)
@@ -649,17 +651,33 @@ size_t bpf_pads_free_moved(struct bpf_pads_moved *moved, u32 cnt)
 	return bytes;
 }
 
+/* How many sections of @class the state was in when @frame was called */
+static int call_sections(const struct bpf_func_state *frame, enum bpf_pad_class class)
+{
+	if (class == BPF_PAD_RCU)
+		return frame->call_rcu_locks;
+	if (class == BPF_PAD_BH)
+		return frame->call_bh_locks;
+	return frame->call_preempt_locks;
+}
+
+/* How many sections of @class @st is in */
+static int active_sections(const struct bpf_verifier_state *st, enum bpf_pad_class class)
+{
+	if (class == BPF_PAD_RCU)
+		return st->active_rcu_locks;
+	if (class == BPF_PAD_BH)
+		return st->active_bh_locks;
+	return st->active_preempt_locks;
+}
+
 /*
  * Returns how many sections of @class the current frame of @st is in beyond those of its call. The
  * number is negative if the frame has left sections of its callers.
  */
 static int frame_sections(const struct bpf_verifier_state *st, enum bpf_pad_class class)
 {
-	const struct bpf_func_state *frame = st->frame[st->curframe];
-
-	if (class == BPF_PAD_RCU)
-		return st->active_rcu_locks - frame->call_rcu_locks;
-	return st->active_preempt_locks - frame->call_preempt_locks;
+	return active_sections(st, class) - call_sections(st->frame[st->curframe], class);
 }
 
 /*
@@ -668,11 +686,7 @@ static int frame_sections(const struct bpf_verifier_state *st, enum bpf_pad_clas
  */
 static int caller_sections(const struct bpf_verifier_state *st, enum bpf_pad_class class)
 {
-	const struct bpf_func_state *frame = st->frame[st->curframe];
-
-	if (class == BPF_PAD_RCU)
-		return min(st->active_rcu_locks, frame->call_rcu_locks);
-	return min(st->active_preempt_locks, frame->call_preempt_locks);
+	return min(active_sections(st, class), call_sections(st->frame[st->curframe], class));
 }
 
 /*
@@ -680,7 +694,8 @@ static int caller_sections(const struct bpf_verifier_state *st, enum bpf_pad_cla
  * pointers? It has released the locks of the frame and left its sections by then. So the program
  * has to be sleepable, and the callers must hold no lock or irq flags and be in no section. With
  * @leaves the pad leaves the sections of the callers too, see bpf_pad_visit(). It may do that only
- * if the frame has left each of them since its call: entry_rcu_locks and entry_preempt_locks are 0.
+ * if the frame has left each of them since its call: entry_rcu_locks, entry_preempt_locks and
+ * entry_bh_locks are 0.
  *
  * It cannot sleep either if the code of the state started in a context that a computation graph
  * calls atomic, see BPF_COMPUTE_CTX_ATOMIC.
@@ -696,7 +711,8 @@ static bool pad_can_sleep(const struct bpf_verifier_env *env, const struct bpf_v
 	const struct bpf_func_state *frame = st->frame[st->curframe];
 	int i;
 
-	if (!st->in_sleepable || frame->entry_rcu_locks || frame->entry_preempt_locks)
+	if (!st->in_sleepable || frame->entry_rcu_locks || frame->entry_preempt_locks ||
+	    frame->entry_bh_locks)
 		return false;
 	if (st->frame[0]->compute_ctx & BPF_COMPUTE_CTX_ATOMIC)
 		return false;
@@ -708,7 +724,8 @@ static bool pad_can_sleep(const struct bpf_verifier_env *env, const struct bpf_v
 	for (i = 0; i < frame->entry_refs; i++)
 		if (st->refs[i].type != REF_TYPE_PTR)
 			return false;
-	return leaves || (!caller_sections(st, BPF_PAD_RCU) && !caller_sections(st, BPF_PAD_PREEMPT));
+	return leaves || (!caller_sections(st, BPF_PAD_RCU) && !caller_sections(st, BPF_PAD_PREEMPT) &&
+			  !caller_sections(st, BPF_PAD_BH));
 }
 
 /*
@@ -1981,7 +1998,22 @@ struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 			plan->conflict = BPF_CONFLICT_SECTIONS_DIFFER;
 		plan->sections[class] = nr;
 		plan->outside[class] = out;
+		/* a state that turns bottom halves can call what the pad calls for them */
+		if (class == BPF_PAD_BH && (nr || out))
+			plan->prog_type = st->frame[0]->coro_prog_type;
 	}
+	/*
+	 * On PREEMPT_RT bottom halves go on and off with preemption on, see
+	 * bpf_local_bh_disable(). The program turns them so, and the pad leaves the sections of
+	 * preemption that the frame counts before it gets to bottom halves, see enum pad_turn.
+	 * What the count does not tell: a frame that has left a section with preemption off of a
+	 * caller, turned bottom halves and turned preemption off again is in as many such sections
+	 * as at its call, and its pad would turn bottom halves with preemption off.
+	 */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) &&
+	    (frame_sections(st, BPF_PAD_BH) || plan->outside[BPF_PAD_BH]) &&
+	    caller_sections(st, BPF_PAD_PREEMPT) > plan->outside[BPF_PAD_PREEMPT])
+		plan->conflict = BPF_CONFLICT_BH_PREEMPT;
 	plan->visited = true;
 	return plan;
 }
@@ -2675,8 +2707,7 @@ void bpf_pad_note_return(struct bpf_verifier_env *env, const struct bpf_verifier
 	for (i = 0; i < BPF_PAD_NR_SECTIONS; i++) {
 		/* the change of the number of sections, and how many the caller had entered */
 		d = frame_sections(st, i);
-		before = i == BPF_PAD_RCU ? callee->call_rcu_locks - caller->call_rcu_locks :
-					    callee->call_preempt_locks - caller->call_preempt_locks;
+		before = call_sections(callee, i) - call_sections(caller, i);
 		if (d == -1 && before > 0) {
 			takes |= BIT(i);
 			continue;
@@ -2823,11 +2854,21 @@ static int load_handle(struct bpf_verifier_env *env, struct bpf_insn *buf,
  * sleep. So locks and irq flags go first, then the pad leaves the sections, and pointers and
  * objects go last. An iterator that RCU protects goes before all of them, under the locks of the
  * frame: a section or irq flags may be all that protects it, see in_rcu_cs().
+ * The hidden slots of RCU and of preemption are entries of the locks' turn: after the irq flags,
+ * see plan_take_slots().
+ * The sections are left in one order, RCU, preemption, bottom halves, whether the plan counts them
+ * or hidden slots tell, and those of the callers are entered again in the order bottom halves,
+ * RCU, preemption. Bottom halves go on and off outside of preemption then: on PREEMPT_RT that is
+ * the reverse of the program's order, which turns them with preemption on only, and elsewhere it
+ * is an order that the program may take as well, see bpf_pad_visit(). Their slots have a turn of
+ * their own for that, after the sections that the plan counts.
  */
 enum pad_turn {
-	/* the sections of the callers that the frame left are entered after all three */
+	/* the sections of the callers that the frame left are entered after all four */
 	PAD_TURN_RCU_ITERS,
 	PAD_TURN_LOCKS,
+	/* here the pad leaves the sections that it counts, see bpf_pad_insns() */
+	PAD_TURN_BH,
 	PAD_TURN_POINTERS,
 };
 
@@ -2835,6 +2876,8 @@ static enum pad_turn release_turn(const struct bpf_pad_ent *ent)
 {
 	if (ent->rcu)
 		return PAD_TURN_RCU_ITERS;
+	if (ent->class == BPF_PAD_BH)
+		return PAD_TURN_BH;
 	return ent->class < BPF_PAD_REF ? PAD_TURN_LOCKS : PAD_TURN_POINTERS;
 }
 
@@ -2921,7 +2964,7 @@ static bool plan_saves_value(struct bpf_verifier_env *env, const struct bpf_pad_
 	return (bpf_site_has_value(env, subprog, plan->kind) ||
 		bpf_pad_passes_on(env, subprog, plan->kind)) &&
 	       (plan->nr_ents || plan->sections[BPF_PAD_RCU] || plan->sections[BPF_PAD_PREEMPT] ||
-		pad_reports(env, subprog));
+		plan->sections[BPF_PAD_BH] || pad_reports(env, subprog));
 }
 
 
@@ -2954,9 +2997,15 @@ int bpf_pad_insns(struct bpf_verifier_env *env, const struct bpf_pad_plan *plan,
 	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++)
 		for (i = 0; i < pad_leaves(plan, class); i++)
 			buf[n++] = release_call(class);
+	n += release_ents(env, plan, PAD_TURN_BH, &buf[n], &aux[n]);
 	n += release_ents(env, plan, PAD_TURN_POINTERS, &buf[n], &aux[n]);
-	/* the sections of the callers: last, a release of a pointer may sleep */
-	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++)
+	/*
+	 * The sections of the callers: last, a release of a pointer may sleep. Bottom halves ahead
+	 * of the others, the other way round than the pad left them, see enum pad_turn.
+	 */
+	for (i = 0; i < pad_enters(plan, BPF_PAD_BH); i++)
+		buf[n++] = enter_call(BPF_PAD_BH);
+	for (class = 0; class < BPF_PAD_BH; class++)
 		for (i = 0; i < pad_enters(plan, class); i++)
 			buf[n++] = enter_call(class);
 	if (pad_reports(env, subprog)) {
@@ -2999,9 +3048,13 @@ static bool released_first(const struct bpf_pad_plan *plan, const struct bpf_pad
 		    (release_turn(other) == release_turn(ent) && other > ent))
 			return false;
 	}
-	/* the pad leaves sections before it releases pointers, and enters sections after them */
-	return release_turn(ent) != PAD_TURN_POINTERS ||
-	       (!pad_leaves(plan, BPF_PAD_RCU) && !pad_leaves(plan, BPF_PAD_PREEMPT));
+	/* the pad leaves the sections that it counts before these turns, see bpf_pad_insns() */
+	if (release_turn(ent) < PAD_TURN_BH)
+		return true;
+	for (i = 0; i < BPF_PAD_NR_SECTIONS; i++)
+		if (pad_leaves(plan, i))
+			return false;
+	return true;
 }
 
 /*
@@ -3030,8 +3083,8 @@ static int settle_ent(struct bpf_verifier_env *env, const struct bpf_pad_plan *p
 /* All states have reached the site of @plan. Returns 0 or why its pad cannot be generated. */
 static int settle_plan(struct bpf_verifier_env *env, struct bpf_pad_plan *plan)
 {
+	int i, class, type, err = plan->conflict;
 	struct bpf_insn release;
-	int i, class, err = plan->conflict;
 
 	if (!err && plan->sections_differ)
 		err = BPF_CONFLICT_SECTIONS_DIFFER;
@@ -3047,12 +3100,14 @@ static int settle_plan(struct bpf_verifier_env *env, struct bpf_pad_plan *plan)
 		if (plan->ents[i].class >= BPF_PAD_REF && call_sleeps(env, &plan->ents[i].release))
 			err = BPF_CONFLICT_NO_RELEASE;
 	for (class = 0; !err && class < BPF_PAD_NR_SECTIONS; class++) {
+		/* only a program of some types has the kfuncs of bottom halves */
+		type = class == BPF_PAD_BH ? plan->prog_type : 0;
 		release = release_call(class);
 		if (pad_leaves(plan, class))
-			err = get_release(env, &release, 0);
+			err = get_release(env, &release, type);
 		release = enter_call(class);
 		if (!err && pad_enters(plan, class))
-			err = get_release(env, &release, 0);
+			err = get_release(env, &release, type);
 	}
 	return err;
 }
@@ -3832,6 +3887,7 @@ static void print_ent(struct bpf_verifier_env *env, const struct bpf_pad_ent *en
 	static const char * const class[] = {
 		[BPF_PAD_RCU]			= "rcu",
 		[BPF_PAD_PREEMPT]		= "preempt",
+		[BPF_PAD_BH]			= "bh",
 		[BPF_PAD_IRQ]			= "irq",
 		[BPF_PAD_RES_LOCK]		= "res_lock",
 		[BPF_PAD_RES_LOCK_IRQ]		= "res_lock_irq",
@@ -3888,6 +3944,13 @@ static void print_plan(struct bpf_verifier_env *env, int i, const struct bpf_pad
 		[BPF_CONFLICT_CALLER_SAVED]	= "a handle is in R0-R5 only",
 		[BPF_CONFLICT_NO_VALUE]		= "the value of unwind_exit is not a number",
 		[BPF_CONFLICT_NO_ROOM]		= "no room in the stack for the value",
+		[BPF_CONFLICT_BH_PREEMPT]	=
+			"bottom halves would go on or off with preemption off",
+	};
+	static const char * const section[BPF_PAD_NR_SECTIONS] = {
+		[BPF_PAD_RCU]			= "rcu",
+		[BPF_PAD_PREEMPT]		= "preempt",
+		[BPF_PAD_BH]			= "bh",
 	};
 	int j;
 
@@ -3896,15 +3959,32 @@ static void print_plan(struct bpf_verifier_env *env, int i, const struct bpf_pad
 		plan->kind == BPF_SITE_CALL ? " for unwind_exit" : "");
 	for (j = plan->nr_ents - 1; !plan->conflict && j >= 0; j--)
 		print_ent(env, &plan->ents[j]);
-	if (plan->conflict)
+	if (plan->conflict == BPF_CONFLICT_TOO_MANY_SECTIONS) {
+		/* the plan has the counts of the state that was in too many, see bpf_pad_visit() */
+		for (j = 0; j < BPF_PAD_NR_SECTIONS - 1; j++)
+			if (abs(plan->sections[j]) + 2 * plan->outside[j] > BPF_PAD_MAX_SECTIONS)
+				break;
+		verbose(env, "conflict: %s: more than %d sections of %s\n", why[plan->conflict],
+			BPF_PAD_MAX_SECTIONS, section[j]);
+		return;
+	}
+	if (plan->conflict) {
 		verbose(env, "conflict: %s\n", why[plan->conflict]);
-	else if (plan->outside[BPF_PAD_RCU] || plan->outside[BPF_PAD_PREEMPT])
-		verbose(env, "rcu=%d preempt=%d sleeps outside rcu=%d preempt=%d\n",
-			plan->sections[BPF_PAD_RCU], plan->sections[BPF_PAD_PREEMPT],
-			plan->outside[BPF_PAD_RCU], plan->outside[BPF_PAD_PREEMPT]);
-	else
-		verbose(env, "rcu=%d preempt=%d\n", plan->sections[BPF_PAD_RCU],
-			plan->sections[BPF_PAD_PREEMPT]);
+		return;
+	}
+	verbose(env, "rcu=%d preempt=%d", plan->sections[BPF_PAD_RCU],
+		plan->sections[BPF_PAD_PREEMPT]);
+	/* a program without the kfuncs of bottom halves has the log that it had */
+	if (plan->sections[BPF_PAD_BH] || plan->outside[BPF_PAD_BH])
+		verbose(env, " bh=%d", plan->sections[BPF_PAD_BH]);
+	if (plan->outside[BPF_PAD_RCU] || plan->outside[BPF_PAD_PREEMPT] ||
+	    plan->outside[BPF_PAD_BH]) {
+		verbose(env, " sleeps outside rcu=%d preempt=%d", plan->outside[BPF_PAD_RCU],
+			plan->outside[BPF_PAD_PREEMPT]);
+		if (plan->outside[BPF_PAD_BH])
+			verbose(env, " bh=%d", plan->outside[BPF_PAD_BH]);
+	}
+	verbose(env, "\n");
 }
 
 /*
@@ -4418,6 +4498,7 @@ void bpf_pads_log(struct bpf_verifier_env *env)
 	static const char * const group[] = {
 		[BPF_PAD_GROUP_RCU]	= "rcu",
 		[BPF_PAD_GROUP_PREEMPT]	= "preempt",
+		[BPF_PAD_GROUP_BH]	= "bh",
 		[BPF_PAD_GROUP_LOCKS]	= "locks",
 		[BPF_PAD_GROUP_REFS]	= "refs",
 	};

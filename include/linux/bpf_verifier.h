@@ -546,6 +546,7 @@ enum bpf_pad_class {
 	/* Sections. A state only counts them. */
 	BPF_PAD_RCU,		/* bpf_rcu_read_lock() */
 	BPF_PAD_PREEMPT,	/* bpf_preempt_disable() */
+	BPF_PAD_BH,		/* bpf_local_bh_disable() */
 	BPF_PAD_NR_SECTIONS,
 	/* Each of the others is an entry of refs[], and its release takes a pointer */
 	BPF_PAD_IRQ = BPF_PAD_NR_SECTIONS, /* bpf_local_irq_save() */
@@ -576,6 +577,8 @@ enum bpf_pad_conflict {
 	BPF_CONFLICT_CALLER_SAVED,
 	BPF_CONFLICT_NO_VALUE,
 	BPF_CONFLICT_NO_ROOM,
+	/* PREEMPT_RT: it would turn bottom halves with preemption off */
+	BPF_CONFLICT_BH_PREEMPT,
 };
 
 /* How a subprog was found to be one that cannot be cancelled, see 'stuck' of bpf_subprog_info */
@@ -703,6 +706,8 @@ struct bpf_pad_plan {
 	 * has left that many sections of its callers, and the pad enters them again.
 	 */
 	s8 sections[BPF_PAD_NR_SECTIONS];
+	/* coro_prog_type of a state at the site: who may call what the pad calls for them */
+	u8 prog_type;
 	u8 sections_differ;		/* bit per class: the states differ in the number */
 	/*
 	 * A release of the pad may sleep while the frame is in that many sections of its callers.
@@ -740,10 +745,14 @@ struct bpf_pad_plan {
 enum bpf_pad_group {
 	BPF_PAD_GROUP_RCU,	/* BPF_PAD_RCU */
 	BPF_PAD_GROUP_PREEMPT,	/* BPF_PAD_PREEMPT */
+	BPF_PAD_GROUP_BH,	/* BPF_PAD_BH */
 	BPF_PAD_GROUP_LOCKS,	/* locks and irq flags, which are released in order */
 	BPF_PAD_GROUP_REFS,	/* REF_TYPE_PTR: pointers, iterators, dynptrs */
 	BPF_PAD_NR_GROUPS,
 };
+
+/* a bit per group, see 'no_slots' and 'slots' of struct bpf_subprog_info */
+static_assert(BPF_PAD_NR_GROUPS <= BITS_PER_BYTE);
 
 /* What the lower half of R0 is on a return of a subprog, see bpf_pad_note_return() */
 enum {
@@ -890,10 +899,12 @@ struct bpf_func_state {
 	 */
 	u32 entry_refs;
 	u32 entry_rcu_locks;
-	u32 entry_preempt_locks;
+	u16 entry_preempt_locks;
+	u16 entry_bh_locks;
 	/* the sections of the state when the frame was called. A landing pad restores them. */
 	u32 call_rcu_locks;
-	u32 call_preempt_locks;
+	u16 call_preempt_locks;
+	u16 call_bh_locks;
 	struct bpf_retval_range callback_ret_range;
 	bool in_callback_fn;
 	bool in_async_callback_fn;
@@ -1018,6 +1029,24 @@ struct bpf_func_state {
 /* What the interpreter has stack for. A longer chain of calls requires the JIT. */
 #define MAX_CALL_FRAMES_INTERP 16
 
+/*
+ * The most regions of bpf_local_bh_disable() that one unit of verification has open at a
+ * time. A unit is what is verified from a state in no region: a main program, a global
+ * function, a continuation, or a callback that the kernel calls.
+ *
+ * local_bh_disable() adds SOFTIRQ_DISABLE_OFFSET to the softirq count, two units of a field
+ * of eight bits. The 128th region that is open at a time makes the field 0, and softirqs run
+ * inside the regions. The regions of the units of one chain of calls add up there, and a
+ * chain of global functions has no bound: its frames may take no stack, and a function may
+ * call itself. So a global function that may disable bottom halves is not called inside a
+ * region, see check_func_call(). What opens a region inside the region of another unit is
+ * then only a continuation that the unit calls, and a continuation calls no continuation.
+ * So two units of a chain have regions open at a time, which is 8 regions each time the
+ * kernel calls a program. The field has room for 127, and the kernel calls a program inside
+ * a program only where a kfunc runs the frames of another path.
+ */
+#define BPF_MAX_BH_REGIONS 4
+
 /* Maximum number of bpf_reg_state objects that can exist at once */
 #define MAX_STACK_ARG_SLOTS (MAX_BPF_STATIC_FUNC_ARGS - MAX_BPF_FUNC_REG_ARGS)
 #define BPF_ID_MAP_SIZE ((MAX_BPF_REG + MAX_BPF_STACK_SLOTS + MAX_STACK_ARG_SLOTS) * \
@@ -1096,7 +1125,9 @@ struct bpf_verifier_state {
 	void *active_lock_ptr;
 	u32 acquired_refs;
 	u32 active_locks;
-	u32 active_preempt_locks;
+	/* the two share a word: the join_key has no room for one more */
+	u16 active_preempt_locks;
+	u16 active_bh_locks;
 	u32 active_rcu_locks;
 	u32 active_irq_id;
 	u32 active_lock_id;
@@ -1805,6 +1836,11 @@ struct bpf_subprog_info {
 	bool might_sleep: 1;
 	/* some call reachable from this subprog may be bpf_task_park() */
 	bool might_park: 1;
+	/*
+	 * some call reachable from this subprog may be bpf_local_bh_disable() or its pair, or
+	 * the call of a parked coroutine frame, whose continuation may call them
+	 */
+	bool might_disable_bh: 1;
 	bool uses_arena_sp: 1;
 	/* a callback that takes a stack in arena, like the main program does */
 	bool arena_stack_entry: 1;
@@ -1880,9 +1916,9 @@ struct bpf_subprog_info {
 	/* where it is cancelled or unwinds, callees included: bits by enum bpf_site_kind */
 	u16 left_at;
 	/* in this pass it cannot have hidden slots for these groups, bits by enum bpf_pad_group */
-	u8 no_slots: 4;
+	u8 no_slots;
 	/* the groups that it has hidden slots for. Each bpf_pads_settle() decides again. */
-	u8 slots: 4;
+	u8 slots;
 	/*
 	 * Bits by argument register, R1 first, see bpf_pad_handed_ref().
 	 * releases_args: it, or a function below it, released a reference that its caller held and
@@ -2239,6 +2275,8 @@ struct bpf_verifier_env {
 	u32 func_set_cnt;
 	struct bpf_index func_set_index;
 	bool has_callx;
+	/* The program can get a coroutine frame that callx calls, see check_coro_callx(). */
+	bool may_call_parked;
 	/* What callx and helpers call, a list for each caller, see record_callx_edge() */
 	struct bpf_callx_edge {
 		u32 callee;
@@ -3298,6 +3336,8 @@ static inline bool bpf_is_kfunc_sleepable(struct bpf_call_arg_meta *meta)
 }
 bool bpf_is_kfunc_pkt_changing(struct bpf_call_arg_meta *meta);
 bool bpf_is_task_park_kfunc(struct bpf_call_arg_meta *meta);
+bool bpf_is_coro_frame_kfunc(struct bpf_call_arg_meta *meta);
+bool bpf_is_local_bh_kfunc(struct bpf_call_arg_meta *meta);
 bool bpf_grow_array(struct bpf_verifier_env *env, void *array, u32 *cap, u32 cnt, size_t size);
 struct bpf_iarray *bpf_iarray_realloc(struct bpf_iarray *old, size_t n_elem);
 int bpf_copy_insn_array_uniq(struct bpf_map *map, u32 start, u32 end, u32 *off);

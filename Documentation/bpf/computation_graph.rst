@@ -500,6 +500,12 @@ The rules for the code of a queue are:
 - To resume a frame, the kernel reads ``bpf_coro_frame_prog()``, calls
   ``bpf_coro_run()``, and puts the program. It does so outside any program,
   in the context that the graph states for the queue.
+- A queue whose continuations are code of a syscall program is served with
+  IRQs on and outside hardirq context, whatever context it states. Such code
+  can call ``bpf_local_bh_disable()``, and the verifier does not see the IRQ
+  state of the kernel code that resumes it. No context property says that
+  IRQs are on. A kernel with lockdep warns in the kfunc if a subsystem
+  resumes such a frame with IRQs off.
 - To take an invocation back, the kernel calls ``bpf_coro_destroy()`` in the
   same way. This runs the destroy function of the frame. The destroy
   function is code of the program. It releases what the program keeps in the
