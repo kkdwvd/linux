@@ -147,6 +147,7 @@
  * landing pad for the call, see bpf_pad_handed_ref() and do_check_all() in verifier.c.
  */
 #include <linux/bpf.h>
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_verifier.h>
 #include <linux/btf_ids.h>
 #include <linux/filter.h>
@@ -294,6 +295,49 @@ static int type_release(struct bpf_verifier_env *env, const struct bpf_reg_state
 		id = btf_find_release_kfunc(btf, reg->btf_id, bpf_state_prog(env, &view));
 	*release = BPF_CALL_KFUNC(off, id);
 	return min(id, 0);
+}
+
+/*
+ * Set *@release to the kfunc that gives back @ref of @st, if @ref is an invocation or a
+ * continuation of a computation graph. See "Computation graphs" in verifier.c.
+ *
+ * An end kfunc that is valid at the node of the invocation ends it. A drop kfunc of the queue
+ * drops a continuation. The kfunc must not need more context than the code of @st started in.
+ *
+ * The choice depends on the role of @ref in the graph and on the context of the first frame.
+ * The verifier compares both before it merges two states, see same_refs() and the join_key.
+ *
+ * Returns 0, or 1 if the type of the pointer decides as for any other reference, or a negative
+ * errno if nothing releases @ref.
+ */
+static int compute_release(struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
+			   const struct bpf_reference_state *ref, struct bpf_insn *release)
+{
+	u32 ctx = st->frame[0] ? st->frame[0]->compute_ctx : 0;
+	const struct btf *btf;
+	int off;
+	s32 id;
+
+	if (ref->type != REF_TYPE_PTR)
+		return 1;
+	switch (ref->compute.kind) {
+	case BPF_COMPUTE_REF_INVOCATION:
+		id = bpf_compute_end_kfunc(ref->compute.path, ref->compute.node, ctx, &btf);
+		break;
+	case BPF_COMPUTE_REF_HANDLE:
+		id = bpf_compute_drop_kfunc(ref->compute.path, ref->compute.queue, ctx, &btf);
+		break;
+	default:
+		return 1;
+	}
+	if (id < 0)
+		return id;
+	/* A kfunc of a module is called through the BTF of the module in fd_array. */
+	off = bpf_kfunc_btf_offset(env, btf);
+	if (off < 0)
+		return off;
+	*release = BPF_CALL_KFUNC(off, id);
+	return 0;
 }
 
 /*
@@ -633,6 +677,9 @@ static int caller_sections(const struct bpf_verifier_state *st, enum bpf_pad_cla
  * has to be sleepable, and the callers must hold no lock or irq flags and be in no section. With
  * @leaves the pad leaves the sections of the callers too, see bpf_pad_visit(). It may do that only
  * if the frame has left each of them since its call: entry_rcu_locks and entry_preempt_locks are 0.
+ *
+ * It cannot sleep either if the code of the state started in a context that a computation graph
+ * calls atomic, see BPF_COMPUTE_CTX_ATOMIC.
  */
 static bool pad_can_sleep(const struct bpf_verifier_state *st, bool leaves)
 {
@@ -640,6 +687,8 @@ static bool pad_can_sleep(const struct bpf_verifier_state *st, bool leaves)
 	int i;
 
 	if (!st->in_sleepable || frame->entry_rcu_locks || frame->entry_preempt_locks)
+		return false;
+	if (st->frame[0]->compute_ctx & BPF_COMPUTE_CTX_ATOMIC)
 		return false;
 	for (i = 0; i <= st->curframe; i++)
 		if (st->frame[i]->in_rcu_callback_fn)
@@ -1400,10 +1449,14 @@ static int ptr_ent(struct bpf_verifier_env *env, struct bpf_pad_ent *ent,
 		   const struct bpf_reference_state *ref)
 {
 	const struct bpf_reg_state *regs = st->frame[st->curframe]->regs, *reg = ref_reg(st, ref);
+	int err;
 
 	if (!reg)
 		return BPF_CONFLICT_NO_PLACE;
-	if (ref_release(env, ref, reg, false, &ent->release))
+	err = compute_release(env, st, ref, &ent->release);
+	if (err > 0)
+		err = ref_release(env, ref, reg, false, &ent->release);
+	if (err)
 		return BPF_CONFLICT_NO_RELEASE;
 	ent->nr_cands[0] = find_cands(env, st, insn_idx, ref, NULL, ent->cand[0]);
 	ent->nr_cands[0] = find_frame_cands(env, st, insn_idx, ref, ent->cand[0], ent->nr_cands[0]);
@@ -2145,6 +2198,13 @@ static bool slot_ent(struct bpf_verifier_env *env, struct bpf_pad_ent *ent,
 
 	if (!tnum_is_const(reg->var_off))
 		return false;
+	/*
+	 * A hidden slot fixes the release when it is filled. An invocation moves from node to
+	 * node afterwards, and each node can have another kfunc that ends it. So a pad releases
+	 * an invocation from a location, with the release of the state at the site, see ptr_ent().
+	 */
+	if (ref->type == REF_TYPE_PTR && ref->compute.kind == BPF_COMPUTE_REF_INVOCATION)
+		return false;
 	memset(ent, 0, sizeof(*ent));
 	ent->ref = -1;
 	ent->class = ref_class(ref);
@@ -2160,8 +2220,10 @@ static bool slot_ent(struct bpf_verifier_env *env, struct bpf_pad_ent *ent,
 							    -off / BPF_REG_SIZE - 1));
 	} else {
 		ent->cand[0][0].delta = off;
-		err = by_type ? type_release(env, reg, 0, &ent->release) :
-				ref_release(env, ref, reg, false, &ent->release);
+		err = compute_release(env, st, ref, &ent->release);
+		if (err > 0)
+			err = by_type ? type_release(env, reg, 0, &ent->release) :
+					ref_release(env, ref, reg, false, &ent->release);
 		err = err ?: ent_imm(env, ent, reg);
 		err = err ?: off != (s16)off;
 	}

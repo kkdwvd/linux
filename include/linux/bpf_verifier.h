@@ -3403,6 +3403,7 @@ static inline void bpf_free_kfunc_tab(struct bpf_kfunc_desc_tab *tab)
 bool bpf_allow_tail_call_in_subprogs(struct bpf_verifier_env *env);
 bool bpf_verifier_inlines_helper_call(struct bpf_verifier_env *env, s32 imm);
 int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset);
+int bpf_kfunc_btf_offset(struct bpf_verifier_env *env, const struct btf *btf);
 int bpf_fixup_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			 struct bpf_insn *insn_buf, int insn_idx, int *cnt);
 

@@ -3054,6 +3054,26 @@ static struct btf *find_kfunc_desc_btf(struct bpf_verifier_env *env, s16 offset)
 	return btf_vmlinux ?: ERR_PTR(-ENOENT);
 }
 
+static struct btf *find_kfunc_desc_btf_cached(struct bpf_verifier_env *env, s16 offset);
+
+/*
+ * Return the index in fd_array of the BTF of a module, as the kfunc calls of the program name
+ * it. Returns 0 for vmlinux, and -ENOENT if no kfunc call of the program names @btf.
+ */
+int bpf_kfunc_btf_offset(struct bpf_verifier_env *env, const struct btf *btf)
+{
+	const struct bpf_insn *insn = env->prog->insnsi;
+	u32 i;
+
+	if (!btf_is_module(btf))
+		return 0;
+	for (i = 0; i < env->prog->len; i++, insn++)
+		if (bpf_pseudo_kfunc_call(insn) && insn->off > 0 &&
+		    find_kfunc_desc_btf_cached(env, insn->off) == btf)
+			return insn->off;
+	return -ENOENT;
+}
+
 static struct btf *find_kfunc_desc_btf_cached(struct bpf_verifier_env *env, s16 offset)
 {
 	int i = bpf_index_find(&env->kfunc_index, kfunc_key(0, offset, false));
