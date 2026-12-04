@@ -1156,6 +1156,175 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 	return false;
 }
 
+/* What reclaim_folio_write() left to do with a folio. */
+enum folio_write {
+	/* Not written, and locked. Keep it. */
+	FOLIO_WRITE_KEEP,
+	/* Not written, and locked. Activate it. */
+	FOLIO_WRITE_ACTIVATE,
+	/* Written, and unlocked: under writeback, or dirty again. Keep it. */
+	FOLIO_WRITE_PENDING,
+	/* Written at once and locked again, but dirty or under writeback. Keep it. */
+	FOLIO_WRITE_REDIRTIED,
+	/* Clean, and locked. Try to free it. */
+	FOLIO_WRITE_CLEAN,
+};
+
+/*
+ * Write a dirty folio out for reclaim. The folio is locked, unmapped, and in
+ * the swap cache or in a shmem mapping. See pageout() for @folio_list.
+ */
+static enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list)
+{
+	switch (pageout(ctx, folio_mapping(folio), folio, folio_list)) {
+	case PAGE_KEEP:
+		return FOLIO_WRITE_KEEP;
+	case PAGE_ACTIVATE:
+		return FOLIO_WRITE_ACTIVATE;
+	case PAGE_SUCCESS:
+		if (folio_test_writeback(folio))
+			return FOLIO_WRITE_PENDING;
+		if (folio_test_dirty(folio))
+			return FOLIO_WRITE_PENDING;
+
+		/*
+		 * A synchronous write - probably a ramdisk.  Go
+		 * ahead and try to reclaim the folio.
+		 */
+		if (!folio_trylock(folio))
+			return FOLIO_WRITE_PENDING;
+		if (folio_test_dirty(folio) || folio_test_writeback(folio))
+			return FOLIO_WRITE_REDIRTIED;
+		break;
+	case PAGE_CLEAN:
+		break;
+	}
+	return FOLIO_WRITE_CLEAN;
+}
+
+/* What reclaim_folio_free() did with a folio. */
+enum folio_free {
+	/* Off its mapping and unlocked, with no reference left. Free it. */
+	FOLIO_FREE_DONE,
+	/* Unlocked. A speculative reference frees it shortly. */
+	FOLIO_FREE_RACED,
+	/* Still locked. Activate it. */
+	FOLIO_FREE_ACTIVATE,
+	/* Still locked. Keep it. */
+	FOLIO_FREE_KEEP,
+};
+
+/*
+ * Take a clean folio off its mapping, so that reclaim can free it. The folio
+ * is locked and unmapped.
+ */
+static enum folio_free reclaim_folio_free(struct folio *folio, gfp_t gfp_mask,
+		struct mem_cgroup *target_memcg, unsigned int nr_pages)
+{
+	struct address_space *mapping = folio_mapping(folio);
+
+	/*
+	 * If the folio has buffers, try to free the buffer
+	 * mappings associated with this folio. If we succeed
+	 * we try to free the folio as well.
+	 *
+	 * We do this even if the folio is dirty.
+	 * filemap_release_folio() does not perform I/O, but it
+	 * is possible for a folio to have the dirty flag set,
+	 * but it is actually clean (all its buffers are clean).
+	 * This happens if the buffers were written out directly,
+	 * with bh_submit(). ext3 will do this, as well as
+	 * the blockdev mapping.  filemap_release_folio() will
+	 * discover that cleanness and will drop the buffers
+	 * and mark the folio clean - it can be freed.
+	 *
+	 * Rarely, folios can have buffers and no ->mapping.
+	 * These are the folios which were not successfully
+	 * invalidated in truncate_cleanup_folio().  We try to
+	 * drop those buffers here and if that worked, and the
+	 * folio is no longer mapped into process address space
+	 * (refcount == 1) it can be freed.  Otherwise, leave
+	 * the folio on the LRU so it is swappable.
+	 */
+	if (folio_needs_release(folio)) {
+		if (!filemap_release_folio(folio, gfp_mask))
+			return FOLIO_FREE_ACTIVATE;
+		if (!mapping && folio_ref_count(folio) == 1) {
+			folio_unlock(folio);
+			if (folio_put_testzero(folio))
+				return FOLIO_FREE_DONE;
+			/*
+			 * rare race with speculative reference.
+			 * the speculative reference will free
+			 * this folio shortly, so we may
+			 * increment nr_reclaimed (and
+			 * leave it off the LRU).
+			 */
+			return FOLIO_FREE_RACED;
+		}
+	}
+
+	if (folio_test_lazyfree(folio)) {
+		/* follow __remove_mapping for reference */
+		if (!folio_ref_freeze(folio, 1))
+			return FOLIO_FREE_KEEP;
+		/*
+		 * The folio has only one reference left, which is
+		 * from the isolation. After the caller puts the
+		 * folio back on the lru and drops the reference, the
+		 * folio will be freed anyway. It doesn't matter
+		 * which lru it goes on. So we don't bother checking
+		 * the dirty flag here.
+		 */
+		count_vm_events(PGLAZYFREED, nr_pages);
+		count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
+	} else if (!mapping || !__remove_mapping(mapping, folio, true,
+						 target_memcg))
+		return FOLIO_FREE_KEEP;
+
+	folio_unlock(folio);
+	return FOLIO_FREE_DONE;
+}
+
+/* Free a batch of folios that reclaim took off their mappings. */
+static void reclaim_folio_batch_free(struct folio_batch *free_folios)
+{
+	mem_cgroup_uncharge_folios(free_folios);
+	try_to_unmap_flush();
+	free_unref_folios(free_folios);
+}
+
+/*
+ * Add a folio that reclaim_folio_free() took off its mapping to a batch, and
+ * free the batch once it is full.
+ */
+static void reclaim_folio_batch_add(struct folio_batch *free_folios,
+		struct folio *folio)
+{
+	folio_unqueue_deferred_split(folio);
+	if (folio_batch_add(free_folios, folio) == 0)
+		reclaim_folio_batch_free(free_folios);
+}
+
+/*
+ * Activate a locked folio that reclaim does not swap out now. Returns false
+ * for a folio that is mlocked, which stays as it is.
+ */
+static bool reclaim_folio_activate(struct folio *folio, unsigned int nr_pages)
+{
+	/* Not a candidate for swapping, so reclaim swap space. */
+	if (folio_test_swapcache(folio) &&
+	    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
+		folio_free_swap(folio);
+	VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+	if (folio_test_mlocked(folio))
+		return false;
+	folio_set_active(folio);
+	count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
+	return true;
+}
+
 /*
  * Maximum number of staged folios that shrink_folio_list() collects before
  * it flushes the TLB.
@@ -1290,6 +1459,7 @@ retry:
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
+		enum folio_write written;
 		bool dirty, writeback;
 		bool unmapped = false;
 		unsigned int nr_pages;
@@ -1616,7 +1786,6 @@ reclaim_staged:
 		if (folio_maybe_dma_pinned(folio))
 			goto activate_locked;
 
-		mapping = folio_mapping(folio);
 		if (folio_test_dirty(folio)) {
 			if (folio_is_file_lru(folio)) {
 				/*
@@ -1638,122 +1807,48 @@ reclaim_staged:
 			if (!sc->may_writepage)
 				goto keep_locked;
 
-			switch (pageout(&ctx, mapping, folio, folio_list)) {
-			case PAGE_KEEP:
+			written = reclaim_folio_write(&ctx, folio, folio_list);
+			/*
+			 * If shmem folio is split when writeback to swap,
+			 * the tail pages will make their own pass through
+			 * this function and be accounted then.
+			 */
+			if (nr_pages > 1 && !folio_test_large(folio)) {
+				sc->nr_scanned -= (nr_pages - 1);
+				nr_pages = 1;
+			}
+			switch (written) {
+			case FOLIO_WRITE_KEEP:
+			case FOLIO_WRITE_REDIRTIED:
 				goto keep_locked;
-			case PAGE_ACTIVATE:
-				/*
-				 * If shmem folio is split when writeback to swap,
-				 * the tail pages will make their own pass through
-				 * this function and be accounted then.
-				 */
-				if (nr_pages > 1 && !folio_test_large(folio)) {
-					sc->nr_scanned -= (nr_pages - 1);
-					nr_pages = 1;
-				}
+			case FOLIO_WRITE_ACTIVATE:
 				goto activate_locked;
-			case PAGE_SUCCESS:
-				if (nr_pages > 1 && !folio_test_large(folio)) {
-					sc->nr_scanned -= (nr_pages - 1);
-					nr_pages = 1;
-				}
-				if (folio_test_writeback(folio))
-					goto keep;
-				if (folio_test_dirty(folio))
-					goto keep;
-
-				/*
-				 * A synchronous write - probably a ramdisk.  Go
-				 * ahead and try to reclaim the folio.
-				 */
-				if (!folio_trylock(folio))
-					goto keep;
-				if (folio_test_dirty(folio) ||
-				    folio_test_writeback(folio))
-					goto keep_locked;
-				mapping = folio_mapping(folio);
-				fallthrough;
-			case PAGE_CLEAN:
+			case FOLIO_WRITE_PENDING:
+				goto keep;
+			case FOLIO_WRITE_CLEAN:
 				; /* try to free the folio below */
 			}
 		}
 
-		/*
-		 * If the folio has buffers, try to free the buffer
-		 * mappings associated with this folio. If we succeed
-		 * we try to free the folio as well.
-		 *
-		 * We do this even if the folio is dirty.
-		 * filemap_release_folio() does not perform I/O, but it
-		 * is possible for a folio to have the dirty flag set,
-		 * but it is actually clean (all its buffers are clean).
-		 * This happens if the buffers were written out directly,
-		 * with bh_submit(). ext3 will do this, as well as
-		 * the blockdev mapping.  filemap_release_folio() will
-		 * discover that cleanness and will drop the buffers
-		 * and mark the folio clean - it can be freed.
-		 *
-		 * Rarely, folios can have buffers and no ->mapping.
-		 * These are the folios which were not successfully
-		 * invalidated in truncate_cleanup_folio().  We try to
-		 * drop those buffers here and if that worked, and the
-		 * folio is no longer mapped into process address space
-		 * (refcount == 1) it can be freed.  Otherwise, leave
-		 * the folio on the LRU so it is swappable.
-		 */
-		if (folio_needs_release(folio)) {
-			if (!filemap_release_folio(folio, sc->gfp_mask))
-				goto activate_locked;
-			if (!mapping && folio_ref_count(folio) == 1) {
-				folio_unlock(folio);
-				if (folio_put_testzero(folio))
-					goto free_it;
-				else {
-					/*
-					 * rare race with speculative reference.
-					 * the speculative reference will free
-					 * this folio shortly, so we may
-					 * increment nr_reclaimed here (and
-					 * leave it off the LRU).
-					 */
-					nr_reclaimed += nr_pages;
-					continue;
-				}
-			}
+		switch (reclaim_folio_free(folio, sc->gfp_mask,
+					   sc->target_mem_cgroup, nr_pages)) {
+		case FOLIO_FREE_DONE:
+			break;
+		case FOLIO_FREE_RACED:
+			nr_reclaimed += nr_pages;
+			continue;
+		case FOLIO_FREE_ACTIVATE:
+			goto activate_locked;
+		case FOLIO_FREE_KEEP:
+			goto keep_locked;
 		}
 
-		if (folio_test_lazyfree(folio)) {
-			/* follow __remove_mapping for reference */
-			if (!folio_ref_freeze(folio, 1))
-				goto keep_locked;
-			/*
-			 * The folio has only one reference left, which is
-			 * from the isolation. After the caller puts the
-			 * folio back on the lru and drops the reference, the
-			 * folio will be freed anyway. It doesn't matter
-			 * which lru it goes on. So we don't bother checking
-			 * the dirty flag here.
-			 */
-			count_vm_events(PGLAZYFREED, nr_pages);
-			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
-		} else if (!mapping || !__remove_mapping(mapping, folio, true,
-							 sc->target_mem_cgroup))
-			goto keep_locked;
-
-		folio_unlock(folio);
-free_it:
 		/*
 		 * Folio may get swapped out as a whole, need to account
 		 * all pages in it.
 		 */
 		nr_reclaimed += nr_pages;
-
-		folio_unqueue_deferred_split(folio);
-		if (folio_batch_add(&free_folios, folio) == 0) {
-			mem_cgroup_uncharge_folios(&free_folios);
-			try_to_unmap_flush();
-			free_unref_folios(&free_folios);
-		}
+		reclaim_folio_batch_add(&free_folios, folio);
 		continue;
 
 activate_locked_split:
@@ -1766,17 +1861,8 @@ activate_locked_split:
 			nr_pages = 1;
 		}
 activate_locked:
-		/* Not a candidate for swapping, so reclaim swap space. */
-		if (folio_test_swapcache(folio) &&
-		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
-			folio_free_swap(folio);
-		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
-		if (!folio_test_mlocked(folio)) {
-			int type = folio_is_file_lru(folio);
-			folio_set_active(folio);
-			stat->nr_activate[type] += nr_pages;
-			count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
-		}
+		if (reclaim_folio_activate(folio, nr_pages))
+			stat->nr_activate[folio_is_file_lru(folio)] += nr_pages;
 keep_locked:
 		folio_unlock(folio);
 keep:
@@ -1819,9 +1905,7 @@ keep:
 
 	pgactivate = stat->nr_activate[0] + stat->nr_activate[1];
 
-	mem_cgroup_uncharge_folios(&free_folios);
-	try_to_unmap_flush();
-	free_unref_folios(&free_folios);
+	reclaim_folio_batch_free(&free_folios);
 
 	list_splice(&ret_folios, folio_list);
 	count_vm_events(PGACTIVATE, pgactivate);
