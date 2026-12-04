@@ -1461,8 +1461,39 @@ reclaim_ext_enter(struct reclaim_ext_call *call, struct folio *folio,
 		call->staged = staged;
 		call->ctx = ctx;
 		call->folio_list = folio_list;
+		call->gathered = NULL;
+		call->gathered_tail = &call->gathered;
 	}
 	return reclaim_ext_folio(call, folio, unmapped);
+}
+
+/*
+ * Stage (c) has a folio that waited for the flush with a frame of the
+ * extension. Lock it again, and resume its code at "ready" if the folio is
+ * still what the extension was given: reclaim_ext_takes(), and what stage
+ * (c) checks before it writes. Otherwise the frame is forgotten, and the
+ * kernel's path takes the folio.
+ */
+static noinline enum reclaim_ext_verdict
+reclaim_ext_resume(struct reclaim_ext_call *call, struct folio *folio,
+		   struct scan_control *sc)
+{
+	enum reclaim_ext_lost lost;
+
+	if (!folio_trylock(folio)) {
+		reclaim_ext_lost(call, RECLAIM_EXT_LOST_LOCK);
+		return RECLAIM_EXT_KEEP;
+	}
+	if (folio_mapped(folio))
+		lost = RECLAIM_EXT_LOST_MAPPED;
+	else if (folio_test_writeback(folio) ||
+		 folio_contain_hwpoisoned_page(folio) ||
+		 !reclaim_ext_takes(folio, sc))
+		lost = RECLAIM_EXT_LOST_KEPT;
+	else
+		return reclaim_ext_ready(call, folio);
+	reclaim_ext_lost(call, lost);
+	return RECLAIM_EXT_RECHECK;
 }
 
 /* Flush the staged batch of @call for the extension, before it is complete. */
@@ -1470,6 +1501,21 @@ void reclaim_ext_staged_flush(struct reclaim_ext_call *call,
 			      enum reclaim_ext_flush why)
 {
 	staged_folios_flush(call->staged, why);
+}
+
+/*
+ * A folio of @call that joins the staged batch asks for a batch of @k folios.
+ * The first folio that asks sets the size of the batch, and a later one can
+ * only lower it: no folio waits for more folios than it asked for.
+ */
+void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k)
+{
+	struct staged_folios *staged = call->staged;
+
+	if (!staged->nr_folios)
+		staged->max_folios = k;
+	else
+		staged->max_folios = min(staged->max_folios, k);
 }
 
 /*
@@ -1829,8 +1875,6 @@ retry:
 		if (reclaim_ext_on() && reclaim_ext_takes(folio, sc)) {
 			switch (reclaim_ext_enter(&ext, folio, sc, &staged, &ctx,
 						  folio_list, unmapped)) {
-			case RECLAIM_EXT_STAGE:
-				break;
 			case RECLAIM_EXT_KEEP:
 				goto keep;
 			case RECLAIM_EXT_KEEP_LOCKED:
@@ -1839,6 +1883,8 @@ retry:
 				goto activate_locked;
 			case RECLAIM_EXT_FREE:
 				goto free_clean;
+			default:
+				break;
 			}
 		}
 
@@ -1846,8 +1892,32 @@ retry:
 		continue;
 
 reclaim_staged:
+		/*
+		 * A folio that waited for the flush with a frame of an
+		 * extension goes on in the code of the extension.
+		 */
+		if (reclaim_ext_on() && reclaim_ext_gathered(&ext, folio)) {
+			switch (reclaim_ext_resume(&ext, folio, sc)) {
+			case RECLAIM_EXT_RECHECK:
+				goto reclaim_locked;
+			case RECLAIM_EXT_WRITE:
+				goto reclaim_write;
+			case RECLAIM_EXT_KEEP:
+				goto keep;
+			case RECLAIM_EXT_KEEP_LOCKED:
+				goto keep_locked;
+			case RECLAIM_EXT_ACTIVATE_LOCKED:
+				goto activate_locked;
+			case RECLAIM_EXT_FREE:
+				goto free_clean;
+			case RECLAIM_EXT_STAGE:
+				break;
+			}
+		}
+
 		if (!folio_trylock(folio))
 			goto keep;
+reclaim_locked:
 
 		/*
 		 * We failed to unmap the folio, or it was mapped again while it
@@ -1894,6 +1964,7 @@ reclaim_staged:
 			if (!sc->may_writepage)
 				goto keep_locked;
 
+reclaim_write:
 			written = reclaim_folio_write(&ctx, folio, folio_list);
 			/*
 			 * If shmem folio is split when writeback to swap,
