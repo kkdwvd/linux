@@ -189,6 +189,21 @@ bool bpf_coro_queue_take_back(struct bpf_coro_instance *inst, struct bpf_coro_li
 bool bpf_coro_queue_fold(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 			 void (*fold)(struct bpf_coro_link *link, void *arg), void *arg);
 
+/*
+ * A host of coroutine frames for the selftests of the keeper. A module cannot register a
+ * host, see bpf_coro_register_host_type(), so the kernel has this one for bpf_testmod. An
+ * object that starts with it lends a frame, see bpf_kfunc_call_test_coro_host() in
+ * net/bpf/test_run.c. The frame is in @frame. A bare frame is there too, and @hdr is not
+ * used then.
+ */
+#define BPF_CORO_TEST_HOST_ROOM	32
+
+struct bpf_coro_test_host {
+	struct bpf_coro_link link;
+	u64 hdr[BPF_CORO_FRAME_HDR / sizeof(u64)];
+	u64 frame[BPF_CORO_TEST_HOST_ROOM / sizeof(u64)];
+};
+
 /**
  * bpf_coro_instance_pending - the number of invocations that wait in an instance
  * @inst: the instance
