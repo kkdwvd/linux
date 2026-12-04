@@ -815,6 +815,16 @@ late_initcall(napi_ext_init);
  * XDP program is involved, and the checksum, the hash and what the hardware merged stay as
  * they were.
  *
+ * The state of a packet. Where GRO merges a packet into a held one, two invocations become
+ * one. What an extension keeps for each packet across the hold must be combined then, and
+ * the frame is no place for it: a suspended frame is verified from what it was when it was
+ * suspended, and only its own continuation may write it. So a packet with a frame has a
+ * word of state beside the frame, in the same headroom. It is zero at first, and the
+ * program sets and reads it with bpf_rx_set_state() and bpf_rx_state(). Where GRO has
+ * merged a packet into a held one with a frame, merge() gets the two words and returns the
+ * word of the packet that stays. A packet that arrives with no frame has the word 0.
+ * Without a merge(), the word of the packet that stays does not change.
+ *
  * Keeping the program, and taking a packet back:
  * - The frame in a packet is a frame of the program that is attached, and the attachment
  *   holds the program. A detach waits for the code that runs.
@@ -837,17 +847,26 @@ late_initcall(napi_ext_init);
  * struct bpf_rx_ops - the extension on the path of a packet
  * @arrive: A driver handed @skb to napi_gro_receive(), in the poll of a NAPI of the device,
  *	with bottom halves off. This is the entry of the path "rx", at the node "arrived".
+ * @merge: Optional. GRO has merged a packet into one that it holds with a frame of this
+ *	extension. @from is the state of the packet that is over, and @into that of the
+ *	packet that stays. The return value is the state of that packet from then on. The
+ *	member gets no invocation, so it calls no kfunc of the path.
  * @ifindex: the device, in the network namespace of whoever attaches
  * @flags: 0
  */
 struct bpf_rx_ops {
 	void (*arrive)(struct sk_buff *skb);
+	u64 (*merge)(u64 into, u64 from);
 	u32 ifindex;
 	u32 flags;
 };
 
-/* The head of a packet lends the headroom that every driver leaves below a packet. */
-#define BPF_RX_FRAME	round_down(NET_SKB_PAD, sizeof(u64))
+/*
+ * The head of a packet lends the headroom that every driver leaves below a packet. It holds
+ * a frame, and behind the frame the word of state that merge() combines.
+ */
+#define BPF_RX_ROOM	round_down(NET_SKB_PAD, sizeof(u64))
+#define BPF_RX_FRAME	(BPF_RX_ROOM - sizeof(u64))
 
 /* The capacity that the graph states for the queue "gro" is that of a node. */
 static_assert(RX_GRO_CAP == GRO_HASH_BUCKETS * MAX_GRO_SKBS);
@@ -855,6 +874,15 @@ static_assert(RX_GRO_CAP == GRO_HASH_BUCKETS * MAX_GRO_SKBS);
 DEFINE_STATIC_KEY_FALSE(rx_ext_key);
 /* The attachment, never 0, see rx_ext_hold() */
 u32 rx_ext_gen;
+
+static u64 rx_ext_no_merge(u64 into, u64 from)
+{
+	return into;
+}
+
+/* merge() of the extension that is attached, if it has one */
+DEFINE_STATIC_KEY_FALSE(rx_ext_merge_key);
+DEFINE_STATIC_CALL(rx_ext_merge_call, rx_ext_no_merge);
 
 static unsigned int rx_ext_no_arrive(const void *ctx, const struct bpf_insn *insn)
 {
@@ -896,6 +924,11 @@ enum {
  */
 struct rx_ext_cpu {
 	u8 verdict;
+	bool framed;	/* the head of the packet lent a frame, and has the word of state */
+	/* For rx_ext_merge(): the packet that rx_ext_arrive() hands to GRO, and the node */
+	bool from_framed;
+	struct sk_buff *from;
+	struct gro_node *gro;
 };
 
 static DEFINE_PER_CPU(struct rx_ext_cpu, rx_ext_cpu);
@@ -959,6 +992,12 @@ static void rx_ext_hold(struct gro_node *gro, struct sk_buff *skb)
 	NAPI_GRO_CB(skb)->bpf_frame = 1;
 }
 
+/* The word of state of a packet whose head lent a frame */
+static u64 *rx_ext_state(const struct sk_buff *skb)
+{
+	return (u64 *)(skb->head + BPF_RX_FRAME);
+}
+
 /*
  * Resume the continuation of @skb, whose frame is suspended in its head. Returns what the
  * program decided, and the caller acts on it.
@@ -968,6 +1007,7 @@ static __always_inline u8 rx_ext_run(struct sk_buff *skb)
 	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
 
 	cur->verdict = RX_EXT_NATIVE;
+	cur->framed = true;
 	/* The attachment holds the program, and rx_ext_detach() waits for this. */
 	bpf_coro_run_bh(rx_ext_prog, skb->head);
 	return cur->verdict;
@@ -981,6 +1021,25 @@ static __always_inline void rx_ext_complete(struct gro_node *gro, struct sk_buff
 {
 	rx_ext_run(skb);
 	gro_normal_one(gro, skb, segs);
+}
+
+/*
+ * Hand @skb to GRO. @framed: the packet has a word of state. rx_ext_merge() needs the
+ * packet and the node if GRO merges the packet into a held one.
+ */
+static __always_inline gro_result_t rx_ext_gro(struct rx_ext_cpu *cur, struct gro_node *gro,
+					       struct sk_buff *skb, bool framed)
+{
+	gro_result_t ret;
+
+	if (!static_branch_unlikely(&rx_ext_merge_key))
+		return rx_ext_gro_receive(gro, skb);
+	cur->gro = gro;
+	cur->from = skb;
+	cur->from_framed = framed;
+	ret = rx_ext_gro_receive(gro, skb);
+	cur->from = NULL;
+	return ret;
 }
 
 /**
@@ -1000,17 +1059,20 @@ gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
 	/* The context of a struct_ops program is the arguments of its member. */
 	u64 args[] = { (unsigned long)skb };
 	gro_result_t ret;
+	bool framed;
 
 	/* Bottom halves are off. rx_ext_detach() waits for this read section. */
 	if (unlikely(!gro->cached_napi_id || !READ_ONCE(gro_napi(gro)->bpf_rx) ||
 		     !rcu_dereference_sched(rx_ext_ops)))
 		return rx_ext_none(gro, skb);
 	cur->verdict = RX_EXT_NATIVE;
+	cur->framed = false;
 	static_call(rx_ext_arrive_call)(args, rx_ext_prog->insnsi);
+	framed = cur->framed;
 
 	switch (cur->verdict) {
 	case RX_EXT_GRO:
-		ret = rx_ext_gro_receive(gro, skb);
+		ret = rx_ext_gro(cur, gro, skb, true);
 		if (ret == GRO_HELD) {
 			/* The frame waits in the head of the packet for the flush. */
 			rx_ext_hold(gro, skb);
@@ -1026,7 +1088,7 @@ gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
 		gro_normal_one(gro, skb, 1);
 		return GRO_NORMAL;
 	default:
-		return rx_ext_gro_finish(gro, skb, rx_ext_gro_receive(gro, skb));
+		return rx_ext_gro_finish(gro, skb, rx_ext_gro(cur, gro, skb, framed));
 	}
 }
 
@@ -1047,6 +1109,30 @@ bool rx_ext_resume(struct gro_node *gro, struct sk_buff *skb)
 	return true;
 }
 
+/**
+ * rx_ext_merge - GRO has merged a packet into one that it holds
+ * @p: the packet that stays
+ * @skb: the packet that is over as a unit
+ *
+ * The extension combines the state of the two if rx_ext_arrive() handed @skb to GRO on this
+ * CPU, and @p has a frame of this attachment suspended in it, see rx_ext_hold(). Both are
+ * in the node that is polled. Returns 0, which is what its callers return.
+ */
+int rx_ext_merge(struct sk_buff *p, struct sk_buff *skb)
+{
+	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
+	u64 *into;
+
+	if (cur->from != skb)
+		return 0;
+	if (!NAPI_GRO_CB(p)->bpf_frame || gro_napi(cur->gro)->bpf_held != READ_ONCE(rx_ext_gen))
+		return 0;
+	into = rx_ext_state(p);
+	/* A packet that arrived with no frame has no word of state. Its state is 0. */
+	*into = static_call(rx_ext_merge_call)(*into, cur->from_framed ? *rx_ext_state(skb) : 0);
+	return 0;
+}
+
 __bpf_kfunc_start_defs();
 
 /**
@@ -1055,18 +1141,47 @@ __bpf_kfunc_start_defs();
  * @skb__coro_host: the invocation, at the node "arrived"
  *
  * The frame is the first bytes of the head, as they are. It is there for as long as the
- * program has the packet. Returns the frame. Returns NULL for a head that is shared with a
- * clone, or that has the link layer header or metadata of the packet within those bytes.
- * A packet lends its head once: the verifier refuses a second call for the same packet.
+ * program has the packet. Behind it is the word of state of the packet, which is 0 from
+ * here on. Returns the frame. Returns NULL for a head that is shared with a clone, or that
+ * has the link layer header or metadata of the packet within those bytes. A packet lends its
+ * head once: the verifier refuses a second call for the same packet.
  */
 __bpf_kfunc void *bpf_coro_frame_alloc_skb(u64 size__k, struct sk_buff *skb__coro_host)
 {
 	struct sk_buff *skb = skb__coro_host;
 
 	if (unlikely(!skb_mac_header_was_set(skb) || skb_cloned(skb) || skb_shared(skb) ||
-		     skb->mac_header < BPF_RX_FRAME + skb_metadata_len(skb)))
+		     skb->mac_header < BPF_RX_ROOM + skb_metadata_len(skb)))
 		return NULL;
+	this_cpu_ptr(&rx_ext_cpu)->framed = true;
+	*rx_ext_state(skb) = 0;
 	return skb->head;
+}
+
+/**
+ * bpf_rx_set_state - set the word of state of a packet
+ * @skb: the invocation, at any node
+ * @state: the word, which merge() combines where GRO merges packets
+ *
+ * The word is 0 for a packet whose frame is new. The kfunc does nothing for a packet with
+ * no frame.
+ */
+__bpf_kfunc void bpf_rx_set_state(struct sk_buff *skb, u64 state)
+{
+	if (this_cpu_ptr(&rx_ext_cpu)->framed)
+		*rx_ext_state(skb) = state;
+}
+
+/**
+ * bpf_rx_state - the word of state of a packet
+ * @skb: the invocation, at any node
+ *
+ * In the continuation of a packet that GRO held, the word is what merge() made of it and
+ * of the packets that were merged into it. Returns 0 for a packet with no frame.
+ */
+__bpf_kfunc u64 bpf_rx_state(struct sk_buff *skb)
+{
+	return this_cpu_ptr(&rx_ext_cpu)->framed ? *rx_ext_state(skb) : 0;
 }
 
 /**
@@ -1118,8 +1233,14 @@ static int bpf_rx_ops__arrive(struct sk_buff *skb__ref)
 	return 0;
 }
 
+static u64 bpf_rx_ops__merge(u64 into, u64 from)
+{
+	return into;
+}
+
 static struct bpf_rx_ops __bpf_rx_ops_stubs = {
 	.arrive = (void *)bpf_rx_ops__arrive,
+	.merge = bpf_rx_ops__merge,
 };
 
 /*
@@ -1129,6 +1250,8 @@ static struct bpf_rx_ops __bpf_rx_ops_stubs = {
  */
 BTF_KFUNCS_START(rx_ext_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_coro_frame_alloc_skb, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_rx_set_state)
+BTF_ID_FLAGS(func, bpf_rx_state)
 BTF_ID_FLAGS(func, bpf_rx_gro, KF_CORO_ENQ)
 BTF_ID_FLAGS(func, bpf_rx_native, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_rx_deliver, KF_RELEASE)
@@ -1170,6 +1293,10 @@ static int bpf_rx_ops_validate(void *kdata)
 static void rx_ext_calls_off(void)
 {
 	static_call_update(rx_ext_arrive_call, rx_ext_no_arrive);
+	if (static_key_enabled(&rx_ext_merge_key)) {
+		static_branch_disable(&rx_ext_merge_key);
+		static_call_update(rx_ext_merge_call, rx_ext_no_merge);
+	}
 }
 
 /* Take the extension off its device. With napi_ext_mutex. */
@@ -1219,6 +1346,10 @@ static int bpf_rx_ops_reg(void *kdata, struct bpf_link *link)
 	/* Before a packet can enter. */
 	bpf_struct_ops_for_each_prog(kdata, napi_ext_first_prog, &rx_ext_prog);
 	static_call_update(rx_ext_arrive_call, rx_ext_prog->bpf_func);
+	if (ops->merge) {
+		static_call_update(rx_ext_merge_call, ops->merge);
+		static_branch_enable(&rx_ext_merge_key);
+	}
 	WRITE_ONCE(rx_ext_gen, rx_ext_gen + 1 ?: 1);
 	static_branch_inc(&rx_ext_key);
 	rcu_assign_pointer(rx_ext_ops, ops);
