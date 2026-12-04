@@ -449,6 +449,49 @@ static void test_queue_type(struct computation_graph *skel, struct bpf_link **li
 	ASSERT_EQ(skel->bss->worked, worked + 1, "worked");
 }
 
+/*
+ * The queue "worker" has two levels. The worker resumes the jobs of level 0 first, and the
+ * jobs of one level in the order in which they came. The module takes back a job whose
+ * level the queue does not have.
+ */
+static void test_levels(struct computation_graph *skel)
+{
+	__u64 worked = skel->bss->worked, destroyed = skel->bss->destroyed;
+	int i;
+
+	run(skel->progs.hold_jobs);
+	skel->bss->worked_ids = 0;
+	if (!ASSERT_OK(open_job(skel, 24, 1), "open_job") ||
+	    !ASSERT_OK(open_job(skel, 26, 0), "open_job") ||
+	    !ASSERT_OK(open_job(skel, 28, 1), "open_job") ||
+	    !ASSERT_OK(open_job(skel, 30, 0), "open_job") ||
+	    !ASSERT_OK(open_job(skel, 22, 2), "open_job")) {
+		run(skel->progs.flush_jobs);
+		run(skel->progs.release_jobs);
+		return;
+	}
+	ASSERT_EQ(run(skel->progs.sync_jobs), 4, "pending");
+	ASSERT_EQ(job_result(skel, 22), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_ABANDONED,
+		  "result");
+	ASSERT_EQ(skel->bss->destroyed, destroyed + 1, "destroyed");
+	run(skel->progs.release_jobs);
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	ASSERT_EQ(skel->bss->worked, worked + 4, "worked");
+	ASSERT_EQ(skel->bss->worked_ids, 26 << 24 | 30 << 16 | 24 << 8 | 28, "order");
+
+	/* The queue has room for 16 jobs, on both levels together: the 17th is taken back. */
+	run(skel->progs.hold_jobs);
+	destroyed = skel->bss->destroyed;
+	for (i = 0; i < 17; i++)
+		if (!ASSERT_OK(open_job(skel, 24, i & 1), "open_job"))
+			break;
+	ASSERT_EQ(run(skel->progs.sync_jobs), 16, "pending");
+	ASSERT_EQ(skel->bss->destroyed, destroyed + 1, "destroyed");
+	ASSERT_EQ(run(skel->progs.flush_jobs), 0, "pending after flush");
+	ASSERT_EQ(skel->bss->destroyed, destroyed + 17, "destroyed");
+	run(skel->progs.release_jobs);
+}
+
 void test_computation_graph(void)
 {
 	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
@@ -514,6 +557,8 @@ void test_computation_graph(void)
 		test_open(skel);
 	if (test__start_subtest("queue_type"))
 		test_queue_type(skel, &link);
+	if (test__start_subtest("levels"))
+		test_levels(skel);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
