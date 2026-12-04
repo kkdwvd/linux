@@ -33,7 +33,8 @@ enum { BPF_RECLAIM_NOT_WRITTEN, BPF_RECLAIM_STORED, BPF_RECLAIM_WRITTEN, BPF_REC
 /* And the modes of progs/reclaim_ext.c. */
 enum {
 	MODE_NATIVE, MODE_KEEP, MODE_ACTIVATE, MODE_THROW, MODE_DIVES, MODE_SLOW, MODE_FLUSH,
-	MODE_FLUSH_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE,
+	MODE_FLUSH_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_GATHER,
+	MODE_GATHER_WRITE, MODE_GATHER_KEEP,
 };
 
 static char log_buf[1 << 20];
@@ -298,6 +299,9 @@ static void *spinner(void *arg)
 	return NULL;
 }
 
+/* The CPU that the next child runs on. */
+static int child_cpu = 1;
+
 static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, bool huge)
 {
 	char *p, c = 'r';
@@ -305,7 +309,7 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 
 	if (join_parent_cgroup(CG))
 		_exit(1);
-	pin(1);
+	pin(child_cpu);
 	p = mmap(NULL, size + THP_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
 		 -1, 0);
 	if (p == MAP_FAILED)
@@ -410,6 +414,8 @@ static void counts_reset(int mode)
 	skel->bss->frames = 0;
 	memset(skel->bss->why, 0, sizeof(skel->bss->why));
 	memset(skel->bss->outcome, 0, sizeof(skel->bss->outcome));
+	skel->bss->gather_took = skel->bss->gather_declined = 0;
+	skel->bss->gather_resumed = skel->bss->gather_no_frame = 0;
 }
 
 static int run_prog(struct bpf_program *prog, void *args, size_t size)
@@ -760,6 +766,113 @@ static void test_flush(void)
 }
 
 /*
+ * The staged batch through the extension. A thread of the child runs on another CPU, so
+ * every unmap leaves a flush. The frame of each folio waits for the flush of a batch of K
+ * folios, and the kernel resumes it after the flush. The scan takes 32 folios off the LRU at
+ * a time, so a batch has 32 at most whatever K says. Every folio that came went to the swap.
+ */
+static void gather_one(int k, int mode, const char *name)
+{
+	typeof(*ext_stats()) *st;
+	__u64 entries, flushes, lost;
+	struct stats d;
+	int err;
+
+	skel->bss->gather_k = k;
+	err = reclaim_child_of(skel->maps.reclaim_ext_gather, mode, &d, CHILD_SIZE, true);
+	if (mode == MODE_GATHER_KEEP)
+		ASSERT_EQ(err, -EAGAIN, name);
+	else
+		ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	entries = skel->bss->entries;
+	flushes = st->flushes_full + st->flushes_end + st->flushes_early;
+	lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(skel->bss->gather_no_frame, 0, name);
+	ASSERT_EQ(st->frames, entries, name);
+	ASSERT_EQ(skel->bss->gather_took + skel->bss->gather_declined, entries, name);
+	ASSERT_EQ(st->gather_declined, skel->bss->gather_declined, name);
+	ASSERT_GE(skel->bss->gather_took, CHILD_SIZE / page_size * 9 / 10, name);
+	ASSERT_EQ(st->resumed, skel->bss->gather_resumed, name);
+	ASSERT_EQ(st->resumed + lost, skel->bss->gather_took, name);
+	/* A folio that is declined has no flush pending, so its flush finds nothing. */
+	ASSERT_LE(st->flushed, skel->bss->gather_declined, name);
+	ASSERT_GE(st->gathered, skel->bss->gather_took, name);
+	/* A batch has k folios, or what the list of the scan has left. */
+	ASSERT_LE(flushes * (k < 16 ? k : 16), st->gathered + flushes * k / 2, name);
+	if (k == 1)
+		ASSERT_EQ(flushes, st->gathered, name);
+	else if (k <= 16)
+		ASSERT_GE(st->flushes_full * k, st->gathered * 3 / 4, name);
+	if (mode == MODE_GATHER)
+		ASSERT_EQ(seen() - lost, swapped(&d), name);
+	if (mode == MODE_GATHER_WRITE) {
+		__u64 *out = skel->bss->outcome;
+
+		ASSERT_EQ(out[0] + out[1] + out[2] + out[3],
+			  st->resumed + skel->bss->gather_declined, name);
+		ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	}
+	if (mode == MODE_GATHER_KEEP)
+		ASSERT_EQ(swapped(&d), 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu took %llu declined, %llu gathered, "
+			"flushes %llu full %llu end %llu early, %llu resumed, lost %llu lock "
+			"%llu mapped %llu kept\n", name, entries, skel->bss->gather_took,
+			skel->bss->gather_declined, st->gathered, st->flushes_full,
+			st->flushes_end, st->flushes_early, st->resumed, st->relock_failed,
+			st->relock_mapped, st->relock_kept);
+}
+
+static void test_gather(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	gather_one(64, MODE_GATHER, "gather 64");
+	gather_one(64, MODE_GATHER_WRITE, "gather 64, write");
+	gather_one(64, MODE_GATHER_KEEP, "gather 64, keep");
+}
+
+static void test_gather_k(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	gather_one(1, MODE_GATHER, "gather 1");
+	gather_one(8, MODE_GATHER, "gather 8");
+	gather_one(1024, MODE_GATHER, "gather 1024");
+}
+
+/*
+ * The child runs on the CPU of the test and nowhere else, so an unmap leaves no flush for
+ * another CPU. Every folio is declined, and goes on in line.
+ */
+static void test_gather_decline(void)
+{
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	skel->bss->gather_k = 64;
+	child_cpu = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_gather, MODE_GATHER_WRITE, &d);
+	child_cpu = 1;
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, "entries");
+	ASSERT_EQ(skel->bss->gather_took, 0, "none waits");
+	ASSERT_EQ(skel->bss->gather_declined, skel->bss->entries, "declined");
+	ASSERT_EQ(st->gather_declined, skel->bss->entries, "counted declined");
+	ASSERT_EQ(st->gathered + st->resumed, 0, "no batch");
+	ASSERT_EQ(st->written, skel->bss->entries, "written in line");
+	ASSERT_EQ(seen(), swapped(&d), "entries, swapped");
+}
+
+/*
  * A folio() that may sleep takes the whole path in the scanning task: it flushes, writes,
  * and gives the folio to the kernel, which frees it. Every folio that came went to the
  * swap, and the counters are those of a run without the extension.
@@ -855,6 +968,8 @@ static void test_detach(void)
 	detach_one(skel->maps.reclaim_ext, MODE_NATIVE, "detach");
 	detach_one(skel->maps.reclaim_ext, MODE_FLUSH, "detach, flush");
 	detach_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "detach, write");
+	skel->bss->gather_k = 64;
+	detach_one(skel->maps.reclaim_ext_gather, MODE_GATHER_WRITE, "detach, gather");
 }
 
 /* One extension at a time. */
@@ -967,6 +1082,17 @@ static const struct {
 	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node unmapped of path reclaim_folio" },
 	{ "case_write_no_sleep",
 	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write" },
+	{ "case_ok_gather" },
+	{ "case_ok_room" },
+	{ "case_frame_fat",
+	  "coro_frame of 200 bytes does not fit in its host: bpf_coro_frame_alloc_folio() has 192" },
+	{ "case_gather_ready",
+	  "kfunc bpf_reclaim_gather cannot suspend the invocation at node ready of path reclaim_folio" },
+	{ "case_gather_then_end", "R1 type=scalar expected=" },
+	{ "case_gather_declined", "Unreleased reference" },
+	{ "case_cont_flushes",
+	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
+	{ "case_cont_leak", "Unreleased reference" },
 };
 
 static void refused(const char *name, const char *msg)
@@ -1147,6 +1273,12 @@ void serial_test_reclaim_ext(void)
 		test_unwound();
 	if (test__start_subtest("flush"))
 		test_flush();
+	if (test__start_subtest("gather"))
+		test_gather();
+	if (test__start_subtest("gather_k"))
+		test_gather_k();
+	if (test__start_subtest("gather_decline"))
+		test_gather_decline();
 	if (test__start_subtest("write"))
 		test_write();
 	if (test__start_subtest("written_keep"))
