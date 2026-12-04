@@ -39,7 +39,7 @@ CFLAGS_bpf_testmod.o = -I$(src)
 
 # The build checks the computation graph of bpf_testmod on the host.
 ifneq ($(srctree),)
-computation-graphs := bpf_testmod_graph.h
+computation-graphs := bpf_testmod_graph.h bpf_testmod_item_graph.h
 include $(srctree)/scripts/Makefile.computation_graph
 endif
 

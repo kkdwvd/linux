@@ -4,6 +4,9 @@
 #define _BPF_TESTMOD_H
 
 #include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/bpf_coro_queue.h>
+#endif
 
 struct task_struct;
 struct cgroup;
@@ -268,6 +271,63 @@ struct bpf_testmod_job_ops {
 	void (*serve)(void);
 	/* A second member that starts a job: another program, with frames of its own. */
 	int (*start_other)(struct bpf_testmod_job *job);
+};
+
+/* An item: the object of an invocation of the path "testmod_item", see bpf_testmod_item.c */
+struct bpf_testmod_item {
+#ifdef __KERNEL__
+	/*
+	 * The place of the item in a queue that the keeper keeps, and the room for its
+	 * coroutine frame. It is first, so that an item is a host for
+	 * bpf_kfunc_call_test_coro_host(). Only the module looks into an item.
+	 */
+	struct bpf_coro_test_host host;
+#endif
+	u32 id;
+	/* BPF_TESTMOD_ITEM_* bits: what the item went through */
+	u32 steps;
+};
+
+/* The ids of items. The first half has key 0, the second half has key 1. */
+#define BPF_TESTMOD_ITEM_IDS		32
+
+#define BPF_TESTMOD_ITEM_SLEPT		0x1
+#define BPF_TESTMOD_ITEM_DONE		0x100
+#define BPF_TESTMOD_ITEM_ABANDONED	0x200	/* also the drop path of the queue "desk" */
+#define BPF_TESTMOD_ITEM_COMPLETED	0x400	/* the drop path of the queue "shelf" */
+#define BPF_TESTMOD_ITEM_HANDED_BACK	0x800	/* the drop path of the queue "batch" */
+#define BPF_TESTMOD_ITEM_TAKEN_BACK	0x1000	/* the module took it back by its object */
+/* Why the keeper gave the item back to the module: an enum bpf_coro_queue_cause, plus 1. */
+#define BPF_TESTMOD_ITEM_CAUSE(cause)	(((cause) + 1) << 16)
+#define BPF_TESTMOD_ITEM_LEASE		BPF_TESTMOD_ITEM_CAUSE(0)
+#define BPF_TESTMOD_ITEM_CLOSE		BPF_TESTMOD_ITEM_CAUSE(1)
+#define BPF_TESTMOD_ITEM_DROP		BPF_TESTMOD_ITEM_CAUSE(2)
+#define BPF_TESTMOD_ITEM_REFUSED	BPF_TESTMOD_ITEM_CAUSE(3)
+/* One for each request that became part of this item while it waited in a batch. */
+#define BPF_TESTMOD_ITEM_FOLD		0x100000
+
+/* The queues of the path, for bpf_testmod_item_waiting(). */
+enum {
+	BPF_TESTMOD_ITEM_SHELF,
+	BPF_TESTMOD_ITEM_BATCH,
+	BPF_TESTMOD_ITEM_DESK,
+};
+
+/* The handle of a continuation that bpf_testmod_item_shelf_next() took out of the queue "shelf". */
+struct bpf_testmod_item_on_shelf {
+};
+
+/* The handle of a continuation that bpf_testmod_item_batch_next() took out of the queue "batch". */
+struct bpf_testmod_item_in_batch {
+};
+
+/* The handle of a continuation that bpf_testmod_item_desk_next() took out of the queue "desk". */
+struct bpf_testmod_item_at_desk {
+};
+
+struct bpf_testmod_item_ops {
+	/* The kernel starts an item. The member owns it: it ends it, or suspends it. */
+	int (*start)(struct bpf_testmod_item *item);
 };
 
 struct bpf_testmod_multi_st_ops {
