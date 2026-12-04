@@ -120,6 +120,12 @@ static const struct {
 	{ "case_open_two_in_frame", "a suspended coro_frame cannot hold two invocations" },
 	{ "open_hands_served",
 	  "queue served is resumed by struct_ops members that path testmod_job lists, so only such a member can suspend into it" },
+	{ "case_ok_queue_type" },
+	{ "case_ok_queue_type_destroy" },
+	{ "case_queue_type_not_member", "queue served is resumed by programs of another type" },
+	{ "case_queue_no_type",
+	  "program of this type cannot use helper bpf_kallsyms_lookup_name" },
+	{ "case_queue_no_type_sys", "queue sys is resumed by programs of another type" },
 };
 
 static char log_buf[1 << 20];

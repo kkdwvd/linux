@@ -428,6 +428,27 @@ static void test_open(struct computation_graph *skel)
 	run(skel->progs.release_jobs);
 }
 
+/*
+ * The member start() suspends a job into the queue "worker". The queue states the type of
+ * a syscall program, so the continuation calls a helper that a member does not have.
+ */
+static void test_queue_type(struct computation_graph *skel, struct bpf_link **link)
+{
+	__u64 worked = skel->bss->worked;
+
+	/* The subtest "unreg" took the struct_ops away. */
+	if (!*link)
+		*link = bpf_map__attach_struct_ops(skel->maps.job_ops);
+	if (!ASSERT_OK_PTR(*link, "attach"))
+		return;
+	skel->bss->work_level = 0;
+	if (!ASSERT_OK(run_job(skel, 22), "run_job"))
+		return;
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	ASSERT_EQ(job_result(skel, 22), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_DONE, "result");
+	ASSERT_EQ(skel->bss->worked, worked + 1, "worked");
+}
+
 void test_computation_graph(void)
 {
 	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
@@ -491,6 +512,8 @@ void test_computation_graph(void)
 		test_unreg(skel, &link);
 	if (test__start_subtest("open"))
 		test_open(skel);
+	if (test__start_subtest("queue_type"))
+		test_queue_type(skel, &link);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
