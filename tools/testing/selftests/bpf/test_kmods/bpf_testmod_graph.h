@@ -1,0 +1,117 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * The computation graph of the jobs of bpf_testmod. bpf_testmod_graph.c has the code.
+ *
+ * A job starts in the struct_ops member start(). The program prepares it and suspends it
+ * into the queue "later", which the module resumes in softirq context. From there the
+ * program can suspend it again into the queue "served". The struct_ops member serve() takes
+ * the continuations out of that queue and calls them. Code that runs with bottom halves
+ * off can pin a prepared job for a while. The pin is a resource that needs bottom halves off,
+ * so they stay off for as long as the job is pinned.
+ *
+ * The program can also suspend a prepared job into the queue "sys", which syscall programs
+ * resume. The continuation is code of a syscall program then, and it can park the job in a
+ * queue of its own, "kept".
+ *
+ * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
+ * host as well, to check the graph, see scripts/Makefile.computation_graph.
+ */
+#ifndef _BPF_TESTMOD_GRAPH_H
+#define _BPF_TESTMOD_GRAPH_H
+
+#include <linux/bpf_computation_graph.h>
+
+/* nodes */
+enum {
+	JOB_NEW,	/* start() gets the job here */
+	JOB_READY,	/* prepared */
+	JOB_PINNED,	/* pinned, which needs bottom halves off: it must not wait */
+	JOB_LATER,	/* resumed by the module */
+	JOB_SERVED,	/* resumed by serve() */
+	JOB_SENT,	/* resumed by a syscall program */
+	JOB_KEPT,	/* parked by that program, and resumed by it again */
+};
+
+/* resources */
+enum {
+	JOB_BUF,
+	JOB_PIN,
+};
+
+/* queues */
+enum {
+	JOB_Q_LATER,
+	JOB_Q_SERVED,
+	JOB_Q_SYS,
+	JOB_Q_KEPT,
+};
+
+/* The room of each queue of the module. A job that finds a queue full is taken back. */
+#define JOB_Q_CAP	16
+#define JOB_Q_POLICY	.cap = JOB_Q_CAP, .full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_ABANDON
+
+static const char *const bpf_testmod_job_nodes[] = {
+	[JOB_NEW] = "new",
+	[JOB_READY] = "ready",
+	[JOB_PINNED] = "pinned",
+	[JOB_LATER] = "later",
+	[JOB_SERVED] = "served",
+	[JOB_SENT] = "sent",
+	[JOB_KEPT] = "kept",
+};
+
+static const struct bpf_compute_resource bpf_testmod_job_res[] = {
+	[JOB_BUF] = BPF_COMPUTE_RESOURCE("buf", BPF_COMPUTE_KEEP_INF),
+	[JOB_PIN] = BPF_COMPUTE_RESOURCE("pin", 0, .ctx = BPF_COMPUTE_CTX_BH_OFF),
+};
+
+static const struct bpf_compute_queue bpf_testmod_job_queues[] = {
+	[JOB_Q_LATER] = BPF_COMPUTE_KERNEL_QUEUE("later", BPF_COMPUTE_CTX_BH_OFF, JOB_Q_POLICY),
+	[JOB_Q_SERVED] = BPF_COMPUTE_PROG_QUEUE("served", BPF_COMPUTE_CTX_TASK,
+						BPF_PROG_TYPE_STRUCT_OPS, "bpf_testmod_job_cont",
+						.flags = BPF_COMPUTE_Q_ORDERED, JOB_Q_POLICY),
+	[JOB_Q_SYS] = BPF_COMPUTE_PROG_QUEUE("sys", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
+					     "bpf_testmod_job_sys", JOB_Q_POLICY),
+	[JOB_Q_KEPT] = BPF_COMPUTE_CUSTOM_QUEUE("kept", BPF_PROG_TYPE_SYSCALL),
+};
+
+static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
+	BPF_COMPUTE_OP("bpf_testmod_job_prepare", JOB_NEW, JOB_READY, .acq = BIT(JOB_BUF)),
+	BPF_COMPUTE_OP("bpf_testmod_job_try_prepare", JOB_NEW, JOB_READY, .acq = BIT(JOB_BUF),
+		       .flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_OP("bpf_testmod_job_pin", JOB_READY, JOB_PINNED, .acq = BIT(JOB_PIN)),
+	BPF_COMPUTE_OP("bpf_testmod_job_unpin", JOB_PINNED, JOB_READY, .rel = BIT(JOB_PIN)),
+	BPF_COMPUTE_READ("bpf_testmod_job_id"),
+	BPF_COMPUTE_READ("bpf_testmod_job_tid", .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_defer", JOB_READY, JOB_LATER, JOB_Q_LATER),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_hand", JOB_LATER, JOB_SERVED, JOB_Q_SERVED),
+	BPF_COMPUTE_DEQ("bpf_testmod_job_next", JOB_Q_SERVED, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_testmod_job_cont_drop", JOB_Q_SERVED),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_send", JOB_READY, JOB_SENT, JOB_Q_SYS),
+	BPF_COMPUTE_DEQ("bpf_testmod_job_sys_next", JOB_Q_SYS, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_testmod_job_sys_drop", JOB_Q_SYS),
+	BPF_COMPUTE_PARK(JOB_SENT, JOB_KEPT, JOB_Q_KEPT),
+	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_SERVED, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_KEPT, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_END("bpf_testmod_job_abandon", BPF_COMPUTE_ANY,
+			.flags = BPF_COMPUTE_E_ABANDON),
+};
+
+static const struct bpf_compute_entry bpf_testmod_job_entries[] = {
+	BPF_COMPUTE_ENTRY("bpf_testmod_job_ops", "start", JOB_NEW, BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_SERVER("bpf_testmod_job_ops", "serve", BPF_COMPUTE_CTX_TASK),
+};
+
+static struct bpf_computation_graph bpf_testmod_job_graph = {
+	.name = "testmod_job",
+	.obj = "bpf_testmod_job",
+	BPF_COMPUTE_NODES(bpf_testmod_job_nodes),
+	BPF_COMPUTE_RESOURCES(bpf_testmod_job_res),
+	BPF_COMPUTE_QUEUES(bpf_testmod_job_queues),
+	BPF_COMPUTE_EDGES(bpf_testmod_job_edges),
+	BPF_COMPUTE_ENTRIES(bpf_testmod_job_entries),
+};
+
+#define BPF_COMPUTATION_GRAPHS &bpf_testmod_job_graph
+
+#endif /* _BPF_TESTMOD_GRAPH_H */
