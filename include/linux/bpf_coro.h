@@ -36,6 +36,7 @@
 
 struct bpf_coro_reserve;
 struct bpf_prog;
+struct llist_head;
 struct bpf_prog_aux;
 
 /* What a coroutine frame has in front of it, see struct bpf_coro_frame_hdr in kernel/bpf/coro.c */
@@ -62,6 +63,11 @@ void bpf_coro_frames_stop(struct bpf_prog *prog);
 void bpf_coro_frames_free(struct bpf_prog *prog);
 struct bpf_prog *bpf_coro_frame_prog(void *frame);
 bool bpf_coro_run(void *frame);
+bool bpf_coro_keep(void *frame);
+bool bpf_coro_destroy(void *frame);
+void bpf_coro_destroy_later(void *frame, struct llist_head *list);
+void bpf_coro_destroy_list(struct llist_head *list);
+bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux);
 bool bpf_coro_run_bh(const struct bpf_prog *prog, void *frame);
 bool bpf_coro_run_task(const struct bpf_prog *prog, void *frame);
 void *bpf_coro_defer_resume(const struct bpf_prog *prog);

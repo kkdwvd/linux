@@ -19,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/vmalloc.h>
+#include <linux/wait_bit.h>
 #include <linux/workqueue.h>
 #include <net/xdp.h>
 
@@ -44,6 +45,11 @@ struct bpf_coro_frame_hdr {
 	__bpf_md_ptr(struct llist_node, drop);
 	/* its size class there. 0: none, the memory is that of a host, see "Hosts" below */
 	u8 class;
+	/*
+	 * The kernel destroys the frame soon, and its program has no reference left. See
+	 * bpf_coro_keep(), which writes the field whenever the kernel takes the frame.
+	 */
+	u8 doomed;
 } __aligned(8);
 
 static_assert(sizeof(struct bpf_coro_frame_hdr) == BPF_CORO_FRAME_HDR);
@@ -68,6 +74,8 @@ static struct bpf_coro_frame_hdr *bpf_coro_frame_hdr(void *frame)
  *   claim_coro_maps() in verifier.c.
  * - The kernel, which destroys the parked frames that a program drops or leaves behind: the
  *   program is not freed before that is done, see bpf_coro_prog_release().
+ * - A queue of a computation graph, which keeps the frame with bpf_coro_keep(). The program is
+ *   held, or it is not freed before the kernel has destroyed the frame.
  */
 /*
  * The frame cache.
@@ -1466,6 +1474,174 @@ static void bpf_coro_drop(void *frame, struct bpf_coro_drops *drops)
 	irq_work_queue(&drops->irq_work);
 }
 
+/*
+ * Frames in the queues of a computation graph.
+ *
+ * A kfunc that suspends an invocation into a queue takes the frame from a program that
+ * runs. The frame holds the invocation, and maybe other references. Only code of the
+ * program can release them: the continuation, or the destroy function if the kernel takes
+ * the invocation back. So the kernel must run one of the two, and the program must still
+ * be there when it does. See <linux/bpf_computation_graph.h>.
+ *
+ * bpf_coro_keep() makes sure of that. It takes a reference on the program. That fails if
+ * the program has lost its last reference and only runs on until a grace period ends. The
+ * frame cannot wait in a queue then. The kernel destroys it soon with bpf_coro_destroy(),
+ * and bpf_coro_prog_release() does not let the program go before that has happened.
+ *
+ * The rules for a queue:
+ * - The kfunc that suspends calls bpf_coro_keep(). If it returns false, the kfunc does not
+ *   queue the frame. It hands the frame to the code that takes invocations back.
+ * - To resume a frame, the kernel reads bpf_coro_frame_prog(), calls bpf_coro_run(), and
+ *   puts the program.
+ * - To take an invocation back, the kernel calls bpf_coro_destroy(). It runs outside any
+ *   program, in the context that the graph gives the queue, like bpf_coro_run(). A kfunc
+ *   runs inside a program, so it cannot destroy a frame itself. It puts the frame on a
+ *   list with bpf_coro_destroy_later(), and the queue destroys the list from its own
+ *   context with bpf_coro_destroy_list(). The frame has the link, so this works when the
+ *   queue is full and when no memory is left.
+ * - A queue that programs resume hands a frame out only if bpf_coro_resumed_by() allows the
+ *   program that asks. It puts the program of the frame then. The kfunc that drops a
+ *   handle calls bpf_coro_keep() again, and the kernel destroys the frame.
+ *
+ * These rules are for frames that have a destroy function. A frame that the kernel keeps
+ * in its host (__coro_defer) holds nothing but the host, and its keeper follows the rules
+ * under "Hosts": it holds the program with bpf_prog_inc_not_zero(), and where that fails
+ * it ends the invocation itself, as it does when it takes one back.
+ */
+
+/**
+ * bpf_coro_keep - keep a suspended frame for a queue of the kernel
+ * @frame: the frame, which a program that runs now has suspended or dropped
+ *
+ * Call it in the kfunc that takes the frame, before the kfunc returns. The verifier lets
+ * only a program that is marked 'coro_parks' suspend an invocation, so
+ * bpf_coro_prog_release() runs when its last reference is gone.
+ *
+ * Returns true if the program is held. The frame can wait for any time, and
+ * bpf_coro_destroy() or a put after bpf_coro_run() gives the reference up. Returns false if
+ * the program is going away. The caller must then destroy the frame soon with
+ * bpf_coro_destroy(), and must not resume it.
+ */
+bool bpf_coro_keep(void *frame)
+{
+	struct bpf_coro_frame_hdr *hdr = bpf_coro_frame_hdr(frame);
+	struct bpf_prog *prog = bpf_coro_frame_prog(frame);
+
+	hdr->doomed = IS_ERR(bpf_prog_inc_not_zero(prog));
+	if (!hdr->doomed)
+		return true;
+	/*
+	 * The caller runs in a read section that bpf_coro_prog_release() waits for, so the
+	 * count is seen. Nothing waits for a program that is not marked. Its frame is leaked,
+	 * which is better than code that runs after it was freed.
+	 */
+	if (WARN_ON_ONCE(!prog->aux->coro_parks))
+		hdr->doomed = 2;
+	else
+		atomic_long_inc(&prog->aux->coro_doomed);
+	return false;
+}
+EXPORT_SYMBOL_GPL(bpf_coro_keep);
+
+/**
+ * bpf_coro_destroy - destroy the coroutine of a frame that is not resumed
+ * @frame: a frame that bpf_coro_keep() was called for
+ *
+ * It calls the destroy function in the second slot of the frame. The verifier checked that
+ * the destroy function ends the invocation that the frame holds, releases every other
+ * reference in the frame, and frees the frame. It cannot suspend again.
+ *
+ * The caller follows the rules of bpf_coro_run(): outside any program, in the context that
+ * the queue of the frame has in its graph. This also gives up what bpf_coro_keep() took.
+ *
+ * Returns true if the destroy function did not return, like bpf_coro_run().
+ */
+bool bpf_coro_destroy(void *frame)
+{
+	struct bpf_coro_frame_hdr *hdr = bpf_coro_frame_hdr(frame);
+	struct bpf_prog *prog = bpf_coro_frame_prog(frame);
+	u8 doomed = hdr->doomed;
+	bool unwound;
+
+	if (doomed > 1)
+		return false;
+	unwound = __bpf_coro_run(frame, 1);
+	if (!doomed)
+		bpf_prog_put(prog);
+	else if (atomic_long_dec_and_test(&prog->aux->coro_doomed))
+		wake_up_var(&prog->aux->coro_doomed);
+	return unwound;
+}
+EXPORT_SYMBOL_GPL(bpf_coro_destroy);
+
+/**
+ * bpf_coro_destroy_later - put a frame on a list of frames that the kernel is to destroy
+ * @frame: a frame that bpf_coro_keep() was called for
+ * @list: a list that the queue of the frame keeps
+ *
+ * Any context. The caller then has bpf_coro_destroy_list() called on @list soon, from the
+ * context of the queue.
+ */
+void bpf_coro_destroy_later(void *frame, struct llist_head *list)
+{
+	llist_add(&bpf_coro_frame_hdr(frame)->drop, list);
+}
+EXPORT_SYMBOL_GPL(bpf_coro_destroy_later);
+
+/**
+ * bpf_coro_destroy_list - destroy the frames on a list of bpf_coro_destroy_later()
+ * @list: the list
+ *
+ * The frames are destroyed in the order in which they were put on the list. The caller
+ * follows the rules of bpf_coro_destroy().
+ */
+void bpf_coro_destroy_list(struct llist_head *list)
+{
+	struct llist_node *node, *next;
+
+	llist_for_each_safe(node, next, llist_reverse_order(llist_del_all(list)))
+		bpf_coro_destroy(container_of(node, struct bpf_coro_frame_hdr, drop) + 1);
+}
+EXPORT_SYMBOL_GPL(bpf_coro_destroy_list);
+
+/**
+ * bpf_coro_resumed_by - can a program resume a frame that it takes out of a queue?
+ * @frame: a frame in a queue that programs resume
+ * @aux: the program that asks for a continuation
+ *
+ * A program calls the continuation directly, with no kernel code in between. So the code of
+ * the continuation must be there for as long as the caller runs. That holds in three cases:
+ * - The caller is the program of the frame.
+ * - The caller is bound to that program and holds it. See "Parked frames" above.
+ * - Both are members of the same struct_ops map. Each member is a program of its own, and
+ *   the map holds all of them until a grace period after it was unregistered. A member
+ *   that may sleep can run for longer than that, so bpf_coro_prog_release() waits for it.
+ *
+ * The kfunc that takes a continuation out of the queue skips every frame for which this
+ * returns false.
+ */
+bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux)
+{
+	const struct bpf_prog *prog = bpf_coro_frame_prog(frame);
+	const struct bpf_map *map;
+
+	if (prog->aux == aux || aux->coro_prog == prog)
+		return true;
+	if (prog->type != BPF_PROG_TYPE_STRUCT_OPS || aux->prog->type != BPF_PROG_TYPE_STRUCT_OPS)
+		return false;
+	/* A program that was in two maps, or whose map is gone, has no map here. */
+	map = rcu_access_pointer(aux->st_ops_assoc);
+	return !IS_ERR_OR_NULL(map) && map != BPF_PTR_POISON &&
+	       map == rcu_access_pointer(prog->aux->st_ops_assoc);
+}
+EXPORT_SYMBOL_GPL(bpf_coro_resumed_by);
+
+/* Wait until the kernel has destroyed the frames that found no reference in bpf_coro_keep(). */
+static void bpf_coro_doomed_wait(struct bpf_prog_aux *aux)
+{
+	wait_var_event(&aux->coro_doomed, !atomic_long_read(&aux->coro_doomed));
+}
+
 /* All that was given to bpf_coro_drop() is destroyed, as far as it has got to its list. */
 static void bpf_coro_drops_flush(void)
 {
@@ -1503,6 +1679,10 @@ static void bpf_coro_drops_flush(void)
  * bpf_coro_frame_alloc(), and suspends none, see push_coro_suspend() in verifier.c, so each
  * one that runs leaves one frame less.
  *
+ * A frame that bpf_coro_keep() found no reference for is counted in a read section too. A
+ * queue of the kernel destroys it soon, and each round waits for that. Its destroy function
+ * is code of @prog like any other, so what it drops is found by the next round.
+ *
  * Process context, in which it sleeps.
  */
 void bpf_coro_prog_release(struct bpf_prog *prog)
@@ -1515,13 +1695,18 @@ void bpf_coro_prog_release(struct bpf_prog *prog)
 	/*
 	 * Code of it that may sleep, the program or an async callback, holds frames in a read
 	 * section of RCU Tasks Trace: they are back in a map, or on a list, when it has ended.
+	 *
+	 * A member of a struct_ops map can also hold a frame of another member of its map,
+	 * see bpf_coro_resumed_by(), and that member may sleep with it. The map keeps the
+	 * programs for a grace period of RCU, which does not wait for a member that sleeps.
 	 */
-	if (bpf_prog_runs_sleepable(prog))
+	if (bpf_prog_runs_sleepable(prog) || prog->type == BPF_PROG_TYPE_STRUCT_OPS)
 		synchronize_rcu_tasks_trace();
 	do {
 		drops = atomic_long_read(&aux->coro_drops);
 		synchronize_rcu();
 		bpf_coro_drops_flush();
+		bpf_coro_doomed_wait(aux);
 		/* for the objects that go with their frames, see __bpf_obj_drop_impl() */
 		migrate_disable();
 		for (i = 0; i < aux->used_map_cnt; i++) {
@@ -1535,6 +1720,7 @@ void bpf_coro_prog_release(struct bpf_prog *prog)
 			continue;
 		synchronize_rcu();
 		bpf_coro_drops_flush();
+		bpf_coro_doomed_wait(aux);
 	} while (drops != atomic_long_read(&aux->coro_drops));
 }
 
