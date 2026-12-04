@@ -17,6 +17,7 @@
  * it into the queue "worker", which a worker of the module resumes.
  * That queue states that its continuations are code of a syscall program, also for a job
  * that start() suspends into it.
+ * The queue has levels, and the test says at which level a job waits.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -60,6 +61,8 @@ bool throw_unchecked;
 __u32 work_level;
 /* The jobs that the worker of the module resumed. */
 __u64 worked;
+/* Their ids in the order in which it resumed them, one byte each. */
+__u64 worked_ids;
 
 /* The queue of the program: one parked job. */
 struct kept {
@@ -156,6 +159,7 @@ static __noinline __used void job_worked(void *frame)
 	__u64 addr;
 
 	worked++;
+	worked_ids = worked_ids << 8 | id;
 	/*
 	 * The queue states that this is code of a syscall program, in a frame of the member
 	 * start() as well. So it can call a helper that only a syscall program has.
