@@ -194,7 +194,11 @@ struct bpf_compute_resource {
 /* What a queue does with a new invocation when it is full, see @cap. */
 enum bpf_compute_full {
 	BPF_COMPUTE_DECLINE,	/* the kfunc declines and the invocation continues in line */
-	BPF_COMPUTE_FOLD,	/* the invocation becomes part of a pending one */
+	/*
+	 * The invocation becomes part of a pending one. Such a queue has one pending invocation
+	 * for each object, like a socket to push, and its capacity counts for each object.
+	 */
+	BPF_COMPUTE_FOLD,
 	BPF_COMPUTE_DROP_NEW,	/* the invocation ends the way the drop path ends it */
 	/* The caller waits for room. The kfuncs that suspend into the queue are KF_SLEEPABLE. */
 	BPF_COMPUTE_WAIT,
@@ -240,7 +244,10 @@ enum bpf_compute_drop {
  * @drop: an enum bpf_compute_drop
  * @cap: the number of invocations that may be pending at the same time. 0 means no limit.
  *	A queue needs a limit if it takes invocations with a finite lease, because otherwise
- *	an unbounded number of invocations could be due at once.
+ *	an unbounded number of invocations could be due at once. A queue can have several
+ *	instances, which a key or an object names, like one for each thread that serves.
+ *	The capacity counts for each instance. With BPF_COMPUTE_FOLD it counts for each
+ *	object.
  * @ctx: the context in which the queue is served. Continuations are verified with this
  *	context. A program that resumes a continuation must run in a context that has it.
  * @type: the program type that resumes continuations, if a program does. This applies to
