@@ -1964,10 +1964,11 @@ struct bpf_prog_aux {
 	enum bpf_prog_type saved_dst_prog_type;
 	enum bpf_attach_type saved_dst_attach_type;
 	/*
-	 * The program whose parked coroutine frames this one calls, and holds until it is freed
-	 * itself, see check_coro_callx()
+	 * The programs whose coroutine frames this one calls, and holds until it is freed itself,
+	 * see check_coro_callx() and bpf_coro_resumed_by(). Up to BPF_CORO_PROGS_MAX.
 	 */
-	struct bpf_prog *coro_prog;
+	struct bpf_prog **coro_progs;
+	u32 coro_prog_cnt;
 	/* how often the kernel was given a parked frame of the program to destroy */
 	atomic_long_t coro_drops;
 	/* frames that the kernel still has to destroy for it, see bpf_coro_keep() */
