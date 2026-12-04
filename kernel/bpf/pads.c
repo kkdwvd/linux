@@ -305,6 +305,12 @@ static int type_release(struct bpf_verifier_env *env, const struct bpf_reg_state
  *
  * An end kfunc that is valid at the node of the invocation ends it. A drop kfunc of the queue
  * drops a continuation. The kfunc must not need more context than the code of @st started in.
+ * A region with bottom halves off that the code is in does not count, see
+ * bpf_state_compute_ctx() in verifier.c: the pad leaves the regions of its frame before it
+ * releases a pointer, see enum pad_turn. So nothing ends an invocation that holds a resource
+ * which needs bottom halves off in code that has them off by a region only: an end hands
+ * over what the invocation holds and needs the context of each resource. A site where the
+ * kernel may cancel such code is a conflict, BPF_CONFLICT_NO_RELEASE.
  *
  * The choice depends on the role of @ref in the graph and on the context of the first frame.
  * The verifier compares both before it merges two states, see same_refs() and the join_key.

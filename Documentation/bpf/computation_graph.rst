@@ -160,6 +160,23 @@ property is written once, on the resource.
 Code cannot sleep while its context has ``BPF_COMPUTE_CTX_BH_OFF`` or
 ``BPF_COMPUTE_CTX_NET``. ``BPF_COMPUTE_CTX_ATOMIC`` names the two.
 
+A graph states context conditions, and nothing in a graph adds context. Added
+context comes from the regions of the verifier's context kfuncs, which it
+counts for every program: a read section of RCU, a region with preemption
+off, with IRQs off, or with bottom halves off. Inside a region of
+``bpf_local_bh_disable()`` the context has ``BPF_COMPUTE_CTX_BH_OFF``. An
+edge that requires the property can be taken there, and a continuation of a
+queue that states it can be called there.
+
+The context of a resource holds for as long as a program holds the resource,
+not only at the edge that takes it. So the region does not end while an
+invocation holds a resource that requires ``BPF_COMPUTE_CTX_BH_OFF``: the
+program releases the resource first. The message is "... cannot end the
+region while the invocation of path ... holds resource ..., which needs
+bottom halves off". A path states once, on the resource, what must not
+outlive the region. An edge that requires the property says nothing about
+the time after the call.
+
 ``BPF_COMPUTE_CTX_CPU``, ``BPF_COMPUTE_CTX_MM`` and ``BPF_COMPUTE_CTX_SELF``
 describe one invocation: where it entered, and whether the call that brought
 it in still runs. ``BPF_COMPUTE_CTX_INVOCATION`` names the three. Only an
@@ -466,9 +483,13 @@ When the kernel cancels a program, the landing pad of the program gives back
 what the program holds. For an invocation, the pad calls an end kfunc that
 the graph allows at the node of the invocation. For a continuation, it calls
 the drop kfunc of the queue. The kfunc must not need more context than the
-code started in. The pad prefers an end without ``BPF_COMPUTE_E_ABANDON``,
-and an end from every node. A graph is easiest to use if it has one end
-kfunc from ``BPF_COMPUTE_ANY`` that needs no context.
+code started in: the pad leaves the regions of its function before it calls
+the kfunc. The pad prefers an end without ``BPF_COMPUTE_E_ABANDON``, and an
+end from every node. A graph is easiest to use if it has one end kfunc from
+``BPF_COMPUTE_ANY`` that needs no context. An end needs the context of the
+resources that the invocation holds, so no pad ends an invocation that holds
+a resource which needs bottom halves off in code that has them off by a
+region only. A program is rejected if the kernel could cancel it there.
 
 A pad runs in the context that the code started in. If that context is
 atomic, the pad cannot call a kfunc that may sleep. A program is rejected if

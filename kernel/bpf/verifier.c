@@ -1829,11 +1829,17 @@ static struct bpf_reference_state *compute_ref(struct bpf_verifier_state *st,
 
 /*
  * Return the context of the code of @st, as a set of BPF_COMPUTE_CTX_*. The first frame has
- * the context that the code starts in.
+ * the context that the code starts in. Nothing in a graph adds to it. Inside a region of
+ * bpf_local_bh_disable() the code also has BPF_COMPUTE_CTX_BH_OFF, so an edge or a queue that
+ * requires the property accepts it there.
  */
 static u32 bpf_state_compute_ctx(const struct bpf_verifier_state *st)
 {
-	return st->frame[0]->compute_ctx;
+	u32 ctx = st->frame[0]->compute_ctx;
+
+	if (st->active_bh_locks)
+		ctx |= BPF_COMPUTE_CTX_BH_OFF;
+	return ctx;
 }
 
 /* Check that the current code runs in a context with the properties in @need. */
@@ -1853,6 +1859,44 @@ static int check_compute_ctx(struct bpf_verifier_env *env, u32 need, const char 
 		verbose(env, "%s %s needs a context with %s, but nothing is known about the context of this code\n",
 			what, name, miss);
 	return -EACCES;
+}
+
+/*
+ * Check that the code may leave its outermost region of bpf_local_bh_disable(), with
+ * @func_name. The context of a resource holds for as long as a program holds the resource, not
+ * only at the edge that takes it. Code whose entry or queue promises bottom halves off has the
+ * property throughout. Other code has it from the region, so the region does not end while
+ * an invocation of the state holds a resource that requires BPF_COMPUTE_CTX_BH_OFF. The
+ * program releases the resource first.
+ */
+static int check_compute_region_end(struct bpf_verifier_env *env, const char *func_name)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_computation_graph *g;
+	const struct bpf_compute_derived *d;
+	u32 held, j;
+	int i;
+
+	if (st->active_bh_locks != 1 || (st->frame[0]->compute_ctx & BPF_COMPUTE_CTX_BH_OFF))
+		return 0;
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (st->refs[i].type != REF_TYPE_PTR ||
+		    st->refs[i].compute.kind != BPF_COMPUTE_REF_INVOCATION)
+			continue;
+		g = bpf_compute_path(st->refs[i].compute.path);
+		d = bpf_compute_derived(st->refs[i].compute.path);
+		if (!g || !d)
+			continue;
+		held = d->held[st->refs[i].compute.node];
+		for (j = 0; j < g->nr_res; j++) {
+			if (!(held & BIT(j)) || !(g->res[j].ctx & BPF_COMPUTE_CTX_BH_OFF))
+				continue;
+			verbose(env, "%s cannot end the region while the invocation of path %s holds resource %s, which needs bottom halves off\n",
+				func_name, g->name, g->res[j].name);
+			return -EACCES;
+		}
+	}
+	return 0;
 }
 
 static const char *compute_ref_str(const struct bpf_reference_state *ref)
@@ -18630,7 +18674,10 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  *
  * It also tracks the context that the code runs in, see bpf_state_compute_ctx(). The entry
  * declares the context of a struct_ops member, and the queue declares the context of a
- * continuation.
+ * continuation. A graph adds nothing to the context. Code that needs bottom halves off where
+ * its entry or queue does not promise them disables them: a region of bpf_local_bh_disable()
+ * has BPF_COMPUTE_CTX_BH_OFF. The region does not end while an invocation holds a resource
+ * that requires the property, see check_compute_region_end().
  *
  * The rules:
  *
@@ -20144,6 +20191,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				"Remove the extra bpf_local_bh_enable() call, or ensure this path first disables bottom halves.");
 			return -EINVAL;
 		}
+		err = check_compute_region_end(env, func_name);
+		if (err)
+			return err;
 		bpf_pad_note_section(env, BPF_PAD_BH, false);
 		env->cur_state->active_bh_locks--;
 		release_context_state(env->cur_state);
