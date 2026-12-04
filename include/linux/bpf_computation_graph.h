@@ -76,6 +76,15 @@ struct bpf_computation_graph_info;
  *
  * An entry or a queue that names a property promises that it holds. An edge or a resource
  * that names a property requires it, see bpf_compute_edge_ctx().
+ *
+ * A graph states these conditions and adds no property to the context of code. Code that
+ * needs bottom halves off where its entry or queue does not promise them calls
+ * bpf_local_bh_disable(): the verifier counts the region, and code inside it has
+ * BPF_COMPUTE_CTX_BH_OFF.
+ *
+ * The context of a resource holds for as long as a program holds the resource. The region
+ * does not end while an invocation holds a resource that requires BPF_COMPUTE_CTX_BH_OFF, so
+ * a path states once, on the resource, what must not outlive the region.
  */
 #define BPF_COMPUTE_CTX_TASK		BIT(0)	/* process context of a task */
 #define BPF_COMPUTE_CTX_BH_OFF	BIT(1)	/* bottom halves are disabled, on one CPU */
