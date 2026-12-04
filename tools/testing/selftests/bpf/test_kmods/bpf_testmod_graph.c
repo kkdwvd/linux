@@ -8,9 +8,11 @@
  * "testmod_job", and the program has to follow the graph with it. When the job ends, the
  * module records how it ended, and a test reads that with bpf_testmod_job_result().
  *
- * The module keeps three queues of the graph. This file shows what the kernel side of a
+ * The module keeps four queues of the graph. This file shows what the kernel side of a
  * queue has to do, see "Frames in the queues of a computation graph" in kernel/bpf/coro.c.
  * It keeps three more that are served where code may sleep, see BPF_COMPUTE_Q_SLEEPS.
+ *
+ * A syscall program can also open a job itself, with bpf_testmod_job_open().
  */
 #include <linux/bpf_computation_graph.h>
 #include <linux/delay.h>
@@ -57,6 +59,7 @@ static void bpf_testmod_job_sys_fn(struct work_struct *work);
 static void bpf_testmod_job_nap_fn(struct work_struct *work);
 static void bpf_testmod_job_slow_fn(struct work_struct *work);
 static void bpf_testmod_job_sys_slow_fn(struct work_struct *work);
+static void bpf_testmod_job_worker_fn(struct work_struct *work);
 
 /* Softirq context serves this queue: the graph says BPF_COMPUTE_CTX_BH_OFF. */
 static struct bpf_testmod_job_queue bpf_testmod_job_later = {
@@ -106,6 +109,19 @@ static struct bpf_testmod_job_queue bpf_testmod_job_sys_slow = {
 	.work = __WORK_INITIALIZER(bpf_testmod_job_sys_slow.work, bpf_testmod_job_sys_slow_fn),
 	.wq = &system_percpu_wq,
 };
+
+/*
+ * A kernel thread serves this queue: the graph says BPF_COMPUTE_CTX_TASK. The graph also
+ * says that the continuations are code of a syscall program, and a kernel thread is a place
+ * where such a program can run.
+ */
+static struct bpf_testmod_job_queue bpf_testmod_job_worker = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_worker.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_job_worker.work, bpf_testmod_job_worker_fn),
+	.wq = &system_percpu_wq,
+};
+/* The level of each frame that waits in the queue "worker", in the order of the queue. */
+static u8 bpf_testmod_job_worker_level[JOB_Q_CAP];
 
 /*
  * The kernel takes @frame from a program. It waits in @q to be resumed. The kernel destroys
@@ -262,6 +278,71 @@ static void bpf_testmod_job_slow_fn(struct work_struct *work)
 static void bpf_testmod_job_sys_slow_fn(struct work_struct *work)
 {
 	bpf_coro_destroy_list(&bpf_testmod_job_sys_slow.doomed);
+}
+
+/*
+ * Like bpf_testmod_job_queue_add(), for the queue "worker", which has levels. The frame
+ * goes behind the frames of its level and in front of those of a higher level. So the head
+ * is the first frame of the lowest level, and the capacity counts all levels together. The
+ * kernel takes back a job whose level the graph does not have.
+ */
+static void bpf_testmod_job_worker_add(void *frame, u32 level)
+{
+	struct bpf_testmod_job_queue *q = &bpf_testmod_job_worker;
+	bool destroy = level >= bpf_testmod_job_queues[JOB_Q_WORKER].levels;
+	u8 *levels = bpf_testmod_job_worker_level;
+	unsigned long flags;
+	u32 i;
+
+	destroy |= !bpf_coro_keep(frame);
+	if (!destroy) {
+		raw_spin_lock_irqsave(&q->lock, flags);
+		if (q->nr < JOB_Q_CAP) {
+			for (i = q->nr++; i && levels[i - 1] > level; i--) {
+				q->frame[i] = q->frame[i - 1];
+				levels[i] = levels[i - 1];
+			}
+			q->frame[i] = frame;
+			levels[i] = level;
+		} else {
+			destroy = true;
+		}
+		raw_spin_unlock_irqrestore(&q->lock, flags);
+	}
+	if (destroy)
+		bpf_coro_destroy_later(frame, &q->doomed);
+	queue_work(*q->wq, &q->work);
+}
+
+/* Take the head out of the queue "worker". */
+static void *bpf_testmod_job_worker_take(void)
+{
+	struct bpf_testmod_job_queue *q = &bpf_testmod_job_worker;
+	void *frame = NULL;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&q->lock, flags);
+	if (q->nr) {
+		frame = q->frame[0];
+		q->nr--;
+		memmove(&q->frame[0], &q->frame[1], q->nr * sizeof(q->frame[0]));
+		memmove(&bpf_testmod_job_worker_level[0], &bpf_testmod_job_worker_level[1], q->nr);
+	}
+	raw_spin_unlock_irqrestore(&q->lock, flags);
+	return frame;
+}
+
+static void bpf_testmod_job_worker_fn(struct work_struct *work)
+{
+	struct bpf_prog *prog;
+	void *frame;
+
+	bpf_coro_destroy_list(&bpf_testmod_job_worker.doomed);
+	while (!READ_ONCE(bpf_testmod_job_held) && (frame = bpf_testmod_job_worker_take())) {
+		prog = bpf_coro_frame_prog(frame);
+		bpf_coro_run(frame);
+		bpf_prog_put(prog);
+	}
 }
 
 static void bpf_testmod_job_end(struct bpf_testmod_job *job, u32 how)
@@ -443,6 +524,34 @@ __bpf_kfunc void bpf_testmod_job_sys_slow_drop(struct bpf_testmod_job_sys_slow *
 }
 
 /*
+ * Open a job with @id. It starts at the node "ready": it has its buffer. A program that is
+ * no member of the struct_ops gets a job this way. NULL if the module has no such id, or no
+ * memory. The edge asks for a task, and the caller may be in a section that must not sleep.
+ */
+__bpf_kfunc struct bpf_testmod_job *bpf_testmod_job_open(u32 id)
+{
+	struct bpf_testmod_job *job;
+
+	WARN_ON_ONCE(!in_task());
+	if (id >= BPF_TESTMOD_JOB_IDS)
+		return NULL;
+	job = kzalloc(sizeof(*job), GFP_NOWAIT);
+	if (!job)
+		return NULL;
+	job->id = id;
+	job->steps = BPF_TESTMOD_JOB_PREPARED;
+	atomic_set(&bpf_testmod_job_results[id], 0);
+	atomic_inc(&bpf_testmod_job_live);
+	return job;
+}
+
+/* Suspend into the queue "worker", at @level. */
+__bpf_kfunc void bpf_testmod_job_work(u32 level, void *frame__coro_suspend)
+{
+	bpf_testmod_job_worker_add(frame__coro_suspend, level);
+}
+
+/*
  * Start a job with @id: call the member start() with it. Returns what the member returns,
  * or -ENOENT if no struct_ops is registered. A syscall program calls this.
  */
@@ -480,6 +589,7 @@ __bpf_kfunc void bpf_testmod_job_hold(bool hold)
 	queue_work(*bpf_testmod_job_served.wq, &bpf_testmod_job_served.work);
 	queue_work(*bpf_testmod_job_nap.wq, &bpf_testmod_job_nap.work);
 	queue_work(*bpf_testmod_job_slow.wq, &bpf_testmod_job_slow.work);
+	queue_work(*bpf_testmod_job_worker.wq, &bpf_testmod_job_worker.work);
 }
 
 /* Wait until the work of every queue has run. */
@@ -492,6 +602,7 @@ __bpf_kfunc void bpf_testmod_job_sync(void)
 	flush_work(&bpf_testmod_job_nap.work);
 	flush_work(&bpf_testmod_job_slow.work);
 	flush_work(&bpf_testmod_job_sys_slow.work);
+	flush_work(&bpf_testmod_job_worker.work);
 }
 
 /* Take back every job that waits in a queue. */
@@ -503,6 +614,7 @@ __bpf_kfunc void bpf_testmod_job_flush(void)
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_nap);
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_slow);
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_sys_slow);
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_worker);
 }
 
 /* How the last job with @id ended, 0 if it has not ended. */

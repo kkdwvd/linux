@@ -418,6 +418,8 @@ extern void bpf_testmod_job_slow_drop(struct bpf_testmod_job_slow *cont) __weak 
 extern void bpf_testmod_job_send_slow(void *frame) __weak __ksym;
 extern struct bpf_testmod_job_sys_slow *bpf_testmod_job_sys_slow_next(void) __weak __ksym;
 extern void bpf_testmod_job_sys_slow_drop(struct bpf_testmod_job_sys_slow *cont) __weak __ksym;
+extern struct bpf_testmod_job *bpf_testmod_job_open(__u32 id) __weak __ksym;
+extern void bpf_testmod_job_work(__u32 level, void *frame) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;
