@@ -409,6 +409,7 @@ extern void bpf_testmod_job_sync(void) __weak __ksym;
 extern void bpf_testmod_job_flush(void) __weak __ksym;
 extern int bpf_testmod_job_result(__u32 id) __weak __ksym;
 extern int bpf_testmod_job_pending(void) __weak __ksym;
+extern int bpf_testmod_job_run_other(__u32 id) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;
