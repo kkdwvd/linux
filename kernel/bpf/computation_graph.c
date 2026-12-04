@@ -292,6 +292,11 @@ static int compute_check_proto(struct bpf_computation_graph *g,
 		if (only)
 			__set_bit(i, info->pad);
 		break;
+	case BPF_COMPUTE_OPEN:
+		/* The kfunc acts on no invocation. It returns a new one. */
+		if (objs || compute_ptr_struct(btf, proto->type) != info->obj.id)
+			goto bad;
+		break;
 	}
 	return 0;
 bad:
@@ -826,7 +831,7 @@ static const char *compute_node(const struct bpf_computation_graph *g, u8 node)
 
 static void compute_show(struct seq_file *m, const struct bpf_computation_graph *g)
 {
-	static const char * const kinds[] = { "op", "end", "enq", "park", "deq", "drop" };
+	static const char * const kinds[] = { "op", "end", "enq", "park", "deq", "drop", "open" };
 	static const char * const drops[] = { "complete", "handback", "abandon" };
 	static const char * const fulls[] = { "decline", "fold", "drop", "wait" };
 	const struct bpf_compute_derived *d = &g->info->d;
