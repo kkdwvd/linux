@@ -285,6 +285,9 @@ static DEFINE_MUTEX(napi_ext_mutex);
 static const struct bpf_napi_ops __rcu *napi_ext_ops;
 static struct net_device *napi_ext_dev;
 static netdevice_tracker napi_ext_dev_tracker;
+/* The device of the extension on the path of a packet, below */
+static struct net_device *rx_ext_dev;
+static void rx_ext_detach(void);
 
 /*
  * What the kfuncs of the path need from the kernel code around a program, on this CPU.
@@ -396,6 +399,9 @@ void napi_ext_add(struct napi_struct *napi)
 		set_bit(NAPI_STATE_EXT, &napi->state);
 	else
 		clear_bit(NAPI_STATE_EXT, &napi->state);
+	/* A node with no frames, and with the extension that its device has */
+	napi->bpf_held = 0;
+	WRITE_ONCE(napi->bpf_rx, napi->dev == READ_ONCE(rx_ext_dev));
 }
 
 /* Where napi_ext_place() puts a poll */
@@ -720,11 +726,14 @@ static int napi_ext_netdev_event(struct notifier_block *nb, unsigned long event,
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 
-	if (event != NETDEV_UNREGISTER || dev != READ_ONCE(napi_ext_dev))
+	if (event != NETDEV_UNREGISTER ||
+	    (dev != READ_ONCE(napi_ext_dev) && dev != READ_ONCE(rx_ext_dev)))
 		return NOTIFY_DONE;
 	mutex_lock(&napi_ext_mutex);
 	if (dev == napi_ext_dev)
 		napi_ext_detach();
+	if (dev == rx_ext_dev)
+		rx_ext_detach();
 	mutex_unlock(&napi_ext_mutex);
 	return NOTIFY_DONE;
 }
@@ -758,4 +767,512 @@ static int __init napi_ext_init(void)
 	return ret ?: register_bpf_struct_ops(&bpf_bpf_napi_ops, bpf_napi_ops);
 }
 late_initcall(napi_ext_init);
+
+/*
+ * The path of a packet as a path that programs steer: the computation graph "rx".
+ *
+ * A driver hands a packet to napi_gro_receive(). The kernel's path from there is in
+ * gro_receive_skb(). GRO merges the packet into one of its flow, holds it for the next
+ * one, or has no use for it. Then the packet, alone or with what was merged into it, goes
+ * onto the batch of its NAPI, which the kernel delivers as a list. An extension steers the
+ * packets of one device along that path: gro_receive_skb() calls arrive() where it called
+ * dev_gro_receive(). GRO, the batch and the delivery stay the kernel's.
+ *
+ * net/core/napi_graph.h has the graph, and says what a program may do at each node. An
+ * invocation is one packet. A program that has work to do behind GRO is a coroutine:
+ *
+ *	frame = bpf_coro_frame_alloc_skb(size, skb);	the frame is in the head of the packet
+ *	bpf_rx_gro(frame);				the packet waits in the queue "gro"
+ *	...						GRO flushes it, or has no use for it
+ *	bpf_rx_deliver(skb);				the packet goes onto the batch
+ *
+ * The kfuncs that end or suspend an invocation only record what the program decided. The
+ * kernel acts on it once the program has returned: rx_ext_arrive() runs GRO, and the code
+ * that resumed a continuation delivers. GRO flushes a held packet to make room, or because
+ * the packet that arrives ends the run of its flow, and the flush resumes the continuation
+ * of the held packet. That happens behind the return, so the kernel resumes no frame
+ * inside a kfunc that a program called.
+ *
+ * The frame. The packet is the host of the frame, see "Hosts" in kernel/bpf/coro.c. It lends
+ * the first NET_SKB_PAD bytes of its head. Every driver leaves that headroom below a
+ * packet, and nothing on the receive path writes it. The frame is bare: it has no header,
+ * and only the code in this file resumes it. A head that is shared with a clone, or that
+ * has its link layer header or metadata within those bytes, lends nothing.
+ * bpf_coro_frame_alloc_skb() returns NULL then, and the program ends the invocation with
+ * bpf_rx_native() or bpf_rx_deliver(). No other memory stands in.
+ *
+ * The queue "gro". bpf_rx_gro() suspends the packet for GRO, which the kernel runs behind
+ * the return of arrive():
+ * - GRO merges the packet into one that it holds. The packet is gone as a unit, and its
+ *   frame with it. This is the fold of the queue.
+ * - GRO holds the packet. The frame stays suspended in the head. gro_complete() resumes
+ *   the continuation at "complete" where it called gro_normal_one(), in whichever flush
+ *   that is.
+ * - GRO has no use for the packet. The kernel resumes the continuation at "complete" at
+ *   once.
+ * So the null extension, bpf_rx_gro() and then bpf_rx_deliver(), is the kernel's path: the
+ * same calls in the same order on the same packets. The driver builds the skb as before, no
+ * XDP program is involved, and the checksum, the hash and what the hardware merged stay as
+ * they were.
+ *
+ * Keeping the program, and taking a packet back:
+ * - The frame in a packet is a frame of the program that is attached, and the attachment
+ *   holds the program. A detach waits for the code that runs.
+ * - The frame holds nothing but its packet. So the kernel ends a pending invocation
+ *   without the program wherever it takes the packet: a NAPI that is deleted frees the
+ *   packets that its node holds, and a packet whose protocol fails to complete it is freed.
+ * - A detach leaves the suspended frames behind, and the kernel completes each packet
+ *   natively at its flush. Frames are told apart by attachment, not by program, see
+ *   rx_ext_hold(). So the next attachment does not resume a frame of the last one.
+ * - Where the kernel stops an entry or a continuation, a landing pad of the program ends
+ *   the invocation with bpf_rx_native().
+ * - Only one extension is attached at a time, to one device. It is another extension than
+ *   that of the path "napi", and each can be attached without the other.
+ *
+ * Packets that a driver hands to napi_gro_frags() do not pass, nor do those of a GRO node
+ * that belongs to no NAPI. They take the kernel's path.
+ */
+
+/**
+ * struct bpf_rx_ops - the extension on the path of a packet
+ * @arrive: A driver handed @skb to napi_gro_receive(), in the poll of a NAPI of the device,
+ *	with bottom halves off. This is the entry of the path "rx", at the node "arrived".
+ * @ifindex: the device, in the network namespace of whoever attaches
+ * @flags: 0
+ */
+struct bpf_rx_ops {
+	void (*arrive)(struct sk_buff *skb);
+	u32 ifindex;
+	u32 flags;
+};
+
+/* The head of a packet lends the headroom that every driver leaves below a packet. */
+#define BPF_RX_FRAME	round_down(NET_SKB_PAD, sizeof(u64))
+
+/* The capacity that the graph states for the queue "gro" is that of a node. */
+static_assert(RX_GRO_CAP == GRO_HASH_BUCKETS * MAX_GRO_SKBS);
+
+DEFINE_STATIC_KEY_FALSE(rx_ext_key);
+/* The attachment, never 0, see rx_ext_hold() */
+u32 rx_ext_gen;
+
+static unsigned int rx_ext_no_arrive(const void *ctx, const struct bpf_insn *insn)
+{
+	return 0;
+}
+
+/*
+ * arrive() of the extension that is attached: the program itself, not the trampoline of
+ * the struct_ops member. A trampoline serves a caller that may be anywhere: it enters a
+ * read section of RCU, disables migration and notes the program for the helpers that ask
+ * what runs. gro_receive_skb() is in the poll of a NAPI, with bottom halves off, which
+ * covers the first two, and no helper of this program type asks. For each packet that is
+ * half of what the extension costs. The run statistics of the program do not count these
+ * calls.
+ */
+DEFINE_STATIC_CALL(rx_ext_arrive_call, rx_ext_no_arrive);
+/* The program of arrive() and of its continuations */
+static const struct bpf_prog *rx_ext_prog;
+static const struct bpf_rx_ops __rcu *rx_ext_ops;
+static netdevice_tracker rx_ext_dev_tracker;
+
+/* What a program decided for its packet. The kernel acts on it behind the return. */
+enum {
+	RX_EXT_NATIVE,		/* bpf_rx_native(): the kernel's own remainder of the path */
+	RX_EXT_DELIVER,		/* bpf_rx_deliver(): to the stack, past GRO */
+	RX_EXT_GRO,		/* bpf_rx_gro(): the packet waits in the queue "gro" */
+};
+
+/*
+ * What the kfuncs of the path need from the kernel code around a program, on this CPU.
+ *
+ * The verifier checks which kfunc a program may call at which node, and this is no record
+ * of that. It has what a kfunc cannot get from its arguments, and the verdict that goes
+ * back to the caller of the program.
+ *
+ * A CPU runs the program of one packet at a time, with bottom halves off. Its caller reads
+ * the verdict before it does anything that can resume another packet, so nothing is saved
+ * here.
+ */
+struct rx_ext_cpu {
+	u8 verdict;
+};
+
+static DEFINE_PER_CPU(struct rx_ext_cpu, rx_ext_cpu);
+
+/*
+ * gro_skb_finish() said again. That function has one caller, gro_receive_skb(), and is
+ * compiled into it, which a second caller would undo.
+ */
+static __always_inline gro_result_t rx_ext_gro_finish(struct gro_node *gro, struct sk_buff *skb,
+						      gro_result_t ret)
+{
+	switch (ret) {
+	case GRO_NORMAL:
+		gro_normal_one(gro, skb, 1);
+		break;
+
+	case GRO_MERGED_FREE:
+		if (NAPI_GRO_CB(skb)->free == NAPI_GRO_FREE_STOLEN_HEAD)
+			napi_skb_free_stolen_head(skb);
+		else if (skb->fclone != SKB_FCLONE_UNAVAILABLE)
+			__kfree_skb(skb);
+		else
+			__napi_kfree_skb(skb, SKB_CONSUMED);
+		break;
+
+	case GRO_HELD:
+	case GRO_MERGED:
+	case GRO_CONSUMED:
+		break;
+	}
+
+	return ret;
+}
+
+/* The kernel's own path for a packet from where gro_receive_skb() asks the extension */
+static noinline gro_result_t rx_ext_none(struct gro_node *gro, struct sk_buff *skb)
+{
+	return rx_ext_gro_finish(gro, skb, rx_ext_gro_receive(gro, skb));
+}
+
+/*
+ * @skb is held in @gro with a frame of the extension suspended in its head. The packets
+ * that the node holds are marked one by one. A mark is valid only while the node knows the
+ * attachment. Frames of an extension that was here before are nothing to this one, and
+ * neither is the mark of a packet that was held with no extension attached. So the first
+ * frame of an attachment in a node clears the marks that it finds there.
+ */
+static void rx_ext_hold(struct gro_node *gro, struct sk_buff *skb)
+{
+	struct napi_struct *napi = gro_napi(gro);
+	u32 gen = READ_ONCE(rx_ext_gen);
+	struct sk_buff *p;
+	u32 i;
+
+	if (unlikely(napi->bpf_held != gen)) {
+		for (i = 0; i < GRO_HASH_BUCKETS; i++)
+			list_for_each_entry(p, &gro->hash[i].list, list)
+				NAPI_GRO_CB(p)->bpf_frame = 0;
+		napi->bpf_held = gen;
+	}
+	NAPI_GRO_CB(skb)->bpf_frame = 1;
+}
+
+/*
+ * Resume the continuation of @skb, whose frame is suspended in its head. Returns what the
+ * program decided, and the caller acts on it.
+ */
+static __always_inline u8 rx_ext_run(struct sk_buff *skb)
+{
+	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
+
+	cur->verdict = RX_EXT_NATIVE;
+	/* The attachment holds the program, and rx_ext_detach() waits for this. */
+	bpf_coro_run_bh(rx_ext_prog, skb->head);
+	return cur->verdict;
+}
+
+/*
+ * @skb is behind GRO, with @segs segments: its continuation goes on at "complete". The
+ * packet then goes onto the batch of its NAPI.
+ */
+static __always_inline void rx_ext_complete(struct gro_node *gro, struct sk_buff *skb, int segs)
+{
+	rx_ext_run(skb);
+	gro_normal_one(gro, skb, segs);
+}
+
+/**
+ * rx_ext_arrive - start an invocation of the path "rx"
+ * @gro: the node
+ * @skb: the packet, as gro_receive_skb() has it for dev_gro_receive()
+ *
+ * The node has the extension if it is the node of a NAPI of the device that the extension
+ * is attached to. A node of its own, which has no id, belongs to no NAPI.
+ *
+ * The program ends the invocation or suspends it before it returns. The verifier checked
+ * that, so nothing checks it here. Returns what gro_receive_skb() returns for the packet.
+ */
+gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
+{
+	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
+	/* The context of a struct_ops program is the arguments of its member. */
+	u64 args[] = { (unsigned long)skb };
+	gro_result_t ret;
+
+	/* Bottom halves are off. rx_ext_detach() waits for this read section. */
+	if (unlikely(!gro->cached_napi_id || !READ_ONCE(gro_napi(gro)->bpf_rx) ||
+		     !rcu_dereference_sched(rx_ext_ops)))
+		return rx_ext_none(gro, skb);
+	cur->verdict = RX_EXT_NATIVE;
+	static_call(rx_ext_arrive_call)(args, rx_ext_prog->insnsi);
+
+	switch (cur->verdict) {
+	case RX_EXT_GRO:
+		ret = rx_ext_gro_receive(gro, skb);
+		if (ret == GRO_HELD) {
+			/* The frame waits in the head of the packet for the flush. */
+			rx_ext_hold(gro, skb);
+		} else if (ret == GRO_NORMAL) {
+			/* GRO has no use for the packet, so nothing is left to wait for. */
+			rx_ext_complete(gro, skb, 1);
+		} else {
+			/* The packet is part of another one now, and its frame is over. */
+			rx_ext_gro_finish(gro, skb, ret);
+		}
+		return ret;
+	case RX_EXT_DELIVER:
+		gro_normal_one(gro, skb, 1);
+		return GRO_NORMAL;
+	default:
+		return rx_ext_gro_finish(gro, skb, rx_ext_gro_receive(gro, skb));
+	}
+}
+
+/**
+ * rx_ext_resume - GRO flushes a packet that it held with a suspended frame
+ * @gro: the node that held it
+ * @skb: the packet, off the list of the node
+ *
+ * Called by gro_complete() in place of gro_normal_one(). Returns false if the attachment is
+ * gone: the kernel takes the packet back and puts it on the batch itself.
+ */
+bool rx_ext_resume(struct gro_node *gro, struct sk_buff *skb)
+{
+	/* The frame is of this attachment, see rx_ext_held(), unless that is gone. */
+	if (unlikely(!rcu_dereference_sched(rx_ext_ops)))
+		return false;
+	rx_ext_complete(gro, skb, NAPI_GRO_CB(skb)->count);
+	return true;
+}
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_coro_frame_alloc_skb - the coroutine frame of a packet's path, in the head of the packet
+ * @size__k: the size of the frame, which the verifier checked against BPF_RX_FRAME
+ * @skb__coro_host: the invocation, at the node "arrived"
+ *
+ * The frame is the first bytes of the head, as they are. It is there for as long as the
+ * program has the packet. Returns the frame. Returns NULL for a head that is shared with a
+ * clone, or that has the link layer header or metadata of the packet within those bytes.
+ * A packet lends its head once: the verifier refuses a second call for the same packet.
+ */
+__bpf_kfunc void *bpf_coro_frame_alloc_skb(u64 size__k, struct sk_buff *skb__coro_host)
+{
+	struct sk_buff *skb = skb__coro_host;
+
+	if (unlikely(!skb_mac_header_was_set(skb) || skb_cloned(skb) || skb_shared(skb) ||
+		     skb->mac_header < BPF_RX_FRAME + skb_metadata_len(skb)))
+		return NULL;
+	return skb->head;
+}
+
+/**
+ * bpf_rx_gro - suspend a packet into the queue "gro"
+ * @frame__coro_defer: the frame of the packet's path, from bpf_coro_frame_alloc_skb(), with
+ *	the invocation in one of its slots
+ *
+ * The edge from "arrived" to "complete". The kernel hands the packet to GRO once arrive()
+ * has returned. GRO merges it into a packet that it holds, and then the frame is over with
+ * the packet. Or GRO holds it, and gro_complete() resumes the continuation with the packet
+ * that is flushed, which stands for all that were merged into it. Or GRO has no use for
+ * it, and the kernel resumes the continuation at once.
+ */
+__bpf_kfunc void bpf_rx_gro(void *frame__coro_defer)
+{
+	this_cpu_ptr(&rx_ext_cpu)->verdict = RX_EXT_GRO;
+}
+
+/**
+ * bpf_rx_deliver - end the invocation: the packet goes to the stack, past GRO
+ * @skb: the invocation, at any node
+ *
+ * In the poll of a NAPI the packet goes onto the batch of the NAPI, with the segments that
+ * GRO counted for a packet that it flushed. The kernel delivers the batch as a list when it
+ * is full or the poll is over.
+ */
+__bpf_kfunc void bpf_rx_deliver(struct sk_buff *skb)
+{
+	this_cpu_ptr(&rx_ext_cpu)->verdict = RX_EXT_DELIVER;
+}
+
+/**
+ * bpf_rx_native - end the invocation: the kernel does the rest
+ * @skb: the invocation, at any node
+ *
+ * At "arrived" the kernel hands the packet to GRO, with no frame, and does what follows
+ * from GRO's answer. At the other nodes this is bpf_rx_deliver(). The landing pads of the
+ * path call this.
+ */
+__bpf_kfunc void bpf_rx_native(struct sk_buff *skb)
+{
+	this_cpu_ptr(&rx_ext_cpu)->verdict = RX_EXT_NATIVE;
+}
+
+__bpf_kfunc_end_defs();
+
+static int bpf_rx_ops__arrive(struct sk_buff *skb__ref)
+{
+	return 0;
+}
+
+static struct bpf_rx_ops __bpf_rx_ops_stubs = {
+	.arrive = (void *)bpf_rx_ops__arrive,
+};
+
+/*
+ * The kfuncs of the path "rx". The graph says which of them a program may call, and at
+ * which node. The set is registered for struct_ops programs, which the entry is, and for
+ * XDP programs, which a continuation is verified as. It has no filter.
+ */
+BTF_KFUNCS_START(rx_ext_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc_skb, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_rx_gro, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_rx_native, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_rx_deliver, KF_RELEASE)
+BTF_KFUNCS_END(rx_ext_kfunc_ids)
+
+BTF_ID_LIST_SINGLE(rx_ext_alloc_id, func, bpf_coro_frame_alloc_skb)
+
+static const struct btf_kfunc_id_set rx_ext_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &rx_ext_kfunc_ids,
+};
+
+static int bpf_rx_ops_init_member(const struct btf_type *t, const struct btf_member *member,
+				  void *kdata, const void *udata)
+{
+	const struct bpf_rx_ops *uops = udata;
+	struct bpf_rx_ops *ops = kdata;
+
+	switch (__btf_member_bit_offset(t, member) / 8) {
+	case offsetof(struct bpf_rx_ops, ifindex):
+		ops->ifindex = uops->ifindex;
+		return 1;
+	case offsetof(struct bpf_rx_ops, flags):
+		if (uops->flags)
+			return -EINVAL;
+		return 1;
+	}
+	return 0;
+}
+
+static int bpf_rx_ops_validate(void *kdata)
+{
+	struct bpf_rx_ops *ops = kdata;
+
+	return ops->arrive && ops->ifindex ? 0 : -EINVAL;
+}
+
+/* No code of the extension runs, and none begins. Its calls are as with none attached. */
+static void rx_ext_calls_off(void)
+{
+	static_call_update(rx_ext_arrive_call, rx_ext_no_arrive);
+}
+
+/* Take the extension off its device. With napi_ext_mutex. */
+static void rx_ext_detach(void)
+{
+	struct net_device *dev = rx_ext_dev;
+	struct napi_struct *napi;
+
+	if (!dev)
+		return;
+	netdev_lock(dev);
+	WRITE_ONCE(rx_ext_dev, NULL);
+	list_for_each_entry(napi, &dev->napi_list, dev_list)
+		WRITE_ONCE(napi->bpf_rx, 0);
+	netdev_unlock(dev);
+	rcu_assign_pointer(rx_ext_ops, NULL);
+	/*
+	 * No entry and no continuation runs any more, and none begins. The kernel takes the
+	 * pending invocations back where they wait. The frames that are suspended in held
+	 * packets stay behind: the kernel completes each packet at its flush, and the next
+	 * attachment is another one to the nodes, see rx_ext_hold().
+	 */
+	synchronize_rcu();
+	rx_ext_calls_off();
+	static_branch_dec(&rx_ext_key);
+	netdev_put(dev, &rx_ext_dev_tracker);
+}
+
+static int bpf_rx_ops_reg(void *kdata, struct bpf_link *link)
+{
+	struct bpf_rx_ops *ops = kdata;
+	struct napi_struct *napi;
+	struct net_device *dev;
+	int err = 0;
+
+	mutex_lock(&napi_ext_mutex);
+	if (rcu_access_pointer(rx_ext_ops)) {
+		err = -EBUSY;
+		goto out;
+	}
+	dev = netdev_get_by_index(current->nsproxy->net_ns, ops->ifindex, &rx_ext_dev_tracker,
+				  GFP_KERNEL);
+	if (!dev) {
+		err = -ENODEV;
+		goto out;
+	}
+	/* Before a packet can enter. */
+	bpf_struct_ops_for_each_prog(kdata, napi_ext_first_prog, &rx_ext_prog);
+	static_call_update(rx_ext_arrive_call, rx_ext_prog->bpf_func);
+	WRITE_ONCE(rx_ext_gen, rx_ext_gen + 1 ?: 1);
+	static_branch_inc(&rx_ext_key);
+	rcu_assign_pointer(rx_ext_ops, ops);
+	netdev_lock(dev);
+	if (dev->reg_state != NETREG_REGISTERED) {
+		err = -ENODEV;
+	} else {
+		WRITE_ONCE(rx_ext_dev, dev);
+		list_for_each_entry(napi, &dev->napi_list, dev_list)
+			WRITE_ONCE(napi->bpf_rx, 1);
+	}
+	netdev_unlock(dev);
+	if (err) {
+		rcu_assign_pointer(rx_ext_ops, NULL);
+		synchronize_rcu();
+		rx_ext_calls_off();
+		static_branch_dec(&rx_ext_key);
+		netdev_put(dev, &rx_ext_dev_tracker);
+	}
+out:
+	mutex_unlock(&napi_ext_mutex);
+	return err;
+}
+
+static void bpf_rx_ops_unreg(void *kdata, struct bpf_link *link)
+{
+	mutex_lock(&napi_ext_mutex);
+	if (rcu_access_pointer(rx_ext_ops) == kdata)
+		rx_ext_detach();
+	mutex_unlock(&napi_ext_mutex);
+}
+
+static struct bpf_struct_ops bpf_bpf_rx_ops = {
+	.verifier_ops = &bpf_napi_verifier_ops,
+	.reg = bpf_rx_ops_reg,
+	.unreg = bpf_rx_ops_unreg,
+	.validate = bpf_rx_ops_validate,
+	.init_member = bpf_rx_ops_init_member,
+	.init = bpf_napi_ops_init,
+	.name = "bpf_rx_ops",
+	.cfi_stubs = &__bpf_rx_ops_stubs,
+	.owner = THIS_MODULE,
+};
+
+/* The graph comes first: no program must get a packet before the verifier knows the graph. */
+static int __init rx_ext_init(void)
+{
+	int ret;
+
+	ret = bpf_computation_graph_register(&rx_graph);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &rx_ext_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &rx_ext_kfunc_set);
+	ret = ret ?: bpf_coro_register_bare_host(rx_ext_alloc_id[0], BPF_RX_FRAME);
+	return ret ?: register_bpf_struct_ops(&bpf_bpf_rx_ops, bpf_rx_ops);
+}
+late_initcall(rx_ext_init);
 #endif /* CONFIG_BPF_JIT */
