@@ -2,8 +2,9 @@
 /*
  * Computation graphs: a path of bpf_testmod that a struct_ops program follows from its entry
  * to its ends, through a queue that the kernel resumes, queues that programs resume, and
- * a queue of the program's own. A syscall program opens an invocation of its own. See
- * progs/computation_graph.c and test_kmods/bpf_testmod_graph.c.
+ * a queue of the program's own. A syscall program opens an invocation of its own, and gets
+ * bottom halves off from a region of bpf_local_bh_disable(). See progs/computation_graph.c
+ * and test_kmods/bpf_testmod_graph.c.
  */
 #include <test_progs.h>
 #include "computation_graph.skel.h"
@@ -492,6 +493,42 @@ static void test_levels(struct computation_graph *skel)
 	run(skel->progs.release_jobs);
 }
 
+/*
+ * A syscall program runs in a task. Inside a region of bpf_local_bh_disable() it also has
+ * bottom halves off, for an edge that needs them off and for a queue that states them off.
+ */
+static void test_region(struct computation_graph *skel)
+{
+	__u64 done = skel->bss->turns_done, destroyed = skel->bss->turns_destroyed;
+
+	/* The two pin edges need bottom halves off. */
+	if (ASSERT_OK(run(skel->progs.pin_job), "pin_job"))
+		ASSERT_EQ(job_result(skel, 2),
+			  BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_WAS_PINNED |
+			  BPF_TESTMOD_JOB_ABANDONED, "result");
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+
+	/*
+	 * The queue "round" states bottom halves off. The program calls the continuation
+	 * inside a region, and the continuation ends the turn there.
+	 */
+	ASSERT_EQ(run(skel->progs.take_turn), 1, "take_turn");
+	ASSERT_EQ(run(skel->progs.turn_result), BPF_TESTMOD_TURN_DONE | BPF_TESTMOD_TURN_BH_OFF,
+		  "result");
+	ASSERT_EQ(skel->bss->turns_done, done + 1, "done");
+
+	/* The kernel takes back a turn that waits: the module destroys it in softirq context. */
+	skel->bss->leave_turn = true;
+	ASSERT_EQ(run(skel->progs.take_turn), 0, "take_turn and leave it");
+	skel->bss->leave_turn = false;
+	ASSERT_EQ(run(skel->progs.turn_result), -EBUSY, "result of a turn that waits");
+	run(skel->progs.flush_jobs);
+	ASSERT_EQ(run(skel->progs.turn_result),
+		  BPF_TESTMOD_TURN_ABANDONED | BPF_TESTMOD_TURN_BH_OFF, "result");
+	ASSERT_EQ(skel->bss->turns_done, done + 1, "done");
+	ASSERT_EQ(skel->bss->turns_destroyed, destroyed + 1, "destroyed");
+}
+
 void test_computation_graph(void)
 {
 	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
@@ -559,6 +596,8 @@ void test_computation_graph(void)
 		test_queue_type(skel, &link);
 	if (test__start_subtest("levels"))
 		test_levels(skel);
+	if (test__start_subtest("region"))
+		test_region(skel);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
