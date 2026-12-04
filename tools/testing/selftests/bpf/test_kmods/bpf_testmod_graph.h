@@ -28,8 +28,11 @@
  * states that its continuations are code of a syscall program, whichever program suspends
  * the job. It has two levels, and a job of the lower level leaves first.
  *
+ * A second path, "testmod_turn", has one queue whose continuations run with bottom halves
+ * off. Its graph is at the end of this file.
+ *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
- * host as well, to check the graph, see scripts/Makefile.computation_graph.
+ * host as well, to check the graphs, see scripts/Makefile.computation_graph.
  */
 #ifndef _BPF_TESTMOD_GRAPH_H
 #define _BPF_TESTMOD_GRAPH_H
@@ -170,6 +173,56 @@ static struct bpf_computation_graph bpf_testmod_job_graph = {
 	BPF_COMPUTE_ENTRIES(bpf_testmod_job_entries),
 };
 
-#define BPF_COMPUTATION_GRAPHS &bpf_testmod_job_graph
+/*
+ * The computation graph of the turns of bpf_testmod.
+ *
+ * A syscall program opens a turn with bpf_testmod_turn_open() and suspends it into the queue
+ * "round". The queue states that bottom halves are off where its continuations run. A
+ * syscall program runs in a task, so it takes a continuation out and calls it inside a
+ * region of bpf_local_bh_disable(). The continuation ends the turn with
+ * bpf_testmod_turn_done(), and that edge needs bottom halves off too.
+ */
+
+/* nodes */
+enum {
+	TURN_OPEN,	/* bpf_testmod_turn_open() returns the turn here */
+	TURN_ROUND,	/* resumed by a syscall program, with bottom halves off */
+};
+
+/* queues */
+enum {
+	TURN_Q_ROUND,
+};
+
+static const char *const bpf_testmod_turn_nodes[] = {
+	[TURN_OPEN] = "open",
+	[TURN_ROUND] = "round",
+};
+
+static const struct bpf_compute_queue bpf_testmod_turn_queues[] = {
+	[TURN_Q_ROUND] = BPF_COMPUTE_PROG_QUEUE("round", BPF_COMPUTE_CTX_BH_OFF,
+						BPF_PROG_TYPE_SYSCALL, "bpf_testmod_turn_cont",
+						JOB_Q_POLICY),
+};
+
+static const struct bpf_compute_edge bpf_testmod_turn_edges[] = {
+	BPF_COMPUTE_OPEN("bpf_testmod_turn_open", TURN_OPEN, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_ENQ("bpf_testmod_turn_wait", TURN_OPEN, TURN_ROUND, TURN_Q_ROUND),
+	BPF_COMPUTE_DEQ("bpf_testmod_turn_next", TURN_Q_ROUND, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_testmod_turn_drop", TURN_Q_ROUND),
+	BPF_COMPUTE_END("bpf_testmod_turn_done", TURN_ROUND, .ctx = BPF_COMPUTE_CTX_BH_OFF),
+	BPF_COMPUTE_END("bpf_testmod_turn_abandon", BPF_COMPUTE_ANY,
+			.flags = BPF_COMPUTE_E_ABANDON),
+};
+
+static struct bpf_computation_graph bpf_testmod_turn_graph = {
+	.name = "testmod_turn",
+	.obj = "bpf_testmod_turn",
+	BPF_COMPUTE_NODES(bpf_testmod_turn_nodes),
+	BPF_COMPUTE_QUEUES(bpf_testmod_turn_queues),
+	BPF_COMPUTE_EDGES(bpf_testmod_turn_edges),
+};
+
+#define BPF_COMPUTATION_GRAPHS &bpf_testmod_job_graph, &bpf_testmod_turn_graph
 
 #endif /* _BPF_TESTMOD_GRAPH_H */
