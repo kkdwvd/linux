@@ -23,6 +23,9 @@
 #include <linux/rcupdate_trace.h>
 #include <net/sock.h>
 #include <linux/namei.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/wait.h>
 #include "bpf_testmod.h"
 #include "bpf_testmod_kfunc.h"
 
@@ -1277,7 +1280,236 @@ static int register_bpf_testmod_uprobe(void)
 static void unregister_bpf_testmod_uprobe(void) { }
 #endif
 
+/*
+ * A test NAPI on a device of its own. Its poll finds nothing unless a test asks for packets.
+ * prog_tests/napi_ext.c measures with it what a schedule and the poll that it leads to cost,
+ * and checks what a driver does with its NAPI beside the poll.
+ */
+static DEFINE_MUTEX(napi_test_mutex);
+static DECLARE_WAIT_QUEUE_HEAD(napi_test_wq);
+static struct net_device *napi_test_dev;
+static struct napi_struct napi_test;
+/* The NAPI is on the device. */
+static bool napi_test_listed;
+/* Every other poll schedules the NAPI once more, and the last poll did so. */
+static bool napi_test_miss, napi_test_missed;
+/* The polls so far. The next poll may run on another CPU while one counts itself. */
+static atomic64_t napi_test_polls;
+
+/* The @op of bpf_kfunc_napi_test_ctl(), in its low byte */
+enum {
+	NAPI_TEST_DEL,		/* take the NAPI off the device */
+	NAPI_TEST_ADD,		/* put it back with its memory as it is: returns its ID */
+	NAPI_TEST_ADD_ZEROED,	/* put it back zeroed, as a driver that allocates its channels anew */
+	NAPI_TEST_MISS,		/* every other poll finds the NAPI scheduled once more */
+	NAPI_TEST_NO_MISS,
+	NAPI_TEST_POLLS,	/* returns the polls so far */
+	/*
+	 * A poll that was scheduled uses its budget as often as the upper half says. Then a
+	 * poll completes the NAPI. So whoever polls comes back at once, each time.
+	 */
+	NAPI_TEST_MORE,
+	/*
+	 * A poll whose completion fails stays in the driver for as many microseconds as the
+	 * upper half says. A driver does that if it still has something to do with its device
+	 * there: virtio-net masks the interrupt.
+	 */
+	NAPI_TEST_TAIL,
+	/* returns how often a poll began while another one was in the driver */
+	NAPI_TEST_OVERLAPS,
+};
+
+/* How many polls of a schedule use their budget, and how many of them are still to come */
+static u32 napi_test_more, napi_test_more_left;
+/* How long a poll stays in the driver after a completion that failed, in microseconds */
+static u32 napi_test_tail_us;
+/* A poll is in the driver, and how many polls began while one was there */
+static atomic_t napi_test_in_poll;
+static atomic64_t napi_test_overlaps;
+
+static int napi_test_poll(struct napi_struct *napi, int budget)
+{
+	int work = 0;
+
+	if (atomic_xchg(&napi_test_in_poll, 1))
+		atomic64_inc(&napi_test_overlaps);
+	if (napi_test_more_left) {
+		napi_test_more_left--;
+		atomic_set(&napi_test_in_poll, 0);
+		return budget;
+	}
+	napi_test_more_left = READ_ONCE(napi_test_more);
+	/*
+	 * An interrupt of the device while its NAPI is polled: the schedule sets
+	 * NAPI_STATE_MISSED, and napi_complete_done() schedules the NAPI for it.
+	 */
+	if (READ_ONCE(napi_test_miss) && !napi_test_missed) {
+		napi_test_missed = true;
+		napi_schedule(napi);
+	} else {
+		napi_test_missed = false;
+	}
+	if (!napi_complete_done(napi, work) && READ_ONCE(napi_test_tail_us))
+		udelay(READ_ONCE(napi_test_tail_us));
+	atomic_set(&napi_test_in_poll, 0);
+	atomic64_inc(&napi_test_polls);
+	if (wq_has_sleeper(&napi_test_wq))
+		wake_up(&napi_test_wq);
+	return work;
+}
+
+static netdev_tx_t napi_test_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	dev_kfree_skb(skb);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops napi_test_netdev_ops = {
+	.ndo_start_xmit = napi_test_xmit,
+};
+
+static void napi_test_remove(void)
+{
+	struct net_device *dev = napi_test_dev;
+
+	if (!dev)
+		return;
+	napi_test_dev = NULL;
+	if (napi_test_listed)
+		napi_disable(&napi_test);
+	napi_test_listed = false;
+	unregister_netdev(dev);
+	free_netdev(dev);
+}
+
+__bpf_kfunc_start_defs();
+
+/* Make the device if @up, or remove it. Returns its ifindex, 0 once it is gone, or an error. */
+__bpf_kfunc int bpf_kfunc_napi_test_dev(bool up)
+{
+	struct net_device *dev;
+	int ret = 0;
+
+	mutex_lock(&napi_test_mutex);
+	if (!up) {
+		napi_test_remove();
+	} else if (napi_test_dev) {
+		ret = napi_test_dev->ifindex;
+	} else {
+		dev = alloc_netdev(0, "napitest%d", NET_NAME_UNKNOWN, ether_setup);
+		ret = -ENOMEM;
+		if (dev) {
+			dev->netdev_ops = &napi_test_netdev_ops;
+			netif_napi_add(dev, &napi_test, napi_test_poll);
+			ret = register_netdev(dev);
+			if (ret) {
+				free_netdev(dev);
+			} else {
+				napi_enable(&napi_test);
+				napi_test_listed = true;
+				napi_test_dev = dev;
+				ret = dev->ifindex;
+			}
+		}
+	}
+	mutex_unlock(&napi_test_mutex);
+	return ret;
+}
+
+__bpf_kfunc u32 bpf_kfunc_napi_test_id(void)
+{
+	return napi_test.napi_id;
+}
+
+/*
+ * Schedule the NAPI @n times, each time after its last poll is over. Softirq polls before
+ * the schedule returns, and a thread polls when it gets to the NAPI. Returns the time that
+ * it took, in ns.
+ */
+__bpf_kfunc u64 bpf_kfunc_napi_test_run(u32 n)
+{
+	u64 polls, t0;
+	u32 i;
+
+	if (!napi_test_dev || !napi_test_listed)
+		return 0;
+	polls = atomic64_read(&napi_test_polls);
+	t0 = ktime_get_ns();
+	for (i = 0; i < n; i++) {
+		local_bh_disable();
+		napi_schedule(&napi_test);
+		local_bh_enable();
+		wait_event(napi_test_wq, atomic64_read(&napi_test_polls) > polls + i);
+		if (!(i & 0x3ff))
+			cond_resched();
+	}
+	return ktime_get_ns() - t0;
+}
+
+/* What a driver does with its NAPI beside the poll. @op is one of NAPI_TEST_*. */
+__bpf_kfunc s64 bpf_kfunc_napi_test_ctl(u32 op)
+{
+	s64 ret = 0;
+
+	mutex_lock(&napi_test_mutex);
+	if (!napi_test_dev) {
+		ret = -ENODEV;
+		goto out;
+	}
+	switch (op & 0xff) {
+	case NAPI_TEST_MORE:
+		/* No poll is on its way: a task schedules the NAPI and waits for the poll. */
+		napi_test_more_left = op >> 16;
+		WRITE_ONCE(napi_test_more, op >> 16);
+		break;
+	case NAPI_TEST_TAIL:
+		WRITE_ONCE(napi_test_tail_us, op >> 16);
+		break;
+	case NAPI_TEST_OVERLAPS:
+		ret = atomic64_read(&napi_test_overlaps);
+		break;
+	case NAPI_TEST_DEL:
+		if (!napi_test_listed)
+			break;
+		napi_disable(&napi_test);
+		netif_napi_del(&napi_test);
+		napi_test_listed = false;
+		break;
+	case NAPI_TEST_ADD:
+	case NAPI_TEST_ADD_ZEROED:
+		if (napi_test_listed) {
+			ret = -EBUSY;
+			break;
+		}
+		if ((op & 0xff) == NAPI_TEST_ADD_ZEROED)
+			memset(&napi_test, 0, sizeof(napi_test));
+		netif_napi_add(napi_test_dev, &napi_test, napi_test_poll);
+		napi_enable(&napi_test);
+		napi_test_listed = true;
+		ret = napi_test.napi_id;
+		break;
+	case NAPI_TEST_MISS:
+	case NAPI_TEST_NO_MISS:
+		WRITE_ONCE(napi_test_miss, (op & 0xff) == NAPI_TEST_MISS);
+		break;
+	case NAPI_TEST_POLLS:
+		ret = atomic64_read(&napi_test_polls);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+out:
+	mutex_unlock(&napi_test_mutex);
+	return ret;
+}
+
+__bpf_kfunc_end_defs();
+
 BTF_KFUNCS_START(bpf_testmod_common_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_dev, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_id)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_ctl, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_iter_testmod_seq_new, KF_ITER_NEW)
 BTF_ID_FLAGS(func, bpf_iter_testmod_seq_next, KF_ITER_NEXT | KF_RET_NULL)
 BTF_ID_FLAGS(func, bpf_iter_testmod_seq_destroy, KF_ITER_DESTROY)
@@ -2998,6 +3230,8 @@ static int bpf_testmod_init(void)
 
 static void bpf_testmod_exit(void)
 {
+	napi_test_remove();
+
         /* Need to wait for all references to be dropped because
          * bpf_kfunc_call_test_release() which currently resides in kernel can
          * be called after bpf_testmod is unloaded. Once release function is
