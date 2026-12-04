@@ -1364,6 +1364,32 @@ static int fixup_btf_from_path(struct bpf_object *obj, const char *path)
 	return err;
 }
 
+static int nr_struct_ops_maps(const struct bpf_object *obj)
+{
+	const struct bpf_map *map;
+	int nr = 0;
+
+	bpf_object__for_each_map(map, obj)
+		nr += bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS;
+	return nr;
+}
+
+/*
+ * Is @prog a member of the struct_ops map @map? libbpf has the programs of the members in
+ * the initial value of the map, in place of the function pointers.
+ */
+static bool struct_ops_map_uses(const struct bpf_map *map, const struct bpf_program *prog)
+{
+	const struct bpf_program **members;
+	size_t size, i;
+
+	members = bpf_map__initial_value(map, &size);
+	for (i = 0; members && i < size / sizeof(*members); i++)
+		if (members[i] == prog)
+			return true;
+	return false;
+}
+
 /* this function is forced noinline and has short generic name to look better
  * in test_progs output (in case of a failure)
  */
@@ -1478,6 +1504,17 @@ void run_subtest(struct test_loader *tester,
 	 */
 	bpf_object__for_each_map(map, tobj)
 		bpf_map__set_autocreate(map, !unpriv || is_unpriv_capable_map(map));
+
+	/*
+	 * libbpf loads every program that a struct_ops map of the object uses. In an object
+	 * with several struct_ops maps, each test program has a map of its own, so that the
+	 * programs load one at a time: create only the maps that use the program under test.
+	 */
+	if (nr_struct_ops_maps(tobj) > 1)
+		bpf_object__for_each_map(map, tobj)
+			if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS &&
+			    !struct_ops_map_uses(map, tprog))
+				bpf_map__set_autocreate(map, false);
 
 	if (unpriv && spec->prepare_priv) {
 		/*
