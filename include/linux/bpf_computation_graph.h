@@ -255,12 +255,19 @@ enum bpf_compute_drop {
  * @handle: the name of the struct that represents a continuation taken out of this queue.
  *	A BPF_COMPUTE_DEQ kfunc returns a pointer to it. NULL if programs do not take
  *	continuations out of this queue.
+ * @levels: the number of levels of the queue. 0 if it has none. The kfunc that suspends
+ *	takes a key below this number, and a continuation with a lower key leaves the queue
+ *	first. An ordered queue is first in, first out within a level, and its head is the
+ *	first continuation of the lowest level that has one. The capacity counts all levels
+ *	together. The subsystem keeps the levels, and does not queue an invocation whose
+ *	key is out of range.
  */
 struct bpf_compute_queue {
 	const char *name;
 	u8 flags;
 	u8 full;
 	u8 drop;
+	u8 levels;
 	u32 cap;
 	u32 ctx;
 	enum bpf_prog_type type;
@@ -447,13 +454,13 @@ struct bpf_computation_graph {
 #define BPF_COMPUTE_RESOURCE(_name, _keep_ns, ...)				\
 	{ .name = _name, .keep_ns = _keep_ns, ##__VA_ARGS__ }
 
-/* A queue that only the kernel resumes. Optional: .flags, .cap, .full, .drop, .type. */
+/* A queue that only the kernel resumes. Optional: .flags, .cap, .full, .drop, .type, .levels. */
 #define BPF_COMPUTE_KERNEL_QUEUE(_name, _ctx, ...)				\
 	{ .name = _name, .ctx = _ctx, ##__VA_ARGS__ }
 
 /*
  * A queue that programs of type @_type take continuations out of. A continuation is a
- * pointer to struct @_handle. Optional: .flags, .cap, .full, .drop.
+ * pointer to struct @_handle. Optional: .flags, .cap, .full, .drop, .levels.
  */
 #define BPF_COMPUTE_PROG_QUEUE(_name, _ctx, _type, _handle, ...)		\
 	{									\

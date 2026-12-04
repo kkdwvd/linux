@@ -866,6 +866,8 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 		if (!(q->flags & BPF_COMPUTE_Q_CUSTOM))
 			seq_printf(m, " cap=%u full=%s drop=%s", q->cap, fulls[q->full],
 				   drops[q->drop]);
+		if (q->levels)
+			seq_printf(m, " levels=%u", q->levels);
 		if (q->type)
 			seq_printf(m, " type=%u", q->type);
 		if (q->handle)
