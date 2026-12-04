@@ -6499,6 +6499,12 @@ static int check_coro_calls(struct bpf_verifier_env *env, struct bpf_call_graph 
 				s);
 			return -EACCES;
 		}
+		/* See is_migrating_kfunc() in check_kfunc_call(). */
+		if (si[s].migrates && (cg->marks[s] & CG_IN_CORO_CONT)) {
+			verbose(env, "func#%d calls a kfunc that may return on another CPU, and a coroutine continuation gets to it\n",
+				s);
+			return -EACCES;
+		}
 		if (!si[s].calls_parked)
 			continue;
 		if (cg->marks[s] & CG_IN_CORO_CONT) {
@@ -14291,6 +14297,8 @@ static int check_func_callx_set(struct bpf_verifier_env *env, int regno, int *in
  *   cancel_exit, see push_coro_resume_cb(). That comes back to this call like cancel_exit of a
  *   function of the program, and the caller is unwound too: its invocation ends with the
  *   continuation's. There is no other way on from the call, see bpf_pad_must_unwind().
+ * - The caller is on the same CPU when the callee returns. A continuation calls no kfunc that
+ *   may return on another CPU, see is_migrating_kfunc() in check_kfunc_call().
  */
 static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn, int *insn_idx)
 {
@@ -20027,6 +20035,22 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 				func_name, BPF_REG_ARENA_SP);
 			return -EINVAL;
 		}
+		/*
+		 * A coroutine continuation runs on top of whoever resumes it: the
+		 * kernel in bpf_coro_run(), or a program that calls it, see
+		 * check_coro_callx(). The kernel keeps per-CPU state across the
+		 * call. The program that calls it was not checked for a stack in
+		 * arena, and is not marked may_migrate. So a continuation calls no
+		 * such kfunc. It gets here only if its queue lets it sleep. The
+		 * functions that it calls are checked after the pass, see
+		 * check_coro_calls().
+		 */
+		if (env->cur_state->frame[0]->coro_suspend_site) {
+			verbose(env, "%s() may return on another CPU, and cannot be called in a coroutine continuation\n",
+				func_name);
+			return -EACCES;
+		}
+		bpf_find_containing_subprog(env, insn_idx)->migrates = true;
 		env->prog->aux->may_migrate = true;
 	}
 

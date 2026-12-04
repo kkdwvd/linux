@@ -1841,6 +1841,8 @@ struct bpf_subprog_info {
 	 * the call of a parked coroutine frame, whose continuation may call them
 	 */
 	bool might_disable_bh: 1;
+	/* it calls a kfunc that may return on another CPU, see is_migrating_kfunc() */
+	bool migrates: 1;
 	bool uses_arena_sp: 1;
 	/* a callback that takes a stack in arena, like the main program does */
 	bool arena_stack_entry: 1;

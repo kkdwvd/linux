@@ -469,6 +469,12 @@ the code started in. It checks that:
 - Code whose context has bottom halves disabled is in a read section of RCU,
   also without ``bpf_rcu_read_lock()``. It can use pointers that RCU
   protects, and it can call a continuation.
+- A continuation calls no kfunc that may return on another CPU. These are
+  the kfuncs of BPF kthreads that wait with migration enabled, such as
+  ``bpf_kthread_create()`` and ``bpf_kthread_stop()``. A continuation runs
+  on top of whoever resumes it, the kernel or a program, and that caller
+  would change its CPU too. The same holds for the functions that a
+  continuation calls.
 
 The verifier log shows the role behind the id of a reference, and the
 context that the code started in::
