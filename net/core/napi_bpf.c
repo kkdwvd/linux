@@ -825,6 +825,14 @@ late_initcall(napi_ext_init);
  * word of the packet that stays. A packet that arrives with no frame has the word 0.
  * Without a merge(), the word of the packet that stays does not change.
  *
+ * The queue "backlog". bpf_rx_backlog() is the step that RPS is in the kernel. The packet
+ * goes onto the backlog of the CPU that the program names, with its frame suspended in its
+ * head, and process_backlog() resumes the continuation there at "steered". A backlog that
+ * is full takes nothing. The kernel drops a packet then. Here the kfunc returns false, and
+ * the program goes on with the packet. The kfunc answers at once, so it is the one kfunc
+ * of the path that acts inside the program: it adds the packet to the queue. A packet that
+ * waits in a backlog says so in its control block, which is the queue's while it waits.
+ *
  * Keeping the program, and taking a packet back:
  * - The frame in a packet is a frame of the program that is attached, and the attachment
  *   holds the program. A detach waits for the code that runs.
@@ -832,8 +840,10 @@ late_initcall(napi_ext_init);
  *   without the program wherever it takes the packet: a NAPI that is deleted frees the
  *   packets that its node holds, and a packet whose protocol fails to complete it is freed.
  * - A detach leaves the suspended frames behind, and the kernel completes each packet
- *   natively at its flush. Frames are told apart by attachment, not by program, see
- *   rx_ext_hold(). So the next attachment does not resume a frame of the last one.
+ *   natively: at its flush, or where it comes off its backlog. Frames are told apart by
+ *   attachment, not by program, see rx_ext_hold(). So the next attachment does not resume a
+ *   frame of the last one. A device that goes away has its packets flushed from the
+ *   backlogs as before.
  * - Where the kernel stops an entry or a continuation, a landing pad of the program ends
  *   the invocation with bpf_rx_native().
  * - Only one extension is attached at a time, to one device. It is another extension than
@@ -909,6 +919,7 @@ enum {
 	RX_EXT_NATIVE,		/* bpf_rx_native(): the kernel's own remainder of the path */
 	RX_EXT_DELIVER,		/* bpf_rx_deliver(): to the stack, past GRO */
 	RX_EXT_GRO,		/* bpf_rx_gro(): the packet waits in the queue "gro" */
+	RX_EXT_STEERED,		/* bpf_rx_backlog(): a backlog has the packet */
 };
 
 /*
@@ -923,6 +934,8 @@ enum {
  * here.
  */
 struct rx_ext_cpu {
+	/* The packet of the program that runs. bpf_rx_backlog() gets a frame, not the packet. */
+	struct sk_buff *skb;
 	u8 verdict;
 	bool framed;	/* the head of the packet lent a frame, and has the word of state */
 	/* For rx_ext_merge(): the packet that rx_ext_arrive() hands to GRO, and the node */
@@ -1006,6 +1019,7 @@ static __always_inline u8 rx_ext_run(struct sk_buff *skb)
 {
 	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
 
+	cur->skb = skb;
 	cur->verdict = RX_EXT_NATIVE;
 	cur->framed = true;
 	/* The attachment holds the program, and rx_ext_detach() waits for this. */
@@ -1015,12 +1029,12 @@ static __always_inline u8 rx_ext_run(struct sk_buff *skb)
 
 /*
  * @skb is behind GRO, with @segs segments: its continuation goes on at "complete". The
- * packet then goes onto the batch of its NAPI.
+ * packet then goes onto the batch of its NAPI, unless the program steered it to a backlog.
  */
 static __always_inline void rx_ext_complete(struct gro_node *gro, struct sk_buff *skb, int segs)
 {
-	rx_ext_run(skb);
-	gro_normal_one(gro, skb, segs);
+	if (rx_ext_run(skb) != RX_EXT_STEERED)
+		gro_normal_one(gro, skb, segs);
 }
 
 /*
@@ -1065,6 +1079,7 @@ gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
 	if (unlikely(!gro->cached_napi_id || !READ_ONCE(gro_napi(gro)->bpf_rx) ||
 		     !rcu_dereference_sched(rx_ext_ops)))
 		return rx_ext_none(gro, skb);
+	cur->skb = skb;
 	cur->verdict = RX_EXT_NATIVE;
 	cur->framed = false;
 	static_call(rx_ext_arrive_call)(args, rx_ext_prog->insnsi);
@@ -1087,6 +1102,9 @@ gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
 	case RX_EXT_DELIVER:
 		gro_normal_one(gro, skb, 1);
 		return GRO_NORMAL;
+	case RX_EXT_STEERED:
+		/* The packet may be on its way on that CPU. Nothing reads it from here on. */
+		return GRO_NORMAL;
 	default:
 		return rx_ext_gro_finish(gro, skb, rx_ext_gro(cur, gro, skb, framed));
 	}
@@ -1107,6 +1125,25 @@ bool rx_ext_resume(struct gro_node *gro, struct sk_buff *skb)
 		return false;
 	rx_ext_complete(gro, skb, NAPI_GRO_CB(skb)->count);
 	return true;
+}
+
+/**
+ * rx_ext_steered - a packet that an extension steered comes off its backlog
+ * @skb: the packet, off the queue
+ *
+ * The continuation goes on at "steered". Returns true if the program steered the packet
+ * once more. Otherwise process_backlog() hands the packet to the stack, also for a frame
+ * of an attachment that is gone.
+ */
+bool rx_ext_steered(struct sk_buff *skb)
+{
+	u32 gen = RX_EXT_CB(skb)->gen;
+
+	/* The control block is the stack's from here on. */
+	RX_EXT_CB(skb)->owner = NULL;
+	if (unlikely(!rcu_dereference_sched(rx_ext_ops)) || gen != READ_ONCE(rx_ext_gen))
+		return false;
+	return rx_ext_run(skb) == RX_EXT_STEERED;
 }
 
 /**
@@ -1201,12 +1238,50 @@ __bpf_kfunc void bpf_rx_gro(void *frame__coro_defer)
 }
 
 /**
+ * bpf_rx_backlog - suspend a packet into the queue "backlog" of a CPU, if it has room
+ * @frame__coro_offer: the frame of the packet's path, with the invocation in one of its
+ *	slots
+ * @cpu: the CPU
+ *
+ * The edge to "steered", from every node. This is the step that RPS is in the kernel.
+ * Returns true if the queue took the packet: process_backlog() resumes the continuation on
+ * that CPU, in softirq. Returns false if the queue is full, the CPU is not online or the
+ * device is down: the program goes on with the packet and the frame. If the queue fills
+ * right after the kfunc has read its length, or the limit of a flow is reached where the
+ * administrator set one, the packet is taken and dropped, as RPS drops it.
+ */
+__bpf_kfunc bool bpf_rx_backlog(void *frame__coro_offer, u32 cpu)
+{
+	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
+	struct sk_buff *skb = cur->skb;
+	struct rx_ext_cb saved;
+
+	if (cpu >= nr_cpu_ids || !cpu_online(cpu))
+		return false;
+	/*
+	 * The control block is the queue's while the packet waits, and tells
+	 * process_backlog() who put the packet there. GRO has the block of a packet that
+	 * it has not seen yet, and gets it back if the queue declines.
+	 */
+	saved = *RX_EXT_CB(skb);
+	RX_EXT_CB(skb)->owner = &rx_ext_gen;
+	RX_EXT_CB(skb)->gen = READ_ONCE(rx_ext_gen);
+	if (!backlog_enqueue(skb, cpu)) {
+		*RX_EXT_CB(skb) = saved;
+		return false;
+	}
+	cur->verdict = RX_EXT_STEERED;
+	return true;
+}
+
+/**
  * bpf_rx_deliver - end the invocation: the packet goes to the stack, past GRO
  * @skb: the invocation, at any node
  *
  * In the poll of a NAPI the packet goes onto the batch of the NAPI, with the segments that
  * GRO counted for a packet that it flushed. The kernel delivers the batch as a list when it
- * is full or the poll is over.
+ * is full or the poll is over. At "steered" there is no batch: process_backlog() hands the
+ * packet to the stack with __netif_receive_skb().
  */
 __bpf_kfunc void bpf_rx_deliver(struct sk_buff *skb)
 {
@@ -1253,6 +1328,7 @@ BTF_ID_FLAGS(func, bpf_coro_frame_alloc_skb, KF_ACQUIRE | KF_RET_NULL)
 BTF_ID_FLAGS(func, bpf_rx_set_state)
 BTF_ID_FLAGS(func, bpf_rx_state)
 BTF_ID_FLAGS(func, bpf_rx_gro, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_rx_backlog, KF_CORO_ENQ)
 BTF_ID_FLAGS(func, bpf_rx_native, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_rx_deliver, KF_RELEASE)
 BTF_KFUNCS_END(rx_ext_kfunc_ids)
