@@ -307,6 +307,10 @@ static int type_release(struct bpf_verifier_env *env, const struct bpf_reg_state
  * The choice depends on the role of @ref in the graph and on the context of the first frame.
  * The verifier compares both before it merges two states, see same_refs() and the join_key.
  *
+ * A destroy function that is verified at two nodes reaches each of its sites once for each
+ * node, see compute_destroy_at() in verifier.c. One pad serves both. So the two nodes have to
+ * give the same kfunc here, or no pad can be generated for the site, see settle_ent().
+ *
  * Returns 0, or 1 if the type of the pointer decides as for any other reference, or a negative
  * errno if nothing releases @ref.
  */
