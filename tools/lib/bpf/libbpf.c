@@ -508,7 +508,9 @@ struct bpf_program {
 	__u32 attach_btf_obj_fd;
 	__u32 attach_btf_id;
 	__u32 attach_prog_fd;
-	__u32 coro_prog_fd;
+	/* the programs that it is bound to, see bpf_program__set_coro_prog_fds() */
+	int *coro_prog_fds;
+	__u32 coro_prog_cnt;
 
 	void *func_info;
 	__u32 func_info_rec_size;
@@ -876,6 +878,7 @@ static void bpf_program__exit(struct bpf_program *prog)
 	zfree(&prog->sec_name);
 	zfree(&prog->insns);
 	zfree(&prog->reloc_desc);
+	zfree(&prog->coro_prog_fds);
 
 	prog->nr_reloc = 0;
 	prog->insns_cnt = 0;
@@ -8690,18 +8693,40 @@ static int bpf_object__bind_arena(struct bpf_object *obj, struct bpf_program *pr
 }
 
 /*
- * @prog is loaded with coro_prog_fd, which a kernel that does not know it refuses with a bare
- * -EINVAL
+ * The programs that @prog is bound to go into @attr. One program goes as coro_prog_fd, which
+ * every kernel that binds programs knows. Several go as coro_prog_fds.
  */
-static int check_coro_prog_fd(const struct bpf_program *prog)
+static void set_coro_progs(const struct bpf_program *prog, struct bpf_prog_load_opts *attr)
 {
+	if (prog->coro_prog_cnt == 1) {
+		attr->coro_prog_fd = prog->coro_prog_fds[0];
+	} else {
+		attr->coro_prog_fds = prog->coro_prog_fds;
+		attr->coro_prog_cnt = prog->coro_prog_cnt;
+	}
+}
+
+/*
+ * @prog is loaded with coro_prog_fd or coro_prog_fds, which a kernel that does not know them
+ * refuses with a bare -EINVAL or -E2BIG
+ */
+static int check_coro_prog_fd(const struct bpf_program *prog,
+			      const struct bpf_prog_load_opts *attr)
+{
+	if (!attr->coro_prog_fd && !attr->coro_prog_cnt)
+		return 0;
 	/* the loader program has no way to pass it on, nor a file descriptor to pass */
 	if (prog->obj->gen_loader) {
 		pr_warn("prog '%s': a light skeleton cannot bind a program to another one's coroutines\n",
 			prog->name);
 		return -EOPNOTSUPP;
 	}
-	if (!kernel_supports(prog->obj, FEAT_CORO_PROG_FD)) {
+	if (attr->coro_prog_cnt && !kernel_supports(prog->obj, FEAT_CORO_PROG_FDS)) {
+		pr_warn("prog '%s': the kernel cannot bind a program to several programs' coroutines (coro_prog_fds)\n",
+			prog->name);
+		return -EOPNOTSUPP;
+	}
+	if (!attr->coro_prog_cnt && !kernel_supports(prog->obj, FEAT_CORO_PROG_FD)) {
 		pr_warn("prog '%s': the kernel cannot bind a program to another one's coroutines (coro_prog_fd)\n",
 			prog->name);
 		return -EOPNOTSUPP;
@@ -8752,7 +8777,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	load_attr.attach_prog_fd = prog->attach_prog_fd;
 	load_attr.attach_btf_obj_fd = prog->attach_btf_obj_fd;
 	load_attr.attach_btf_id = prog->attach_btf_id;
-	load_attr.coro_prog_fd = prog->coro_prog_fd;
+	set_coro_progs(prog, &load_attr);
 	load_attr.kern_version = kern_version;
 	load_attr.prog_ifindex = prog->prog_ifindex;
 	load_attr.expected_attach_type = prog->expected_attach_type;
@@ -8790,7 +8815,7 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		insns_cnt = prog->insns_cnt;
 	}
 
-	err = prog->coro_prog_fd ? check_coro_prog_fd(prog) : 0;
+	err = check_coro_prog_fd(prog, &load_attr);
 	if (err)
 		return err;
 
@@ -10734,15 +10759,38 @@ void bpf_program__set_ifindex(struct bpf_program *prog, __u32 ifindex)
 	prog->prog_ifindex = ifindex;
 }
 
-int bpf_program__set_coro_prog_fd(struct bpf_program *prog, int coro_prog_fd)
+int bpf_program__set_coro_prog_fds(struct bpf_program *prog, const int *coro_prog_fds, size_t cnt)
 {
-	if (coro_prog_fd < 0 || prog_is_subprog(prog->obj, prog))
+	int *fds = NULL;
+	size_t i;
+
+	if ((cnt && !coro_prog_fds) || cnt > UINT_MAX || prog_is_subprog(prog->obj, prog))
 		return libbpf_err(-EINVAL);
+	/* 0 is no program in coro_prog_fd, which names the one program of a list of one */
+	for (i = 0; i < cnt; i++) {
+		if (coro_prog_fds[i] <= 0)
+			return libbpf_err(-EINVAL);
+	}
 	if (prog->fd >= 0)
 		return libbpf_err(-EBUSY);
 
-	prog->coro_prog_fd = coro_prog_fd;
+	if (cnt) {
+		fds = malloc(cnt * sizeof(*fds));
+		if (!fds)
+			return libbpf_err(-ENOMEM);
+		memcpy(fds, coro_prog_fds, cnt * sizeof(*fds));
+	}
+	free(prog->coro_prog_fds);
+	prog->coro_prog_fds = fds;
+	prog->coro_prog_cnt = cnt;
 	return 0;
+}
+
+int bpf_program__set_coro_prog_fd(struct bpf_program *prog, int coro_prog_fd)
+{
+	if (coro_prog_fd < 0)
+		return libbpf_err(-EINVAL);
+	return bpf_program__set_coro_prog_fds(prog, &coro_prog_fd, coro_prog_fd ? 1 : 0);
 }
 
 const char *bpf_program__name(const struct bpf_program *prog)
@@ -10984,8 +11032,12 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 	 * prog/object defaults when the caller leaves them zero.
 	 */
 	attr.attach_prog_fd = OPTS_GET(opts, attach_prog_fd, 0) ?: prog->attach_prog_fd;
-	attr.coro_prog_fd = OPTS_GET(opts, coro_prog_fd, 0) ?: prog->coro_prog_fd;
-	err = attr.coro_prog_fd ? check_coro_prog_fd(prog) : 0;
+	attr.coro_prog_fd = OPTS_GET(opts, coro_prog_fd, 0);
+	attr.coro_prog_fds = OPTS_GET(opts, coro_prog_fds, NULL);
+	attr.coro_prog_cnt = OPTS_GET(opts, coro_prog_cnt, 0);
+	if (!attr.coro_prog_fd && !attr.coro_prog_cnt)
+		set_coro_progs(prog, &attr);
+	err = check_coro_prog_fd(prog, &attr);
 	if (err)
 		return libbpf_err(err);
 	attr.prog_flags = OPTS_GET(opts, prog_flags, 0) ?: prog->prog_flags;

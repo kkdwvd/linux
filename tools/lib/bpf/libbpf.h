@@ -405,6 +405,26 @@ LIBBPF_API void bpf_program__set_ifindex(struct bpf_program *prog,
  */
 LIBBPF_API int bpf_program__set_coro_prog_fd(struct bpf_program *prog, int coro_prog_fd);
 
+/**
+ * @brief **bpf_program__set_coro_prog_fds()** binds a BPF program to several
+ * programs whose coroutine frames it calls, like
+ * **bpf_program__set_coro_prog_fd()** does to one. The program calls the
+ * frames of each of them that it takes out of a queue of a computation graph.
+ * The maps that it uses and that can hold a parked frame belong to one of
+ * them. The kernel takes up to 8 programs.
+ *
+ * libbpf copies the file descriptors. A list of one is loaded like a program
+ * that **bpf_program__set_coro_prog_fd()** bound.
+ *
+ * @param prog BPF program to bind, which is not loaded yet
+ * @param coro_prog_fds file descriptors of the programs to bind it to
+ * @param cnt number of file descriptors, 0 for none
+ * @return 0 on success; -EINVAL for an invalid file descriptor or a
+ * subprogram; -EBUSY if the program is loaded already; -ENOMEM
+ */
+LIBBPF_API int bpf_program__set_coro_prog_fds(struct bpf_program *prog,
+					      const int *coro_prog_fds, size_t cnt);
+
 LIBBPF_API const char *bpf_program__name(const struct bpf_program *prog);
 LIBBPF_API const char *bpf_program__section_name(const struct bpf_program *prog);
 LIBBPF_API bool bpf_program__autoload(const struct bpf_program *prog);
