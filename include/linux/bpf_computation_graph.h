@@ -301,6 +301,16 @@ enum bpf_compute_edge_kind {
 	 * the drop path of the queue. It is KF_RELEASE.
 	 */
 	BPF_COMPUTE_DROP,
+	/*
+	 * The kfunc returns a new invocation at @to, which holds @acq. It is KF_ACQUIRE, and
+	 * KF_RET_NULL if it can fail. @from is BPF_COMPUTE_NONE. A program that is no
+	 * struct_ops member gets its invocation this way, and any program can make a request
+	 * of a path with it.
+	 *
+	 * The invocation enters the path in the code that calls the kfunc: on its CPU, in its
+	 * address space, and inside the call that this code runs in.
+	 */
+	BPF_COMPUTE_OPEN,
 };
 
 /*
@@ -328,7 +338,8 @@ enum bpf_compute_edge_kind {
  *	edge is listed so that the graph knows which resources it acquires and releases.
  *	Also NULL for BPF_COMPUTE_PARK.
  * @kind: an enum bpf_compute_edge_kind
- * @from: the node the invocation must be at, or BPF_COMPUTE_ANY
+ * @from: the node the invocation must be at, or BPF_COMPUTE_ANY. BPF_COMPUTE_NONE for
+ *	BPF_COMPUTE_OPEN, whose invocation is new.
  * @to: the node the invocation is at afterwards. BPF_COMPUTE_ANY if @from is BPF_COMPUTE_ANY.
  * @queue: for BPF_COMPUTE_ENQ, _PARK, _DEQ and _DROP, the index of the queue in the path
  * @flags: BPF_COMPUTE_E_*
@@ -535,6 +546,16 @@ struct bpf_computation_graph {
 		##__VA_ARGS__							\
 	}
 
+/* A kfunc that returns a new invocation at @_to. Optional: .ctx, .acq. */
+#define BPF_COMPUTE_OPEN(_kfunc, _to, ...)					\
+	{									\
+		.kfunc = _kfunc,						\
+		.kind = BPF_COMPUTE_OPEN,					\
+		.from = BPF_COMPUTE_NONE,					\
+		.to = (_to) + __BPF_COMPUTE_BAD((_to) >= BPF_COMPUTE_ANY),	\
+		##__VA_ARGS__							\
+	}
+
 /* The kernel calls @_ops.@_member with an invocation at @_node, in context @_ctx. */
 #define BPF_COMPUTE_ENTRY(_ops, _member, _node, _ctx)				\
 	{									\
@@ -599,6 +620,7 @@ static inline u32 bpf_compute_res_ctx(const struct bpf_computation_graph *g, u32
  * - An end hands everything that the invocation holds at @node to the kernel.
  * - A suspension hands the invocation to the queue. The kernel acquires and releases the
  *   resources of the edge later, in the context of the queue, which must provide for them.
+ * - An open hands a new invocation to its caller, with the resources that the edge acquires.
  */
 static inline u32 bpf_compute_edge_ctx(const struct bpf_computation_graph *g,
 				       const struct bpf_compute_derived *d,
@@ -609,6 +631,8 @@ static inline u32 bpf_compute_edge_ctx(const struct bpf_computation_graph *g,
 		return e->ctx | bpf_compute_res_ctx(g, e->acq | e->rel);
 	case BPF_COMPUTE_END:
 		return e->ctx | bpf_compute_res_ctx(g, d->held[node]);
+	case BPF_COMPUTE_OPEN:
+		return e->ctx | bpf_compute_res_ctx(g, e->acq);
 	default:
 		return e->ctx;
 	}
@@ -675,7 +699,7 @@ u8 bpf_compute_of_kfunc(const struct btf *btf, u32 kfunc, u8 *kind);
 /* Return the edge of @kfunc from @node, or NULL if the kfunc has no edge from there. */
 const struct bpf_compute_edge *bpf_compute_step(u8 path, const struct btf *btf, u32 kfunc,
 						u8 node);
-/* Return the edge of a BPF_COMPUTE_DEQ or _DROP kfunc. Such a kfunc has one edge. */
+/* Return the edge of a BPF_COMPUTE_DEQ, _DROP or _OPEN kfunc. Such a kfunc has one edge. */
 const struct bpf_compute_edge *bpf_compute_edge_of(u8 path, const struct btf *btf, u32 kfunc);
 /* Return the queue of a BPF_COMPUTE_ENQ kfunc. Such a kfunc has one queue. */
 const struct bpf_compute_queue *bpf_compute_enq_queue(const struct btf *btf, u32 kfunc);

@@ -18525,7 +18525,8 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  * that graph. For this it tracks two kinds of references in bpf_reference_state::compute:
  *
  * - An invocation, together with the node that it is at. A program gets an invocation as
- *   the __ref argument of an entry. A continuation gets it from its coroutine frame.
+ *   the __ref argument of an entry, or from a kfunc that opens one. A continuation gets it
+ *   from its coroutine frame.
  * - A continuation that a BPF_COMPUTE_DEQ kfunc took out of a queue.
  *
  * It also tracks the context that the code runs in, see bpf_state_compute_ctx(). The entry
@@ -18540,6 +18541,9 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  *   requires.
  * - Only an end edge releases an invocation. No other kfunc and no helper takes it. The
  *   program cannot return it or store it in a map.
+ * - A kfunc with an open edge returns a new invocation at the node of the edge. Its caller
+ *   needs the context of the edge and of the resources that the invocation starts with. The
+ *   invocation is a reference like the one of an entry: the program ends it or suspends it.
  * - A coroutine frame that holds an invocation can only be suspended by a suspension edge
  *   from the node of the invocation, or parked where the graph has a park edge. The
  *   continuation starts with the invocation at the target node of the edge, in the context
@@ -18703,6 +18707,11 @@ static int check_compute_flags(struct bpf_verifier_env *env, u8 kind, u32 flags,
 	case BPF_COMPUTE_DEQ:
 		must = KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL;
 		never = KF_RELEASE | KF_CORO_ENQ;
+		break;
+	case BPF_COMPUTE_OPEN:
+		/* The kfunc may fail. The program has the invocation once it has checked for NULL. */
+		must = KF_ACQUIRE;
+		never = KF_RELEASE | KF_CORO_ENQ | KF_CORO_DEQ;
 		break;
 	}
 	if ((flags & must) == must && !(flags & never))
@@ -18905,6 +18914,14 @@ static int check_compute_call(struct bpf_verifier_env *env, struct bpf_call_arg_
 		if (err)
 			return err;
 		break;
+	case BPF_COMPUTE_OPEN:
+		/* The kfunc acts on no invocation. compute_call_acquired() sets up the new one. */
+		cc->e = bpf_compute_edge_of(cc->path, meta->btf, meta->func_id);
+		if (verifier_bug_if(!cc->e, env, "kfunc %s has no edge", name))
+			return -EFAULT;
+		if (rel)
+			goto bad_release;
+		break;
 	}
 	if (!cc->e)
 		return 0;
@@ -18928,19 +18945,25 @@ static bool compute_call_declines(const struct compute_call *cc)
 }
 
 /*
- * The kfunc call acquired the reference @id. Record its role if the kfunc is a dequeue. This
- * runs before bpf_pad_note_acquire(), which asks what releases the reference.
+ * The kfunc call acquired the reference @id. Record its role if the kfunc is a dequeue or an
+ * open. This runs before bpf_pad_note_acquire(), which asks what releases the reference.
  */
 static void compute_call_acquired(struct bpf_verifier_env *env, const struct compute_call *cc,
 				  u32 id)
 {
 	struct bpf_reference_state *ref = ptr_ref_by_id(env->cur_state, id);
 
-	if (!cc->path || !cc->e || !ref || cc->kind != BPF_COMPUTE_DEQ)
+	if (!cc->path || !cc->e || !ref)
 		return;
-	ref->compute.kind = BPF_COMPUTE_REF_HANDLE;
-	ref->compute.path = cc->path;
-	ref->compute.queue = cc->e->queue;
+	if (cc->kind == BPF_COMPUTE_DEQ) {
+		ref->compute.kind = BPF_COMPUTE_REF_HANDLE;
+		ref->compute.path = cc->path;
+		ref->compute.queue = cc->e->queue;
+	} else if (cc->kind == BPF_COMPUTE_OPEN) {
+		ref->compute.kind = BPF_COMPUTE_REF_INVOCATION;
+		ref->compute.path = cc->path;
+		ref->compute.node = cc->e->to;
+	}
 }
 
 /* Apply the edge of an operation to the state after the call: the invocation moves. */
