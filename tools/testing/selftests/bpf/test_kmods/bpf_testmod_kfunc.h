@@ -420,6 +420,18 @@ extern struct bpf_testmod_job_sys_slow *bpf_testmod_job_sys_slow_next(void) __we
 extern void bpf_testmod_job_sys_slow_drop(struct bpf_testmod_job_sys_slow *cont) __weak __ksym;
 extern struct bpf_testmod_job *bpf_testmod_job_open(__u32 id) __weak __ksym;
 extern void bpf_testmod_job_work(__u32 level, void *frame) __weak __ksym;
+
+/* The path "testmod_turn": programs serve its queue with bottom halves off. */
+struct bpf_testmod_turn;
+struct bpf_testmod_turn_cont;
+
+extern struct bpf_testmod_turn *bpf_testmod_turn_open(void) __weak __ksym;
+extern void bpf_testmod_turn_wait(void *frame) __weak __ksym;
+extern struct bpf_testmod_turn_cont *bpf_testmod_turn_next(void) __weak __ksym;
+extern void bpf_testmod_turn_drop(struct bpf_testmod_turn_cont *cont) __weak __ksym;
+extern void bpf_testmod_turn_done(struct bpf_testmod_turn *turn) __weak __ksym;
+extern void bpf_testmod_turn_abandon(struct bpf_testmod_turn *turn) __weak __ksym;
+extern int bpf_testmod_turn_result(void) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;

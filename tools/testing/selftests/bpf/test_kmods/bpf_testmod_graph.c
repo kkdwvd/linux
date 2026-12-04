@@ -13,6 +13,8 @@
  * It keeps three more that are served where code may sleep, see BPF_COMPUTE_Q_SLEEPS.
  *
  * A syscall program can also open a job itself, with bpf_testmod_job_open().
+ *
+ * The module has a second path, "testmod_turn", with one queue.
  */
 #include <linux/bpf_computation_graph.h>
 #include <linux/delay.h>
@@ -345,6 +347,38 @@ static void bpf_testmod_job_worker_fn(struct work_struct *work)
 	}
 }
 
+/*
+ * The path "testmod_turn". Syscall programs resume the frames of its queue "round", with
+ * bottom halves off: the graph says BPF_COMPUTE_CTX_BH_OFF. The work only destroys frames,
+ * in softirq context.
+ */
+static void bpf_testmod_turn_round_fn(struct work_struct *work);
+
+static struct bpf_testmod_job_queue bpf_testmod_turn_round = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_turn_round.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_turn_round.work, bpf_testmod_turn_round_fn),
+	.wq = &system_bh_wq,
+};
+
+static struct bpf_testmod_turn bpf_testmod_turn;
+/* The turns that have not ended. */
+static atomic_t bpf_testmod_turn_live;
+/* How the last turn ended: BPF_TESTMOD_TURN_* bits. */
+static atomic_t bpf_testmod_turn_last;
+
+static void bpf_testmod_turn_round_fn(struct work_struct *work)
+{
+	bpf_coro_destroy_list(&bpf_testmod_turn_round.doomed);
+}
+
+static void bpf_testmod_turn_end(u32 how)
+{
+	if (in_softirq())
+		how |= BPF_TESTMOD_TURN_BH_OFF;
+	atomic_set(&bpf_testmod_turn_last, how);
+	atomic_dec(&bpf_testmod_turn_live);
+}
+
 static void bpf_testmod_job_end(struct bpf_testmod_job *job, u32 how)
 {
 	if (job->id < BPF_TESTMOD_JOB_IDS)
@@ -603,6 +637,7 @@ __bpf_kfunc void bpf_testmod_job_sync(void)
 	flush_work(&bpf_testmod_job_slow.work);
 	flush_work(&bpf_testmod_job_sys_slow.work);
 	flush_work(&bpf_testmod_job_worker.work);
+	flush_work(&bpf_testmod_turn_round.work);
 }
 
 /* Take back every job that waits in a queue. */
@@ -615,6 +650,7 @@ __bpf_kfunc void bpf_testmod_job_flush(void)
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_slow);
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_sys_slow);
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_worker);
+	bpf_testmod_job_queue_flush(&bpf_testmod_turn_round);
 }
 
 /* How the last job with @id ended, 0 if it has not ended. */
@@ -653,6 +689,57 @@ __bpf_kfunc int bpf_testmod_job_run_other(u32 id)
 	mutex_unlock(&bpf_testmod_job_mutex);
 	kfree(job);
 	return ret;
+}
+
+/* Open a turn. It starts at the node "open". The edge asks for a task. */
+__bpf_kfunc struct bpf_testmod_turn *bpf_testmod_turn_open(void)
+{
+	WARN_ON_ONCE(!in_task());
+	atomic_inc(&bpf_testmod_turn_live);
+	return &bpf_testmod_turn;
+}
+
+/* Suspend into the queue "round". */
+__bpf_kfunc void bpf_testmod_turn_wait(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_turn_round, frame__coro_suspend, false);
+}
+
+/*
+ * Take a continuation out of the queue "round". The caller is a syscall program. It calls
+ * the continuation where bottom halves are off, as the queue states.
+ */
+__bpf_kfunc struct bpf_testmod_turn_cont *bpf_testmod_turn_next(struct bpf_prog_aux *aux)
+{
+	void *frame = bpf_testmod_job_queue_take(&bpf_testmod_turn_round, aux);
+
+	if (frame)
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+	return frame;
+}
+
+__bpf_kfunc void bpf_testmod_turn_drop(struct bpf_testmod_turn_cont *cont)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_turn_round, cont, true);
+}
+
+/* The end of a turn that a program resumed. The edge needs bottom halves off. */
+__bpf_kfunc void bpf_testmod_turn_done(struct bpf_testmod_turn *turn)
+{
+	bpf_testmod_turn_end(BPF_TESTMOD_TURN_DONE);
+}
+
+__bpf_kfunc void bpf_testmod_turn_abandon(struct bpf_testmod_turn *turn)
+{
+	bpf_testmod_turn_end(BPF_TESTMOD_TURN_ABANDONED);
+}
+
+/* How the last turn ended, or -EBUSY while a turn has not ended. */
+__bpf_kfunc int bpf_testmod_turn_result(void)
+{
+	if (atomic_read(&bpf_testmod_turn_live))
+		return -EBUSY;
+	return atomic_read(&bpf_testmod_turn_last);
 }
 
 __bpf_kfunc_end_defs();
@@ -747,7 +834,7 @@ static struct bpf_struct_ops bpf_testmod_job_struct_ops = {
 	.owner = THIS_MODULE,
 };
 
-/* The graph comes first: no program must get a job before the verifier knows the graph. */
+/* The graphs come first: no program must get a job before the verifier knows its graph. */
 static int bpf_testmod_job_init(void)
 {
 	int ret;
@@ -756,9 +843,17 @@ static int bpf_testmod_job_init(void)
 	ret = bpf_computation_graph_register(&bpf_testmod_job_graph);
 	if (ret)
 		return ret;
-	ret = register_bpf_struct_ops(&bpf_testmod_job_struct_ops, bpf_testmod_job_ops);
-	if (ret)
+	bpf_testmod_turn_graph.owner = THIS_MODULE;
+	ret = bpf_computation_graph_register(&bpf_testmod_turn_graph);
+	if (ret) {
 		bpf_computation_graph_unregister(&bpf_testmod_job_graph);
+		return ret;
+	}
+	ret = register_bpf_struct_ops(&bpf_testmod_job_struct_ops, bpf_testmod_job_ops);
+	if (ret) {
+		bpf_computation_graph_unregister(&bpf_testmod_turn_graph);
+		bpf_computation_graph_unregister(&bpf_testmod_job_graph);
+	}
 	return ret;
 }
 
@@ -766,5 +861,6 @@ static void bpf_testmod_job_exit(void)
 {
 	bpf_testmod_job_hold(false);
 	bpf_testmod_job_flush();
+	bpf_computation_graph_unregister(&bpf_testmod_turn_graph);
 	bpf_computation_graph_unregister(&bpf_testmod_job_graph);
 }

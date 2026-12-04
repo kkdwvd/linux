@@ -245,6 +245,22 @@ struct bpf_testmod_job_slow {
 struct bpf_testmod_job_sys_slow {
 };
 
+/*
+ * A turn: the object of an invocation of the path "testmod_turn", see bpf_testmod_graph.c.
+ * A turn has no state, so the module has one object for all of them.
+ */
+struct bpf_testmod_turn {
+};
+
+#define BPF_TESTMOD_TURN_DONE		0x1
+#define BPF_TESTMOD_TURN_ABANDONED	0x2
+/* Bottom halves were off where the turn ended. */
+#define BPF_TESTMOD_TURN_BH_OFF		0x4
+
+/* The handle of a continuation that bpf_testmod_turn_next() took out of the queue "round". */
+struct bpf_testmod_turn_cont {
+};
+
 struct bpf_testmod_job_ops {
 	/* The kernel starts a job. The member owns it: it ends it, or suspends it. */
 	int (*start)(struct bpf_testmod_job *job);
