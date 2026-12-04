@@ -2210,6 +2210,8 @@ struct bpf_verifier_env {
 	bool bypass_spec_v4;
 	/* a global function is verified for BPF_FUNC_CTX_NO_RCU_LOCK */
 	bool no_rcu_read_lock;
+	/* a global function is verified for BPF_FUNC_CTX_NO_SLEEP */
+	bool no_sleep;
 	bool has_throw;			/* the program has a call of bpf_throw() */
 	/* not 0 while a landing pad looks for a release with no state, see bpf_state_prog() */
 	u8 pad_prog_type;
@@ -3421,6 +3423,7 @@ bool bpf_allow_tail_call_in_subprogs(struct bpf_verifier_env *env);
 bool bpf_verifier_inlines_helper_call(struct bpf_verifier_env *env, s32 imm);
 int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset);
 int bpf_kfunc_btf_offset(struct bpf_verifier_env *env, const struct btf *btf);
+bool bpf_state_no_sleep(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st);
 int bpf_fixup_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			 struct bpf_insn *insn_buf, int insn_idx, int *cnt);
 
