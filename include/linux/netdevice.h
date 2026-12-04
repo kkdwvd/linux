@@ -442,8 +442,13 @@ struct napi_struct {
 	 * NAPI_STATE_SCHED writes it, and nobody else reads it.
 	 * @bpf_poll_frame: The frame of the pending poll, behind its header. It is written
 	 * where the NAPI is scheduled and read where the NAPI is polled.
+	 * @bpf_rx: An extension is the path of the packets that arrive at this NAPI.
+	 * @bpf_held: The node of this NAPI holds packets with suspended frames. The value
+	 * names the attachment of the frames, and 0 means none.
 	 */
 	u32			bpf_poll_gen;
+	u32			bpf_rx;
+	u32			bpf_held;
 	u64			bpf_poll_frame[BPF_NAPI_POLL_WORDS];
 #endif
 };

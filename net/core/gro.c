@@ -6,7 +6,7 @@
 #include <trace/events/net.h>
 #include <linux/skbuff_ref.h>
 
-#define MAX_GRO_SKBS 8
+#include "dev.h"
 
 static DEFINE_SPINLOCK(offload_lock);
 
@@ -275,6 +275,27 @@ int skb_gro_receive_list(struct sk_buff *p, struct sk_buff *skb)
 	return 0;
 }
 
+/* Is an extension on the path of a packet attached, to some device? See net/core/napi_bpf.c. */
+static inline bool rx_ext_attached(void)
+{
+	return RX_EXT && static_branch_unlikely(&rx_ext_key);
+}
+
+/*
+ * Is a frame of the extension that is attached suspended in @skb, which @gro held? The mark
+ * of a packet is valid only if the node has seen a frame of this attachment, see
+ * rx_ext_hold().
+ */
+static inline bool rx_ext_held(const struct gro_node *gro, const struct sk_buff *skb)
+{
+#ifdef CONFIG_BPF_SYSCALL
+	return rx_ext_attached() && NAPI_GRO_CB(skb)->bpf_frame && gro->cached_napi_id &&
+	       gro_napi(gro)->bpf_held == READ_ONCE(rx_ext_gen);
+#else
+	return false;
+#endif
+}
+
 static void gro_complete(struct gro_node *gro, struct sk_buff *skb)
 {
 	struct list_head *head = &net_hotdata.offload_base;
@@ -310,6 +331,9 @@ static void gro_complete(struct gro_node *gro, struct sk_buff *skb)
 	}
 
 out:
+	/* The packet goes on in the continuation that was suspended in the hold. */
+	if (rx_ext_held(gro, skb) && rx_ext_resume(gro, skb))
+		return;
 	gro_normal_one(gro, skb, NAPI_GRO_CB(skb)->count);
 }
 
@@ -587,6 +611,9 @@ found_ptype:
 
 	NAPI_GRO_CB(skb)->age = jiffies;
 	NAPI_GRO_CB(skb)->last = skb;
+	/* The packet is held with no frame. rx_ext_hold() marks one that has a frame. */
+	if (rx_ext_attached())
+		NAPI_GRO_CB(skb)->bpf_frame = 0;
 	if (!skb_is_gso(skb))
 		skb_shinfo(skb)->gso_size = skb_gro_len(skb);
 	list_add(&skb->list, &gro_list->list);
@@ -661,6 +688,15 @@ static gro_result_t gro_skb_finish(struct gro_node *gro, struct sk_buff *skb,
 	return ret;
 }
 
+/*
+ * dev_gro_receive() for the path of a packet, see net/core/napi_bpf.c. This is a function of
+ * its own, so that the kernel's code is the same as in a tree with no extension.
+ */
+enum gro_result rx_ext_gro_receive(struct gro_node *gro, struct sk_buff *skb)
+{
+	return dev_gro_receive(gro, skb);
+}
+
 gro_result_t gro_receive_skb(struct gro_node *gro, struct sk_buff *skb)
 {
 	gro_result_t ret;
@@ -670,7 +706,11 @@ gro_result_t gro_receive_skb(struct gro_node *gro, struct sk_buff *skb)
 
 	skb_gro_reset_offset(skb, 0);
 
-	ret = gro_skb_finish(gro, skb, dev_gro_receive(gro, skb));
+	/* The program of an extension says how the packet goes on, see net/core/napi_bpf.c. */
+	if (rx_ext_attached())
+		ret = rx_ext_arrive(gro, skb);
+	else
+		ret = gro_skb_finish(gro, skb, dev_gro_receive(gro, skb));
 	trace_napi_gro_receive_exit(ret);
 
 	return ret;

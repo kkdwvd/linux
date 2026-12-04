@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The computation graph of the receive side: the poll of a NAPI. net/core/napi_bpf.c has the
- * code.
+ * The computation graphs of the receive side: the poll of a NAPI, and the path of a packet
+ * from the driver to the stack. net/core/napi_bpf.c has the code.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
- * host as well, to check the graph, see scripts/Makefile.computation_graph.
+ * host as well, to check the graphs, see scripts/Makefile.computation_graph.
  */
 #ifndef _NET_CORE_NAPI_GRAPH_H
 #define _NET_CORE_NAPI_GRAPH_H
@@ -115,6 +115,103 @@ static struct bpf_computation_graph napi_graph = {
 	BPF_COMPUTE_ENTRIES(napi_entries),
 };
 
-#define BPF_COMPUTATION_GRAPHS &napi_graph
+/*
+ * The path "rx": one packet from the driver to the stack.
+ *
+ * The kernel calls bpf_rx_ops.arrive() with the packet at "arrived", in the poll of its
+ * NAPI. Every node is in a receive path with bottom halves off, and the packet asks for
+ * that context wherever a program gives it back. What a program may do at each node:
+ *
+ * "arrived": the driver handed the packet to napi_gro_receive(). GRO has not seen it.
+ * - bpf_coro_frame_alloc_skb() gives the frame of the packet's path, in its head.
+ * - bpf_rx_gro() suspends the packet into the queue "gro". The kernel runs GRO once
+ *   arrive() has returned. GRO merges the packet into one that it holds, and then the
+ *   frame is over. Or GRO holds the packet, and its flush resumes the continuation at
+ *   "complete". Or GRO has no use for the packet, and the kernel resumes the continuation
+ *   at "complete" at once.
+ *
+ * "complete": the packet is behind GRO. A flushed packet stands for all that were merged
+ * into it.
+ *
+ * At every node:
+ * - bpf_rx_deliver() ends the invocation and hands the packet to the stack, past GRO: on
+ *   the batch of its NAPI.
+ * - bpf_rx_native() ends the invocation with the kernel's own remainder of the path. For a
+ *   packet at "arrived" that is GRO, with no frame. Elsewhere it is bpf_rx_deliver().
+ *
+ * bpf_rx_native() is the end that a landing pad calls. No end abandons: an extension
+ * cannot drop a packet.
+ */
+
+/* nodes */
+enum {
+	RX_ARRIVED,	/* arrive() gets the packet here */
+	RX_COMPLETE,	/* resumed by GRO */
+};
+
+/* resources */
+enum {
+	RX_RES_PACKET,
+};
+
+/* queues */
+enum {
+	RX_Q_GRO,
+};
+
+/* The packets that the node of a NAPI holds at most: GRO_HASH_BUCKETS * MAX_GRO_SKBS */
+#define RX_GRO_CAP	64
+
+static const char *const rx_nodes[] = {
+	[RX_ARRIVED] = "arrived",
+	[RX_COMPLETE] = "complete",
+};
+
+static const struct bpf_compute_resource rx_res[] = {
+	/*
+	 * The packet, with its device and its memory of a page pool. The keep time is
+	 * nominal: only a queue of the kernel takes a packet, and GRO's flush bounds the
+	 * wait. It is finite so that a program cannot park a packet in a queue of its own.
+	 */
+	[RX_RES_PACKET] = BPF_COMPUTE_RESOURCE("packet", 1000000000ULL,
+					       .ctx = BPF_COMPUTE_CTX_ATOMIC),
+};
+
+static const struct bpf_compute_queue rx_queues[] = {
+	/*
+	 * The node of a NAPI holds one packet for each flow, and the capacity counts for
+	 * each node. A packet of a flow that is held folds into the held one. A node that
+	 * is full flushes its oldest packet early. A packet that the kernel takes back at
+	 * a detach goes the rest of the path natively.
+	 */
+	[RX_Q_GRO] = BPF_COMPUTE_KERNEL_QUEUE("gro", BPF_COMPUTE_CTX_ATOMIC, .cap = RX_GRO_CAP,
+					      .full = BPF_COMPUTE_FOLD,
+					      .drop = BPF_COMPUTE_COMPLETE),
+};
+
+static const struct bpf_compute_edge rx_edges[] = {
+	BPF_COMPUTE_OP("bpf_coro_frame_alloc_skb", RX_ARRIVED, RX_ARRIVED),
+	BPF_COMPUTE_ENQ("bpf_rx_gro", RX_ARRIVED, RX_COMPLETE, RX_Q_GRO),
+	/* The first end from every node is the one that a landing pad calls. */
+	BPF_COMPUTE_END("bpf_rx_native", BPF_COMPUTE_ANY),
+	BPF_COMPUTE_END("bpf_rx_deliver", BPF_COMPUTE_ANY),
+};
+
+static const struct bpf_compute_entry rx_entries[] = {
+	BPF_COMPUTE_ENTRY("bpf_rx_ops", "arrive", RX_ARRIVED, BPF_COMPUTE_CTX_ATOMIC),
+};
+
+static struct bpf_computation_graph rx_graph = {
+	.name = "rx",
+	.obj = "sk_buff",
+	.held = BIT(RX_RES_PACKET),
+	BPF_COMPUTE_NODES(rx_nodes),
+	BPF_COMPUTE_RESOURCES(rx_res),
+	BPF_COMPUTE_QUEUES(rx_queues),
+	BPF_COMPUTE_EDGES(rx_edges),
+	BPF_COMPUTE_ENTRIES(rx_entries),
+};
+
+#define BPF_COMPUTATION_GRAPHS &napi_graph, &rx_graph
 
 #endif /* _NET_CORE_NAPI_GRAPH_H */
