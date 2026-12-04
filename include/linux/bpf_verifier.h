@@ -363,6 +363,16 @@ struct bpf_stack_state {
 	u8 slot_type[BPF_REG_SIZE];
 };
 
+/* The role of a reference in a computation graph, see struct bpf_reference_state. */
+enum bpf_compute_ref {
+	/* The reference does not belong to a computation graph. */
+	BPF_COMPUTE_REF_NONE,
+	/* An invocation of the path. It is at a node of the graph. */
+	BPF_COMPUTE_REF_INVOCATION,
+	/* A continuation that a BPF_COMPUTE_DEQ kfunc took out of a queue of the path. */
+	BPF_COMPUTE_REF_HANDLE,
+};
+
 struct bpf_reference_state {
 	/* Each reference object has a type. Ensure REF_TYPE_PTR is zero to
 	 * default to pointer reference on zero initialization of a state.
@@ -416,6 +426,17 @@ struct bpf_reference_state {
 		 */
 		void *ptr;
 	};
+	/*
+	 * For REF_TYPE_PTR: the role of the reference in the computation graph of a path. See
+	 * "Computation graphs" in verifier.c. same_refs() compares and hashes these bytes as one
+	 * value, so the struct must not have holes.
+	 */
+	struct {
+		u8 kind;	/* an enum bpf_compute_ref */
+		u8 path;	/* the path, see bpf_compute_path() */
+		u8 node;	/* for an invocation: the node that it is at */
+		u8 queue;	/* for a continuation: the queue that it was taken out of */
+	} compute;
 	/*
 	 * Slot-tracked memory owned by the reference, if any. The slots follow
 	 * the bpf_stack_state conventions of the stack. They are freed with
@@ -893,6 +914,13 @@ struct bpf_func_state {
 	 * continuations of two suspend points have two join_keys.
 	 */
 	u32 coro_suspend_site;
+	/*
+	 * In the first frame: the context that the code of the state starts in, as a set of
+	 * BPF_COMPUTE_CTX_*. See "Computation graphs" in verifier.c. The entry of a path sets it
+	 * for a struct_ops member, and the queue sets it for a continuation. A function that is
+	 * verified on its own gets it from the state that calls it.
+	 */
+	u32 compute_ctx;
 	/*
 	 * Of the first frame: the type of program that the code of the state is verified as when
 	 * that is not the program's own, see state_prog_type(). The continuation of a coroutine

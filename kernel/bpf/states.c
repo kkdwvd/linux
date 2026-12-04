@@ -551,6 +551,7 @@ static bool same_refs(const struct bpf_verifier_state *a, const struct bpf_verif
 	for (i = 0; i < a->acquired_refs; i++)
 		if (a->refs[i].type != b->refs[i].type || a->refs[i].id != b->refs[i].id ||
 		    memcmp(&a->refs[i].ptr, &b->refs[i].ptr, sizeof(u64)) ||
+		    memcmp(&a->refs[i].compute, &b->refs[i].compute, sizeof(a->refs[i].compute)) ||
 		    !same_ref_slots(&a->refs[i], &b->refs[i]))
 			return false;
 	return true;
@@ -623,6 +624,8 @@ u64 bpf_hash_join_key(const struct bpf_verifier_env *env, const struct bpf_verif
 		hash = bpf_hash64(&st->parked, sizeof(st->parked), hash);
 	for (i = 0; i < st->acquired_refs; i++) {
 		hash = bpf_hash64(&st->refs[i].ptr, sizeof(u64), hash + st->refs[i].type);
+		/* The role of the reference in a computation graph, see same_refs(). */
+		hash = bpf_hash64(&st->refs[i].compute, sizeof(st->refs[i].compute), hash);
 		/* see same_ref_slots() */
 		hash += (u64)st->refs[i].mem_size << 16;
 		for (j = 0; j < st->refs[i].nr_slots; j++) {
