@@ -18,6 +18,9 @@
  * That queue states that its continuations are code of a syscall program, also for a job
  * that start() suspends into it.
  * The queue has levels, and the test says at which level a job waits.
+ *
+ * A syscall program gets bottom halves off from a region of bpf_local_bh_disable(). There it
+ * pins a job, and it serves the queue of the path "testmod_turn", which states them off.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -42,6 +45,8 @@ char _license[] SEC("license") = "GPL";
 #define JOB_ID_THROW_WORKED	20
 /* start() suspends a job with this id into the queue "worker". */
 #define JOB_ID_WORK	22
+/* A syscall program pins the job with this id. */
+#define JOB_ID_PIN	2
 
 __u32 job_id;
 /* serve() drops the continuations that it takes out, it does not call them. */
@@ -59,6 +64,10 @@ __u64 sent_other;
 bool throw_unchecked;
 /* The level at which the next job waits in the queue "worker". */
 __u32 work_level;
+/* take_turn() leaves its turn in the queue "round". */
+bool leave_turn;
+/* The turns that a continuation ended, and those that the destroy function ended. */
+__u64 turns_done, turns_destroyed;
 /* The jobs that the worker of the module resumed. */
 __u64 worked;
 /* Their ids in the order in which it resumed them, one byte each. */
@@ -445,4 +454,89 @@ int open_job(void *ctx)
 	f[2] = (__u64)job;
 	bpf_testmod_job_work(work_level, f);
 	return 0;
+}
+
+/*
+ * Open a job and pin it for a while. The two pin edges need bottom halves off. A syscall
+ * program runs in a task, so it pins the job inside a region of bpf_local_bh_disable().
+ * Returns 1 if the module has no job with this id.
+ */
+SEC("syscall")
+int pin_job(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(JOB_ID_PIN);
+
+	if (!job)
+		return 1;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The kernel takes the turn back. */
+static __noinline __used void turn_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	turns_destroyed++;
+	bpf_testmod_turn_abandon((struct bpf_testmod_turn *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/*
+ * A program called the continuation, with bottom halves off as the queue "round" states.
+ * The end of the turn needs them off.
+ */
+static __noinline __used void turn_round(void *frame)
+{
+	__u64 *f = frame;
+
+	turns_done++;
+	bpf_testmod_turn_done((struct bpf_testmod_turn *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/*
+ * Open a turn of the path "testmod_turn", suspend it into the queue "round" and serve the
+ * queue. The program takes the continuation out and calls it inside a region of
+ * bpf_local_bh_disable(). Returns the number of turns that it resumed, which is 0 if the
+ * test asks it to leave the turn in the queue.
+ */
+SEC("syscall")
+int take_turn(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+	struct bpf_testmod_turn_cont *cont;
+	int n = 0;
+	__u64 *f;
+
+	f = bpf_coro_frame_alloc(JOB_FRAME_SIZE, NULL);
+	if (!f) {
+		bpf_testmod_turn_abandon(turn);
+		return -1;
+	}
+	f[0] = (__u64)turn_round;
+	f[1] = (__u64)turn_destroy;
+	f[2] = (__u64)turn;
+	bpf_testmod_turn_wait(f);
+	if (leave_turn)
+		return 0;
+	bpf_local_bh_disable();
+	cont = bpf_testmod_turn_next();
+	if (cont) {
+		((void (*)(void *))((void **)cont)[0])(cont);
+		n++;
+	}
+	bpf_local_bh_enable();
+	return n;
+}
+
+/* How the last turn ended, or -EBUSY while a turn waits. */
+SEC("syscall")
+int turn_result(void *ctx)
+{
+	return bpf_testmod_turn_result();
 }

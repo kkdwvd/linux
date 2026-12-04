@@ -1531,3 +1531,455 @@ int BPF_PROG(queue_no_type_sys, struct bpf_testmod_job *job)
 	return 0;
 }
 CASE(case_queue_no_type_sys, START(queue_no_type_sys));
+
+/*
+ * Regions with bottom halves off, see bpf_local_bh_disable(). A graph states context
+ * conditions and adds no context. Inside a region the code of a syscall program has bh_off
+ * as well as task. So it can take an edge that needs bh_off there, and it can call a
+ * continuation of a queue that states bh_off there.
+ */
+
+/* A syscall program opens a job and pins it inside a region. */
+SEC("syscall")
+int ok_region_pin(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The outer one of two regions keeps the context. */
+SEC("syscall")
+int ok_region_pin_outer(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* A static function is in the region of its caller. */
+static __noinline void pin_and_unpin(struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+}
+
+SEC("syscall")
+int ok_region_pin_callee(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	pin_and_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The kernel unwinds the program in the region. The pad leaves the region and ends the job. */
+SEC("syscall")
+int ok_region_throw(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+	if (counter)
+		bpf_throw(0);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/*
+ * The kernel cannot unwind the program while the job is pinned. A landing pad leaves the
+ * region first and ends the job then, where the program has no bottom halves off, and the pin
+ * needs them off for as long as the job has it.
+ */
+SEC("syscall")
+int region_pin_throw(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	if (counter)
+		bpf_throw(0);
+	bpf_testmod_job_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* A syscall program runs in a task. Outside a region nothing gives it bh_off. */
+SEC("syscall")
+int pin_no_region(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/*
+ * The pin needs bottom halves off for as long as the job has it, not only where the program
+ * takes it. So the region does not end with a pinned job: the program would hold the pin
+ * behind it, here across a sleep.
+ */
+SEC("syscall")
+int pin_outlives_region(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+	char buf[8];
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_local_bh_enable();
+	bpf_copy_from_user(buf, sizeof(buf), NULL);
+	bpf_local_bh_disable();
+	bpf_testmod_job_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* .. and here until the job ends, with an edge that needs no bottom halves off. */
+SEC("syscall")
+int pin_outlives_region_end(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The job ends in the region, pinned. */
+SEC("syscall")
+int ok_region_pin_ends(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_abandon(job);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+/* A section with preemption off is no region with bottom halves off. */
+SEC("syscall")
+int pin_preempt_off(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_preempt_disable();
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+	bpf_preempt_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* A pinned job must not wait: no suspension edge leaves "pinned". */
+SEC("syscall")
+int region_suspend_pinned(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	SUSPEND(job, bpf_testmod_job_send, resume_abandon, destroy);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+/*
+ * Syscall programs have the two kfuncs. A member of the struct_ops does not: its entry says
+ * that it runs in a task, which does not say that IRQs are on there.
+ */
+SEC("struct_ops/start")
+int BPF_PROG(member_region, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	bpf_local_bh_disable();
+	bpf_testmod_job_pin(job);
+	bpf_testmod_job_unpin(job);
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+CASE(case_member_region, START(member_region));
+
+/*
+ * The continuation of the queue "sys" is code of a syscall program, also in a frame of the
+ * member. So it has a region.
+ */
+static __noinline __used void sent_region(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_local_bh_disable();
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_local_bh_enable();
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(ok_member_cont_region, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_send, sent_region, destroy);
+	return 0;
+}
+CASE(case_ok_member_cont_region, START(ok_member_cont_region));
+
+/*
+ * The program suspends a job inside a region and leaves the region before it returns. The
+ * region belongs to the code that opened it: nothing of it waits in the queue with the frame.
+ */
+SEC("syscall")
+int ok_region_suspends(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	SUSPEND(job, bpf_testmod_job_send, resume_abandon, destroy);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+/*
+ * What a coroutine compiles to that suspends inside a region. The code before the
+ * suspension returns in the region, and the continuation leaves a region that it is not in.
+ * Each of the two is refused.
+ */
+static __noinline __used void resume_leaves_region(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_local_bh_enable();
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("syscall")
+int region_suspended(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	SUSPEND(job, bpf_testmod_job_send, resume_leaves_region, destroy);
+	return 0;
+}
+
+SEC("syscall")
+int region_suspended_returns(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	SUSPEND(job, bpf_testmod_job_send, resume_abandon, destroy);
+	return 0;
+}
+
+SEC("syscall")
+int region_suspended_cont(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_local_bh_disable();
+	SUSPEND(job, bpf_testmod_job_send, resume_leaves_region, destroy);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+/*
+ * The path "testmod_turn". Its queue "round" states bh_off: a continuation runs with bottom
+ * halves off, and it ends the turn with an edge that needs that.
+ */
+static __noinline __used void turn_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_turn_abandon((struct bpf_testmod_turn *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+static __noinline __used void turn_round(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_turn_done((struct bpf_testmod_turn *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/* Open a turn and suspend it into the queue "round", with the continuation @resume. */
+#define TURN_WAIT(resume)						\
+	({								\
+		struct bpf_testmod_turn *__t = bpf_testmod_turn_open();	\
+		__u64 *__f = bpf_coro_frame_alloc(24, NULL);		\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)turn_destroy;			\
+			__f[2] = (__u64)__t;				\
+			bpf_testmod_turn_wait(__f);			\
+		} else {						\
+			bpf_testmod_turn_abandon(__t);			\
+		}							\
+	})
+
+/* A syscall program takes a continuation out of the queue and calls it inside a region. */
+SEC("syscall")
+int ok_round_in_region(void *ctx)
+{
+	struct bpf_testmod_turn_cont *cont;
+
+	TURN_WAIT(turn_round);
+	bpf_local_bh_disable();
+	cont = bpf_testmod_turn_next();
+	if (cont)
+		coro_resume(cont);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+/* Outside a region the program is in a task. A read section of RCU does not change that. */
+SEC("syscall")
+int round_no_region(void *ctx)
+{
+	struct bpf_testmod_turn_cont *cont;
+
+	TURN_WAIT(turn_round);
+	cont = bpf_testmod_turn_next();
+	if (!cont)
+		return 0;
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/* The program takes the continuation out inside a region and calls it behind the region. */
+SEC("syscall")
+int round_region_left(void *ctx)
+{
+	struct bpf_testmod_turn_cont *cont;
+
+	TURN_WAIT(turn_round);
+	bpf_local_bh_disable();
+	cont = bpf_testmod_turn_next();
+	bpf_local_bh_enable();
+	if (!cont)
+		return 0;
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/* The continuation has a region of its own, inside the one of the program that calls it. */
+static __noinline __used void turn_round_region(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_local_bh_disable();
+	bpf_testmod_turn_done((struct bpf_testmod_turn *)f[2]);
+	bpf_local_bh_enable();
+	bpf_coro_frame_free(frame);
+}
+
+SEC("syscall")
+int ok_round_cont_region(void *ctx)
+{
+	TURN_WAIT(turn_round_region);
+	return 0;
+}
+
+/*
+ * The continuation has bh_off from its queue, and is in no region of its own. So it cannot
+ * leave the region of the program that calls it, also not on some paths only.
+ */
+static __noinline __used void turn_round_leaves(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_turn_done((struct bpf_testmod_turn *)f[2]);
+	bpf_coro_frame_free(frame);
+	if (counter)
+		bpf_local_bh_enable();
+}
+
+SEC("syscall")
+int round_cont_leaves_region(void *ctx)
+{
+	TURN_WAIT(turn_round_leaves);
+	return 0;
+}
+
+/* The continuation leaves a region of its own on some paths only. */
+static __noinline __used void turn_round_region_kept(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_local_bh_disable();
+	bpf_testmod_turn_done((struct bpf_testmod_turn *)f[2]);
+	bpf_coro_frame_free(frame);
+	if (counter)
+		bpf_local_bh_enable();
+}
+
+SEC("syscall")
+int round_cont_region_kept(void *ctx)
+{
+	TURN_WAIT(turn_round_region_kept);
+	return 0;
+}
