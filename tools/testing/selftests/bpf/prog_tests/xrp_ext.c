@@ -471,6 +471,71 @@ out:
 		close(bss_fd);
 }
 
+/*
+ * A program suspends a frame into the first read when its last reference is gone. The
+ * callback of a bpf_wq does that: it runs with no reference to its program. The driver
+ * cannot keep that frame until a read completes, and it must not free it either: only the
+ * destroy function gives back what the frame holds. The driver runs it, and the program is
+ * not freed before.
+ */
+static void test_going(int fd)
+{
+	struct xrp_ext *skel = setup(fd);
+	int bss_fd = -1, go_fd = -1, works_fd = -1, zero = 0, c = 5, i;
+	struct xrp_ext__bss bss = {};
+	__u64 one = 1;
+	__u32 id, next;
+
+	if (!skel)
+		return;
+	bss_fd = dup(bpf_map__fd(skel->maps.bss));
+	go_fd = dup(bpf_map__fd(skel->maps.go));
+	works_fd = dup(bpf_map__fd(skel->maps.works));
+	id = prog_id(skel->progs.start_wq);
+	if (!ASSERT_GE(bss_fd, 0, "bss_fd") || !ASSERT_GE(go_fd, 0, "go_fd") ||
+	    !ASSERT_GE(works_fd, 0, "works_fd") || !id ||
+	    !ASSERT_OK(write_chain(fd, c, 3), "write") || !ASSERT_OK(fsync(fd), "fsync")) {
+		xrp_ext__destroy(skel);
+		goto out;
+	}
+	skel->bss->start_id = c;
+	skel->bss->start_addr = offset_of(c, 1);
+	if (!ASSERT_OK(run_syscall(skel->progs.start_wq), "start_wq")) {
+		xrp_ext__destroy(skel);
+		goto out;
+	}
+	for (i = 0; i < 2000 && !READ_ONCE(skel->bss->wq_holds); i++)
+		usleep(1000);
+	if (!ASSERT_EQ(skel->bss->wq_holds, 1, "the callback has its frame")) {
+		xrp_ext__destroy(skel);
+		goto out;
+	}
+	/* The reference of the bpf_wq goes, and then all the others. */
+	ASSERT_OK(bpf_map_delete_elem(works_fd, &zero), "delete the bpf_wq");
+	xrp_ext__destroy(skel);
+	usleep(300000);
+	ASSERT_OK(bpf_prog_get_next_id(id - 1, &next), "get_next_id");
+	ASSERT_EQ(next, id, "the program waits for its callback");
+	if (ASSERT_OK(bpf_map_lookup_elem(bss_fd, &zero, &bss), "bss")) {
+		ASSERT_EQ(bss.wq_done, 0, "the callback has the frame");
+		ASSERT_EQ(bss.chain_ends[c], 0, "ended under the callback");
+	}
+	ASSERT_OK(bpf_map_update_elem(go_fd, &zero, &one, 0), "go");
+	if (released(id) && ASSERT_OK(bpf_map_lookup_elem(bss_fd, &zero, &bss), "bss")) {
+		ASSERT_EQ(bss.wq_done, 1, "the callback suspended the frame");
+		ASSERT_EQ(bss.chain_end[c], END_DESTROYED, "the destroy function ran");
+		ASSERT_EQ(bss.chain_ends[c], 1, "ended once");
+		ASSERT_EQ(bss.chain_hops[c], 0, "hops");
+	}
+out:
+	if (bss_fd >= 0)
+		close(bss_fd);
+	if (go_fd >= 0)
+		close(go_fd);
+	if (works_fd >= 0)
+		close(works_fd);
+}
+
 void test_xrp_ext(void)
 {
 	struct xrp_ext *skel;
@@ -510,5 +575,7 @@ void test_xrp_ext(void)
 	SUBTEST(reset, fd, skel);
 	if (test__start_subtest("closed"))
 		test_closed(fd);
+	if (test__start_subtest("going"))
+		test_going(fd);
 	close(fd);
 }
