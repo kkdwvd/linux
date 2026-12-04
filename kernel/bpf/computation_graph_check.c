@@ -27,9 +27,10 @@
  *
  * 3. Leases. An invocation can only be suspended at a node where everything it holds may
  *    wait (keep > 0). If the lease there is finite, the queue needs a capacity, so that the
- *    number of invocations that become due together is bounded. A program can only park an
- *    invocation with an unlimited lease, because the kernel cannot take it back from a
- *    data structure of the program.
+ *    number of invocations that become due together is bounded. The capacity counts for
+ *    each instance of a queue, and for each object if the queue folds. A program can only
+ *    park an invocation with an unlimited lease, because the kernel cannot take it back
+ *    from a data structure of the program.
  *
  * 4. Some properties describe one invocation (BPF_COMPUTE_CTX_INVOCATION): the CPU and the
  *    address space that it entered with, and that the call which brought it in still
