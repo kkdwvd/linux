@@ -5187,10 +5187,10 @@ int dev_weight_tx_bias __read_mostly = 1;  /* bias for output_queue quota */
 
 #ifdef CONFIG_BPF_SYSCALL
 /*
- * __napi_poll() has more to do than the kernel's own: a NAPI is bound to a BPF kthread.
- * Counted.
+ * __napi_poll() has more to do than the kernel's own: a NAPI is bound to a BPF kthread, or
+ * an extension is attached, see net/core/napi_bpf.c. Counted, once for either.
  */
-static DEFINE_STATIC_KEY_FALSE(napi_poll_hook_key);
+DEFINE_STATIC_KEY_FALSE(napi_poll_hook_key);
 
 static inline bool napi_poll_hooked(void)
 {
@@ -5240,7 +5240,7 @@ static void napi_bpf_bound_dec(void)
  * NAPI is not bound, or its thread no longer owns its scheduling, or the
  * schedule comes from inside a poll that the thread must not run beside.
  */
-static bool napi_bpf_schedule(struct napi_struct *napi)
+bool napi_bpf_schedule(struct napi_struct *napi)
 {
 	unsigned long new, val = READ_ONCE(napi->state);
 	struct task_struct *thread;
@@ -5302,12 +5302,20 @@ static inline void napi_poll_begin(struct napi_struct *napi)
 static inline void napi_poll_end(void)
 {
 }
-
-static bool napi_bpf_schedule(struct napi_struct *napi)
-{
-	return false;
-}
 #endif
+
+/* Queue @napi for softirq on this CPU. Called with irq disabled */
+static inline void __napi_schedule_local(struct softnet_data *sd, struct napi_struct *napi)
+{
+	DEBUG_NET_WARN_ON_ONCE(!list_empty(&napi->poll_list));
+	list_add_tail(&napi->poll_list, &sd->poll_list);
+	WRITE_ONCE(napi->list_owner, smp_processor_id());
+	/* If not called from net_rx_action()
+	 * we have to raise NET_RX_SOFTIRQ.
+	 */
+	if (!sd->in_net_rx_action)
+		raise_softirq_irqoff(NET_RX_SOFTIRQ);
+}
 
 /* Called with irq disabled */
 static inline void ____napi_schedule(struct softnet_data *sd,
@@ -5346,15 +5354,26 @@ static inline void ____napi_schedule(struct softnet_data *sd,
 	}
 
 use_local_napi:
-	DEBUG_NET_WARN_ON_ONCE(!list_empty(&napi->poll_list));
-	list_add_tail(&napi->poll_list, &sd->poll_list);
-	WRITE_ONCE(napi->list_owner, smp_processor_id());
-	/* If not called from net_rx_action()
-	 * we have to raise NET_RX_SOFTIRQ.
-	 */
-	if (!sd->in_net_rx_action)
-		raise_softirq_irqoff(NET_RX_SOFTIRQ);
+	__napi_schedule_local(sd, napi);
 }
+
+#ifdef CONFIG_BPF_SYSCALL
+/*
+ * The two placements that an extension can ask for besides the thread of the NAPI, see
+ * net/core/napi_bpf.c: softirq on this CPU whatever the NAPI is bound to, and the kernel's
+ * own choice. Called with irq disabled.
+ */
+void napi_schedule_local(struct napi_struct *napi)
+{
+	lockdep_assert_irqs_disabled();
+	__napi_schedule_local(this_cpu_ptr(&softnet_data), napi);
+}
+
+void napi_schedule_native(struct napi_struct *napi)
+{
+	____napi_schedule(this_cpu_ptr(&softnet_data), napi);
+}
+#endif
 
 #ifdef CONFIG_RPS
 
@@ -5638,6 +5657,18 @@ static void trigger_rx_softirq(void *data)
 }
 
 /*
+ * __napi_schedule_irqoff() for the NAPI of a backlog. It belongs to no device, so no
+ * extension gets its polls, and the code is the same as in a tree with no extension.
+ */
+static inline void backlog_schedule_irqoff(struct napi_struct *n)
+{
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		__napi_schedule(n);
+	else
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
+}
+
+/*
  * After we queued a packet into sd->input_pkt_queue,
  * we need to make sure this queue is serviced soon.
  *
@@ -5654,7 +5685,7 @@ static void napi_schedule_rps(struct softnet_data *sd)
 #ifdef CONFIG_RPS
 	if (sd != mysd) {
 		if (use_backlog_threads()) {
-			__napi_schedule_irqoff(&sd->backlog);
+			backlog_schedule_irqoff(&sd->backlog);
 			return;
 		}
 
@@ -5669,7 +5700,7 @@ static void napi_schedule_rps(struct softnet_data *sd)
 		return;
 	}
 #endif /* CONFIG_RPS */
-	__napi_schedule_irqoff(&mysd->backlog);
+	backlog_schedule_irqoff(&mysd->backlog);
 }
 
 void kick_defer_list_purge(unsigned int cpu)
@@ -5681,7 +5712,7 @@ void kick_defer_list_purge(unsigned int cpu)
 		backlog_lock_irq_save(sd, &flags);
 
 		if (!__test_and_set_bit(NAPI_STATE_SCHED, &sd->backlog.state))
-			__napi_schedule_irqoff(&sd->backlog);
+			backlog_schedule_irqoff(&sd->backlog);
 
 		backlog_unlock_irq_restore(sd, flags);
 
@@ -7085,6 +7116,17 @@ static int process_backlog(struct napi_struct *napi, int quota)
 	return work;
 }
 
+/*
+ * A NAPI is scheduled while an extension is attached. If @n has the extension, its program
+ * says where the poll waits, see net/core/napi_bpf.c. Interrupts are off. This is a function
+ * of its own, so that the kernel's code is the same as in a tree with no extension.
+ */
+static noinline void napi_ext_schedule(struct napi_struct *n)
+{
+	if (!napi_ext_enter(n, BPF_NAPI_SCHEDULE))
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
+}
+
 /**
  * __napi_schedule - schedule for receive
  * @n: entry to schedule
@@ -7097,7 +7139,10 @@ void __napi_schedule(struct napi_struct *n)
 	unsigned long flags;
 
 	local_irq_save(flags);
-	____napi_schedule(this_cpu_ptr(&softnet_data), n);
+	if (napi_ext_attached())
+		napi_ext_schedule(n);
+	else
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
 	local_irq_restore(flags);
 }
 EXPORT_SYMBOL(__napi_schedule);
@@ -7146,10 +7191,12 @@ EXPORT_SYMBOL(napi_schedule_prep);
  */
 void __napi_schedule_irqoff(struct napi_struct *n)
 {
-	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
-		____napi_schedule(this_cpu_ptr(&softnet_data), n);
-	else
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
 		__napi_schedule(n);
+	else if (napi_ext_attached())
+		napi_ext_schedule(n);
+	else
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
 }
 EXPORT_SYMBOL(__napi_schedule_irqoff);
 
@@ -7610,6 +7657,20 @@ static int napi_threaded_poll_once(struct napi_struct *napi, bool busy_poll,
  * interrupts disabled.
  */
 
+/*
+ * The kernel has taken a NAPI that was scheduled for its thread, and passes it on to
+ * softirq. The poll was pending natively, so the invocation of an extension is over, and
+ * no extension is asked again.
+ */
+static void napi_bpf_to_softirq(struct napi_struct *napi)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	____napi_schedule(this_cpu_ptr(&softnet_data), napi);
+	local_irq_restore(flags);
+}
+
 /* Take the scheduling of @napi away from its BPF thread by clearing @bits:
  * NAPI_STATE_THREADED, and NAPI_STATE_BPF with it to unbind. A NAPI scheduled
  * for the thread goes to softirq: from here, or, while a poller is in the
@@ -7637,7 +7698,7 @@ static bool napi_bpf_revoke(struct napi_struct *napi, unsigned long bits)
 	/* NAPI_STATE_SCHED is still set and now ours to pass on. */
 	if ((val & (NAPIF_STATE_SCHED_THREADED | NAPIF_STATE_BPF_POLLING)) ==
 	    NAPIF_STATE_SCHED_THREADED)
-		__napi_schedule(napi);
+		napi_bpf_to_softirq(napi);
 	return true;
 }
 
@@ -7732,7 +7793,7 @@ static bool napi_bpf_release(struct napi_struct *napi)
 	if (!(val & NAPIF_STATE_SCHED_THREADED))
 		return false;
 	if (!(val & NAPIF_STATE_THREADED)) {
-		__napi_schedule(napi);
+		napi_bpf_to_softirq(napi);
 		return false;
 	}
 
@@ -8427,6 +8488,7 @@ void netif_napi_add_weight_locked(struct net_device *dev,
 				weight);
 	napi->weight = weight;
 	napi->dev = dev;
+	napi_ext_add(napi);
 #ifdef CONFIG_NETPOLL
 	napi->poll_owner = -1;
 #endif
@@ -8578,9 +8640,9 @@ void __netif_napi_del_locked(struct napi_struct *napi)
 EXPORT_SYMBOL(__netif_napi_del_locked);
 
 /*
- * @hooked: a NAPI is bound to a BPF kthread, and the poll has more to do than the kernel's
- * own, see napi_poll_hook_key. Compiled once for each, so that the kernel's own is as it is
- * with none of this in the tree.
+ * @hooked: a NAPI is bound to a BPF kthread or an extension is attached, and the poll has
+ * more to do than the kernel's own, see napi_poll_hook_key. Compiled once for each, so that
+ * the kernel's own is as it is with none of this in the tree.
  */
 static __always_inline int ____napi_poll(struct napi_struct *n, bool *repoll, const bool hooked)
 {
@@ -8596,12 +8658,20 @@ static __always_inline int ____napi_poll(struct napi_struct *n, bool *repoll, co
 	 */
 	work = 0;
 	if (napi_is_scheduled(n)) {
-		if (hooked)
+		/*
+		 * A poll that is pending with a frame of an extension goes on in its
+		 * continuation. The kernel calls the driver unless the continuation did.
+		 */
+		if (hooked) {
 			napi_poll_begin(n);
-		work = n->poll(n, weight);
-		trace_napi_poll(n, work, weight);
+			work = napi_ext_has_poll(n) ? napi_ext_poll(n) : -1;
+		}
+		if (!hooked || work < 0) {
+			work = n->poll(n, weight);
+			trace_napi_poll(n, work, weight);
 
-		xdp_do_check_flushed(n);
+			xdp_do_check_flushed(n);
+		}
 		if (hooked)
 			napi_poll_end();
 	}
@@ -8646,6 +8716,20 @@ static __always_inline int ____napi_poll(struct napi_struct *n, bool *repoll, co
 		pr_warn_once("%s: Budget exhausted after napi rescheduled\n",
 			     n->dev ? n->dev->name : "backlog");
 		return work;
+	}
+
+	/*
+	 * The kernel owes the NAPI its next poll, which is a new invocation for an extension.
+	 * A busy poll of a thread holds the NAPI itself, and enters nothing.
+	 */
+	if (hooked && napi_ext_attached() && !test_bit(NAPI_STATE_IN_BUSY_POLL, &n->state)) {
+		int entered = napi_ext_enter(n, BPF_NAPI_REPOLL);
+
+		if (entered) {
+			if (entered == NAPI_EXT_REPOLLS)
+				*repoll = true;
+			return work;
+		}
 	}
 
 	*repoll = true;
