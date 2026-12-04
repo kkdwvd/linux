@@ -938,3 +938,311 @@ int ok_pad_sleeps(void *ctx)
 	bpf_iter_kmem_cache_destroy(&it);
 	return 0;
 }
+
+/*
+ * Queues that are served where code may sleep, see BPF_COMPUTE_Q_SLEEPS. The module resumes
+ * the queue "nap", and the continuation sleeps and hands the job to the queue "slow". A
+ * sleepable member takes it out and calls it outside a read section of RCU, and that
+ * continuation sleeps too. The member that suspends is not sleepable.
+ */
+#define coro_destroy(coro)	((void (*)(void *))((void **)(coro))[1])(coro)
+
+static __noinline __used void ok_slow(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_job_wait((struct bpf_testmod_job *)f[2]);
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+static __noinline __used void ok_napped(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_job_wait((struct bpf_testmod_job *)f[2]);
+	f[0] = (__u64)ok_slow;
+	bpf_testmod_job_hand_slow(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(ok_sleeps, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_rest, ok_napped, destroy);
+	return 0;
+}
+
+SEC("struct_ops.s/serve")
+void BPF_PROG(ok_slow_serve)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (cont)
+		coro_resume(cont);
+}
+CASE(case_ok_sleeps, START(ok_sleeps), SERVE(ok_slow_serve));
+
+/* The member drops the continuation, or calls its destroy function in a read section of RCU. */
+SEC("struct_ops.s/serve")
+void BPF_PROG(ok_slow_drop)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (!cont)
+		return;
+	if (counter) {
+		bpf_testmod_job_slow_drop(cont);
+		return;
+	}
+	bpf_rcu_read_lock();
+	coro_destroy(cont);
+	bpf_rcu_read_unlock();
+}
+CASE(case_ok_slow_drop, START(ok_sleeps), SERVE(ok_slow_drop));
+
+/* A syscall program serves the queue "sys_slow". Its continuation is code of that type. */
+static __noinline __used void ok_sent_slow(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_job_wait((struct bpf_testmod_job *)f[2]);
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(ok_send_slow, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_send_slow, ok_sent_slow, destroy);
+	return 0;
+}
+CASE(case_ok_send_slow, START(ok_send_slow));
+
+SEC("syscall")
+int ok_sys_slow_resumes(void *ctx)
+{
+	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
+
+	if (cont)
+		coro_resume(cont);
+	return 0;
+}
+
+/* The queue "sys" is served in a task, but it does not say that its continuations sleep. */
+static __noinline __used void sent_sleeps(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_job_wait((struct bpf_testmod_job *)f[2]);
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(cont_sleeps, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_send, sent_sleeps, destroy);
+	return 0;
+}
+CASE(case_cont_sleeps, START(cont_sleeps));
+
+/* The destroy function does not sleep, also in a queue whose continuations do. */
+static __noinline __used void destroy_waits(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_job_wait((struct bpf_testmod_job *)f[2]);
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(destroy_sleeps, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_rest, ok_napped, destroy_waits);
+	return 0;
+}
+CASE(case_destroy_sleeps, START(destroy_sleeps));
+
+/* The continuation may sleep, and the member calls it in a read section of RCU. */
+SEC("struct_ops.s/serve")
+void BPF_PROG(slow_in_rcu)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (!cont)
+		return;
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+}
+CASE(case_slow_in_rcu, START(ok_sleeps), SERVE(slow_in_rcu));
+
+/* A syscall program calls it in a region with bottom halves disabled. */
+SEC("syscall")
+int sys_slow_bh_off(void *ctx)
+{
+	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
+
+	if (!cont)
+		return 0;
+	bpf_local_bh_disable();
+	coro_resume(cont);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+/* The member is not sleepable. */
+SEC("struct_ops/serve")
+void BPF_PROG(slow_not_sleepable)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (cont)
+		coro_resume(cont);
+}
+CASE(case_slow_not_sleepable, START(ok_sleeps), SERVE(slow_not_sleepable));
+
+/* The destroy function was verified as code in a read section of RCU, and is called so. */
+SEC("struct_ops.s/serve")
+void BPF_PROG(slow_destroy_no_rcu)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (cont)
+		coro_destroy(cont);
+}
+CASE(case_slow_destroy_no_rcu, START(ok_sleeps), SERVE(slow_destroy_no_rcu));
+
+/*
+ * A program does not sleep with a continuation in its hands, whatever its queue. The kernel
+ * cannot take the job back from the program.
+ */
+SEC("struct_ops.s/serve")
+void BPF_PROG(handle_sleeps)
+{
+	struct bpf_testmod_job_cont *cont = bpf_testmod_job_next();
+
+	if (!cont)
+		return;
+	bpf_testmod_job_sync();
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+}
+CASE(case_handle_sleeps, START(ok_path), SERVE(handle_sleeps));
+
+/* The call of a continuation that sleeps is a sleep with the other one. */
+SEC("struct_ops.s/serve")
+void BPF_PROG(slow_two_handles)
+{
+	struct bpf_testmod_job_slow *a, *b;
+
+	a = bpf_testmod_job_slow_next();
+	if (!a)
+		return;
+	b = bpf_testmod_job_slow_next();
+	if (!b) {
+		coro_resume(a);
+		return;
+	}
+	coro_resume(a);
+	coro_resume(b);
+}
+CASE(case_slow_two_handles, START(ok_sleeps), SERVE(slow_two_handles));
+
+/* The program drops the other one first. */
+SEC("struct_ops.s/serve")
+void BPF_PROG(ok_slow_two)
+{
+	struct bpf_testmod_job_slow *a, *b;
+
+	a = bpf_testmod_job_slow_next();
+	if (!a)
+		return;
+	b = bpf_testmod_job_slow_next();
+	if (b)
+		bpf_testmod_job_slow_drop(b);
+	coro_resume(a);
+}
+CASE(case_ok_slow_two, START(ok_sleeps), SERVE(ok_slow_two));
+
+/* A helper that may sleep. */
+SEC("syscall")
+int sys_handle_helper_sleeps(void *ctx)
+{
+	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
+	char c;
+
+	if (!cont)
+		return 0;
+	bpf_copy_from_user(&c, sizeof(c), NULL);
+	coro_resume(cont);
+	return 0;
+}
+
+/* A global function that may sleep. */
+__noinline int global_sleeps(void)
+{
+	bpf_testmod_job_sync();
+	return 0;
+}
+
+SEC("struct_ops.s/serve")
+void BPF_PROG(handle_global_sleeps)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (!cont)
+		return;
+	global_sleeps();
+	coro_resume(cont);
+}
+CASE(case_handle_global_sleeps, START(ok_sleeps), SERVE(handle_global_sleeps));
+
+/*
+ * A global function that does not sleep. It is verified for a caller that holds a
+ * continuation, as sleepable code that cannot sleep.
+ */
+__noinline int global_counts(void)
+{
+	counter++;
+	return 0;
+}
+
+SEC("struct_ops.s/serve")
+void BPF_PROG(ok_handle_global)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (!cont)
+		return;
+	global_counts();
+	coro_resume(cont);
+}
+CASE(case_ok_handle_global, START(ok_sleeps), SERVE(ok_handle_global));
+
+/*
+ * The landing pad may drop the continuation after it has destroyed the iterator, which
+ * sleeps. So the program is refused.
+ */
+SEC("syscall")
+int sys_handle_pad_sleeps(void *ctx)
+{
+	struct bpf_testmod_job_sys_slow *cont;
+	struct bpf_iter_kmem_cache it;
+
+	bpf_iter_kmem_cache_new(&it);
+	cont = bpf_testmod_job_sys_slow_next();
+	if (cont) {
+		if (counter)
+			bpf_throw(0);
+		bpf_testmod_job_sys_slow_drop(cont);
+	}
+	bpf_iter_kmem_cache_destroy(&it);
+	return 0;
+}
