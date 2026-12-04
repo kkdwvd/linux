@@ -51,6 +51,8 @@ The test module of the BPF selftests has a small path, in
 	/* The room of each queue of the module. A job that finds a queue full is taken back. */
 	#define JOB_Q_CAP	16
 	#define JOB_Q_POLICY	.cap = JOB_Q_CAP, .full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_ABANDON
+	/* The levels of the queue "worker". */
+	#define JOB_Q_LEVELS	2
 
 	static const struct bpf_compute_resource bpf_testmod_job_res[] = {
 		[JOB_BUF] = BPF_COMPUTE_RESOURCE("buf", BPF_COMPUTE_KEEP_INF),
@@ -65,6 +67,9 @@ The test module of the BPF selftests has a small path, in
 		[JOB_Q_SYS] = BPF_COMPUTE_PROG_QUEUE("sys", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
 						     "bpf_testmod_job_sys", JOB_Q_POLICY),
 		[JOB_Q_KEPT] = BPF_COMPUTE_CUSTOM_QUEUE("kept", BPF_PROG_TYPE_SYSCALL),
+		[JOB_Q_WORKER] = BPF_COMPUTE_KERNEL_QUEUE("worker", BPF_COMPUTE_CTX_TASK,
+							  .type = BPF_PROG_TYPE_SYSCALL,
+							  .levels = JOB_Q_LEVELS, JOB_Q_POLICY),
 	};
 
 	static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
@@ -87,6 +92,10 @@ The test module of the BPF selftests has a small path, in
 		BPF_COMPUTE_END("bpf_testmod_job_done", JOB_KEPT, .ctx = BPF_COMPUTE_CTX_TASK),
 		BPF_COMPUTE_END("bpf_testmod_job_abandon", BPF_COMPUTE_ANY,
 				.flags = BPF_COMPUTE_E_ABANDON),
+		BPF_COMPUTE_OPEN("bpf_testmod_job_open", JOB_READY, .acq = BIT(JOB_BUF),
+				 .ctx = BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_ENQ("bpf_testmod_job_work", JOB_READY, JOB_WORKED, JOB_Q_WORKER),
+		BPF_COMPUTE_END("bpf_testmod_job_done", JOB_WORKED, .ctx = BPF_COMPUTE_CTX_TASK),
 	};
 
 	static const struct bpf_compute_entry bpf_testmod_job_entries[] = {
@@ -116,6 +125,18 @@ Its continuation is then code of a syscall program. The park edge lets that
 code park the job in a queue of its own: it calls ``bpf_coro_park_syscall()``
 and stores the pointer in a map with ``bpf_kptr_xchg()``. A syscall program
 takes the pointer out later and calls it, and the job continues at "kept".
+
+A program that is no member of the struct_ops opens a job with
+``bpf_testmod_job_open()``. The job starts at "ready" and holds its buffer.
+The open edge requires a task, so a syscall program can call it. Such a
+program can pin the job inside a region of ``bpf_local_bh_disable()``.
+
+A prepared job can also wait in the queue "worker", which a worker of the
+module resumes in a kernel thread. The queue states the type of a syscall
+program. So its continuations are code of a syscall program, also when a
+member of the struct_ops suspended the job. The queue has two levels.
+``bpf_testmod_job_work()`` takes the level of the job, and the worker resumes
+the jobs of level 0 before those of level 1.
 
 The subsystem registers the graph with ``bpf_computation_graph_register()``. It
 marks the kfuncs of suspension edges ``KF_CORO_ENQ`` and those of dequeue
