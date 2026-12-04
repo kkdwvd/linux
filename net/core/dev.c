@@ -5822,6 +5822,25 @@ bad_dev:
 	return NET_RX_DROP;
 }
 
+/*
+ * enqueue_to_backlog() for the queue "backlog" of the path of a packet, see
+ * net/core/napi_bpf.c. Returns false if the queue is full or the device is down. The caller
+ * keeps @skb then, and nothing is dropped or counted. The queue is read without its lock,
+ * as the kernel reads it first. If it fills right after that, or the limit of a flow is
+ * reached, the packet is taken and dropped, as the kernel drops its own.
+ */
+bool backlog_enqueue(struct sk_buff *skb, int cpu)
+{
+	struct softnet_data *sd = &per_cpu(softnet_data, cpu);
+	unsigned int qtail;
+
+	if (skb_queue_len_lockless(&sd->input_pkt_queue) > READ_ONCE(net_hotdata.max_backlog) ||
+	    !netif_running(skb->dev))
+		return false;
+	enqueue_to_backlog(skb, cpu, &qtail);
+	return true;
+}
+
 static struct netdev_rx_queue *netif_get_rxqueue(struct sk_buff *skb)
 {
 	struct net_device *dev = skb->dev;
@@ -7079,7 +7098,9 @@ static int process_backlog(struct napi_struct *napi, int quota)
 		while ((skb = __skb_dequeue(&sd->process_queue))) {
 			local_unlock_nested_bh(&softnet_data.process_queue_bh_lock);
 			rcu_read_lock();
-			__netif_receive_skb(skb);
+			/* An extension steered the packet here. Its continuation goes on with it. */
+			if (!rx_ext_backlogged(skb) || !rx_ext_steered(skb))
+				__netif_receive_skb(skb);
 			rcu_read_unlock();
 			if (++work >= quota) {
 				rps_input_queue_head_add(sd, work);
