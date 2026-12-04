@@ -99,6 +99,18 @@ struct scan_control {
 	/* Swappiness value for proactive reclaim. Always use sc_swappiness()! */
 	int *proactive_swappiness;
 
+	/*
+	 * The request of an extension that this scan runs for, see
+	 * mm/bpf_reclaim.c. NULL for every other scan.
+	 */
+	struct bpf_reclaim_scan *ext_scan;
+
+	/*
+	 * The number of folios that one list off the LRU has at most. 0 is the
+	 * default of the LRU. Always use sc_list_size()!
+	 */
+	unsigned int list_size;
+
 	/* Can active folios be deactivated as part of reclaim? */
 #define DEACTIVATE_ANON 1
 #define DEACTIVATE_FILE 2
@@ -226,6 +238,17 @@ static int sc_swappiness(struct scan_control *sc, struct mem_cgroup *memcg)
 	if (sc->proactive && sc->proactive_swappiness)
 		return *sc->proactive_swappiness;
 	return mem_cgroup_swappiness(memcg);
+}
+
+/*
+ * The number of folios that the scan takes off the LRU at a time. @def is the
+ * number of the LRU: SWAP_CLUSTER_MAX, or MIN_LRU_BATCH with MGLRU. Everything
+ * that works on what a scan isolated at once is bounded by it: the staged
+ * batch of shrink_folio_list(), and the time that the folios are off the LRU.
+ */
+static unsigned long sc_list_size(struct scan_control *sc, unsigned long def)
+{
+	return sc->list_size ?: def;
 }
 
 #ifdef CONFIG_MEMCG
@@ -1463,6 +1486,7 @@ reclaim_ext_enter(struct reclaim_ext_call *call, struct folio *folio,
 		call->folio_list = folio_list;
 		call->gathered = NULL;
 		call->gathered_tail = &call->gathered;
+		call->scan = sc->ext_scan;
 	}
 	return reclaim_ext_folio(call, folio, unmapped);
 }
@@ -2071,7 +2095,8 @@ keep:
 
 	swap_write_submit(&ctx);
 	if (reclaim_ext_on())
-		reclaim_ext_call_end(&ext, sc->nr_scanned - nr_scanned);
+		reclaim_ext_call_end(&ext, sc->ext_scan,
+				     sc->nr_scanned - nr_scanned);
 	return nr_reclaimed;
 }
 
@@ -3141,6 +3166,11 @@ out:
 		 */
 		if (!scan && !mem_cgroup_online(memcg))
 			scan = min(lruvec_size, SWAP_CLUSTER_MAX);
+
+		/* A scan with a list size of its own takes one list at least. */
+		if (sc->list_size)
+			scan = max(scan, min(lruvec_size,
+					     (unsigned long)sc->list_size));
 
 		switch (scan_balance) {
 		case SCAN_EQUAL:
@@ -5289,6 +5319,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int isolated = 0;
 	int skipped = 0;
 	unsigned long remaining = nr_to_scan;
+	unsigned long batch = sc_list_size(sc, MIN_LRU_BATCH);
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 
 	VM_WARN_ON_ONCE(nr_to_scan > MAX_LRU_BATCH);
@@ -5326,7 +5357,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 				skipped_zone += delta;
 			}
 
-			if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
+			if (!--remaining || max(isolated, skipped_zone) >= batch)
 				break;
 		}
 
@@ -5336,7 +5367,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			skipped += skipped_zone;
 		}
 
-		if (!remaining || isolated >= MIN_LRU_BATCH)
+		if (!remaining || isolated >= batch)
 			break;
 	}
 
@@ -5593,6 +5624,11 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 	nr_to_scan = apply_proportional_protection(memcg, sc, evictable);
 	nr_to_scan >>= sc->priority;
 
+	/* A scan with a list size of its own takes one list at least. */
+	if (sc->list_size)
+		nr_to_scan = max(nr_to_scan,
+				 min(evictable, (unsigned long)sc->list_size));
+
 	return nr_to_scan;
 }
 
@@ -5654,7 +5690,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			should_age = true;
 		}
 
-		nr_batch = min(nr_to_scan, MIN_LRU_BATCH);
+		nr_batch = min(nr_to_scan, sc_list_size(sc, MIN_LRU_BATCH));
 		delta = evict_folios(nr_batch, lruvec, sc, swappiness);
 		if (!delta)
 			break;
@@ -6538,6 +6574,8 @@ void lru_gen_exit_memcg(struct mem_cgroup *memcg)
 static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
+	/* The largest list that a scan can ask for, see sc_list_size(). */
+	BUILD_BUG_ON(BPF_RECLAIM_LIST_MAX > MAX_LRU_BATCH);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
 
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
@@ -6617,7 +6655,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		for_each_evictable_lru(lru) {
 			if (nr[lru]) {
-				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
+				nr_to_scan = min(nr[lru],
+						 sc_list_size(sc, SWAP_CLUSTER_MAX));
 				nr[lru] -= nr_to_scan;
 
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
@@ -7396,17 +7435,25 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 #ifdef CONFIG_MEMCG
 
-unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
-					   unsigned long nr_pages,
-					   gfp_t gfp_mask,
-					   unsigned int reclaim_options,
-					   int *swappiness)
+/*
+ * try_to_free_mem_cgroup_pages(), for the request @scan of an extension if it
+ * is not NULL: the scan takes lists of the size that the request asks for,
+ * and the request counts what the scan does.
+ */
+static unsigned long __try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+						    unsigned long nr_pages,
+						    gfp_t gfp_mask,
+						    unsigned int reclaim_options,
+						    int *swappiness,
+						    struct bpf_reclaim_scan *scan)
 {
 	unsigned long nr_reclaimed;
 	unsigned int noreclaim_flag;
 	struct scan_control sc = {
 		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
 		.proactive_swappiness = swappiness,
+		.ext_scan = scan,
+		.list_size = scan ? scan->list : 0,
 		.gfp_mask = (current_gfp_context(gfp_mask) & GFP_RECLAIM_MASK) |
 				(GFP_HIGHUSER_MOVABLE & ~GFP_RECLAIM_MASK),
 		.reclaim_idx = MAX_NR_ZONES - 1,
@@ -7435,6 +7482,34 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 	set_task_reclaim_state(current, NULL);
 
 	return nr_reclaimed;
+}
+
+unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+					   unsigned long nr_pages,
+					   gfp_t gfp_mask,
+					   unsigned int reclaim_options,
+					   int *swappiness)
+{
+	return __try_to_free_mem_cgroup_pages(memcg, nr_pages, gfp_mask,
+					      reclaim_options, swappiness, NULL);
+}
+
+/*
+ * Run the scan of a request of an extension, in the calling task: what a
+ * write to memory.reclaim does for the pages that the request still asks for.
+ */
+void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan)
+{
+	int swappiness = scan->swappiness;
+
+	if (scan->nr_reclaimed >= scan->nr_to_reclaim)
+		return;
+	scan->nr_reclaimed +=
+		__try_to_free_mem_cgroup_pages(scan->memcg,
+				scan->nr_to_reclaim - scan->nr_reclaimed,
+				GFP_KERNEL,
+				MEMCG_RECLAIM_MAY_SWAP | MEMCG_RECLAIM_PROACTIVE,
+				swappiness == -1 ? NULL : &swappiness, scan);
 }
 #else
 unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,

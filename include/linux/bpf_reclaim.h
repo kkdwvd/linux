@@ -12,6 +12,7 @@
 struct folio;
 struct list_head;
 struct mem_cgroup;
+struct bpf_reclaim_scan;
 struct reclaim_ext_call;
 struct staged_folios;
 struct swap_io_ctx;
@@ -115,6 +116,34 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_NR,
 };
 
+/* The most folios that a request asks for in one list off the LRU, see @list below. */
+#define BPF_RECLAIM_LIST_MAX		1024
+
+/**
+ * struct bpf_reclaim_scan - a request to reclaim from a memcg
+ * @memcg: the memcg, which the request holds
+ * @nr_to_reclaim: the pages to reclaim
+ * @nr_reclaimed: the pages that the scans of the request reclaimed
+ * @swappiness: the swappiness of the scan, as for bpf_proactive_reclaim(). -1 is that of
+ *	the memcg.
+ * @list: the number of folios that the scan takes off the LRU at a time, up to
+ *	BPF_RECLAIM_LIST_MAX. 0 is the default of the LRU: 32, or 64 with MGLRU. A staged
+ *	batch cannot have more folios than a list, so this bounds what bpf_reclaim_gather()
+ *	can ask for.
+ * @stat: the counters of enum bpf_reclaim_stat, for the scans of this request alone
+ *
+ * The request is the invocation of the path "reclaim_scan", see mm/bpf_reclaim_graph.h.
+ * A program reads the fields. The kernel writes them.
+ */
+struct bpf_reclaim_scan {
+	struct mem_cgroup *memcg;
+	unsigned long nr_to_reclaim;
+	unsigned long nr_reclaimed;
+	int swappiness;
+	u32 list;
+	u64 stat[BPF_RECLAIM_STAT_NR];
+};
+
 /* What shrink_folio_list() does with a folio after the code of the extension has run. */
 enum reclaim_ext_verdict {
 	/* The kernel's own path from here. The folio joins the staged batch. */
@@ -198,6 +227,7 @@ struct reclaim_ext_slot {
  * @gathered: the folios that wait with a frame for the flush of the staged batch, first in,
  *	first out. The folios are on the lists of the batch, in the same order.
  * @gathered_tail: where the next one goes
+ * @scan: the request that the scan runs for, or NULL
  *
  * It is on the stack of the scanning task.
  */
@@ -211,6 +241,7 @@ struct reclaim_ext_call {
 	struct reclaim_ext_state here;
 	struct reclaim_ext_slot *gathered;
 	struct reclaim_ext_slot **gathered_tail;
+	struct bpf_reclaim_scan *scan;
 };
 
 /* mm/vmscan.c asks RECLAIM_EXT before it names any of this. */
@@ -226,13 +257,15 @@ static inline bool reclaim_ext_on(void)
 
 enum reclaim_ext_verdict reclaim_ext_folio(struct reclaim_ext_call *call, struct folio *folio,
 					   bool unmapped);
-void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanned);
+void reclaim_ext_call_end(struct reclaim_ext_call *call, struct bpf_reclaim_scan *scan,
+			  unsigned long nr_scanned);
 void reclaim_ext_flushed(enum reclaim_ext_flush why, unsigned int waited);
 enum reclaim_ext_verdict reclaim_ext_ready(struct reclaim_ext_call *call, struct folio *folio);
 void reclaim_ext_lost(struct reclaim_ext_call *call, enum reclaim_ext_lost why);
 /* In mm/vmscan.c, which has the staged batch. */
 void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
 void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k);
+void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
 
 /* Does stage (c) have a folio that waited for the flush with a frame? */
 static inline bool reclaim_ext_gathered(const struct reclaim_ext_call *call,

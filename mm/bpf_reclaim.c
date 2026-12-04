@@ -64,7 +64,9 @@
 #include <linux/rcupdate.h>
 #include <linux/rcupdate_trace.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 #include <linux/static_call.h>
+#include <linux/swap.h>
 #include <linux/swap_ops.h>
 #include <linux/uaccess.h>
 #include <linux/wait_bit.h>
@@ -125,9 +127,17 @@ struct reclaim_ext_stats {
 };
 static DEFINE_PER_CPU(struct reclaim_ext_stats, reclaim_ext_stats);
 
+/*
+ * Count for the extension, and for the request that the scan of this task runs for. Only
+ * the scanning task counts for a request, so the counters of a request need no lock.
+ */
 static void reclaim_ext_count(enum bpf_reclaim_stat item, u64 n)
 {
+	struct reclaim_ext_call *call = current->reclaim_ext_call;
+
 	this_cpu_add(reclaim_ext_stats.v[item], n);
+	if (call && call->scan)
+		call->scan->stat[item] += n;
 }
 
 /*
@@ -209,11 +219,15 @@ static void reclaim_ext_call_open(struct reclaim_ext_call *call)
 /**
  * reclaim_ext_call_end - shrink_folio_list() returns, with an extension attached
  * @call: the call. It is open if it entered the extension.
+ * @scan: the request that the scan runs for, or NULL
  * @nr_scanned: the pages that the call scanned
  */
-void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanned)
+void reclaim_ext_call_end(struct reclaim_ext_call *call, struct bpf_reclaim_scan *scan,
+			  unsigned long nr_scanned)
 {
-	reclaim_ext_count(BPF_RECLAIM_STAT_SCANNED, nr_scanned);
+	this_cpu_add(reclaim_ext_stats.v[BPF_RECLAIM_STAT_SCANNED], nr_scanned);
+	if (scan)
+		scan->stat[BPF_RECLAIM_STAT_SCANNED] += nr_scanned;
 	if (!call->open)
 		return;
 	/* Stage (c) has taken every folio of the batch, so no frame waits any more. */
@@ -627,6 +641,75 @@ __bpf_kfunc u32 bpf_reclaim_nr_pages(struct folio *folio)
 }
 
 /**
+ * bpf_reclaim_request - make a request to reclaim from a memcg
+ * @memcg: the memcg
+ * @nr_pages: the pages to reclaim
+ * @swappiness: the swappiness of the scan, as for bpf_proactive_reclaim(). -1 is that of
+ *	the memcg.
+ * @list: the number of folios that the scan takes off the LRU at a time, see struct
+ *	bpf_reclaim_scan. A value above BPF_RECLAIM_LIST_MAX is brought down to it.
+ *
+ * The request is at the node "requested" of the path "reclaim_scan". The program runs its
+ * scan with bpf_reclaim_scan_run() and ends it with bpf_reclaim_scan_done().
+ *
+ * Returns the request, or NULL if there is no memory for it or @swappiness is not valid.
+ */
+__bpf_kfunc struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
+							 unsigned long nr_pages, int swappiness,
+							 u32 list)
+{
+	struct bpf_reclaim_scan *scan;
+
+	if (!IS_ENABLED(CONFIG_MEMCG))
+		return NULL;
+	if (swappiness != -1 && swappiness != SWAPPINESS_ANON_ONLY &&
+	    (swappiness < MIN_SWAPPINESS || swappiness > MAX_SWAPPINESS))
+		return NULL;
+	scan = kzalloc(sizeof(*scan), GFP_KERNEL);
+	if (!scan)
+		return NULL;
+	css_get(&memcg->css);
+	scan->memcg = memcg;
+	scan->nr_to_reclaim = nr_pages;
+	scan->swappiness = swappiness;
+	scan->list = min(list, BPF_RECLAIM_LIST_MAX);
+	return scan;
+}
+
+/**
+ * bpf_reclaim_scan_run - run the scan of a request, in the calling task
+ * @scan: the request, at "requested"
+ *
+ * This is the kernel's scan, as a write to memory.reclaim runs it, for the pages that the
+ * request asks for. It sleeps. The folios that the scan unmaps enter folio() of the
+ * extension that is attached, in this task. The request counts what its scan does, see
+ * @stat of struct bpf_reclaim_scan. The request is at "scanned" afterwards.
+ *
+ * Returns true if the scan ran. Returns false in a task that is reclaiming already, where
+ * a scan cannot start. The request is at "requested" as before then.
+ */
+__bpf_kfunc bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan)
+{
+	if (!IS_ENABLED(CONFIG_MEMCG) || (current->flags & PF_MEMALLOC) ||
+	    current->reclaim_ext_call)
+		return false;
+	reclaim_ext_scan_run(scan);
+	return true;
+}
+
+/**
+ * bpf_reclaim_scan_done - end a request
+ * @scan: the request, at any node
+ *
+ * This is the end that a landing pad calls.
+ */
+__bpf_kfunc void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan)
+{
+	css_put(&scan->memcg->css);
+	kfree(scan);
+}
+
+/**
  * bpf_reclaim_stat - read a counter of the extension
  * @item: an enum bpf_reclaim_stat
  *
@@ -673,9 +756,12 @@ static const struct btf_kfunc_id_set reclaim_ext_kfunc_set = {
 	.set = &reclaim_ext_kfunc_ids,
 };
 
-/* For syscall programs, which act on no folio. */
+/* For syscall programs: the counters, and the path "reclaim_scan". */
 BTF_KFUNCS_START(reclaim_ext_sys_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_stat)
+BTF_ID_FLAGS(func, bpf_reclaim_request, KF_ACQUIRE | KF_RET_NULL | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_scan_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_scan_done, KF_RELEASE)
 BTF_KFUNCS_END(reclaim_ext_sys_kfunc_ids)
 
 static const struct btf_kfunc_id_set reclaim_ext_sys_kfunc_set = {
@@ -821,6 +907,7 @@ static int __init reclaim_ext_init(void)
 
 	/* The graph first: the verifier checks every program of the path against it. */
 	ret = bpf_computation_graph_register(&reclaim_folio_graph);
+	ret = ret ?: bpf_computation_graph_register(&reclaim_scan_graph);
 	/* A kernel without BTF has no kfuncs for programs, and no extension. */
 	if (ret == -EOPNOTSUPP)
 		return 0;

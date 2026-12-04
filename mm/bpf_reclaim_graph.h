@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The computation graph of a folio's path through reclaim.
+ * The computation graphs of reclaim: the path of a folio, and the path of a request to scan.
  *
  * The path "reclaim_folio" is the way of one anonymous folio from its unmap to its end.
  * shrink_folio_list() works in three stages. Stage (a) locks a folio, decides, adds it to
@@ -65,8 +65,29 @@
  * [4] https://lore.kernel.org/linux-mm/20261031-batch-tlb-flush-v6-0-190539839eec@tencent.com/
  * [5] https://lore.kernel.org/linux-mm/CALf+9Yc3WjbG89uRWiDC_qYshJ5z_9WCrbEJe42Vbv+gJjs26g@mail.gmail.com/
  *
+ * The path "reclaim_scan" is a request to reclaim from a memcg. A scan takes lists of
+ * folios off the LRU. Each list is one shrink_folio_list() call, which unmaps the folios
+ * and opens an invocation of "reclaim_folio" for each folio that it would write. The
+ * folios borrow the list from the scan: the scan puts the list back when every folio of it
+ * has ended.
+ *
+ * requested
+ *	A program has made the request with bpf_reclaim_request(), which says how many
+ *	pages to reclaim and how many folios a list has. The request holds nothing.
+ *	- bpf_reclaim_scan_run() runs the kernel's scan in the calling task, and moves the
+ *	  request to "scanned". It sleeps. It declines in a task that is reclaiming.
+ *	- bpf_reclaim_scan_done() ends the request.
+ *
+ * isolated
+ *	Kernel only, inside bpf_reclaim_scan_run(): the scan has a list off the LRU, and
+ *	the folios of the list are in "reclaim_folio".
+ *
+ * scanned
+ *	The scan has run. The request says what it reclaimed and counted.
+ *	- bpf_reclaim_scan_done() ends the request.
+ *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
- * host as well, to check the graph, see scripts/Makefile.computation_graph.
+ * host as well, to check the graphs, see scripts/Makefile.computation_graph.
  */
 #ifndef _MM_BPF_RECLAIM_GRAPH_H
 #define _MM_BPF_RECLAIM_GRAPH_H
@@ -172,6 +193,59 @@ static struct bpf_computation_graph reclaim_folio_graph = {
 	BPF_COMPUTE_ENTRIES(reclaim_folio_entries),
 };
 
-#define BPF_COMPUTATION_GRAPHS &reclaim_folio_graph
+/* nodes of "reclaim_scan" */
+enum {
+	S_REQUESTED,
+	S_ISOLATED,
+	S_SCANNED,
+};
+
+/* resources of "reclaim_scan" */
+enum {
+	S_R_ISOLATED,
+};
+
+static const char *const reclaim_scan_nodes[] = {
+	[S_REQUESTED] = "requested",
+	[S_ISOLATED] = "isolated",
+	[S_SCANNED] = "scanned",
+};
+
+static const struct bpf_compute_resource reclaim_scan_res[] = {
+	/* The list that the scan took off the LRU. It lends the list to the folios. */
+	[S_R_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 20 * RECLAIM_MS),
+};
+
+static const struct bpf_compute_edge reclaim_scan_edges[] = {
+	BPF_COMPUTE_OPEN("bpf_reclaim_request", S_REQUESTED, .ctx = BPF_COMPUTE_CTX_TASK),
+	/* The kernel's scan, from the LRU to the last list put back. It sleeps. */
+	BPF_COMPUTE_OP("bpf_reclaim_scan_run", S_REQUESTED, S_SCANNED,
+		       .ctx = BPF_COMPUTE_CTX_TASK, .flags = BPF_COMPUTE_E_DECLINES),
+	/*
+	 * Inside bpf_reclaim_scan_run(), and in every scan that the kernel runs on its own:
+	 * one round for each list off the LRU. The kernel isolates and unmaps, and opens an
+	 * invocation of "reclaim_folio" for each folio to write. It puts the list back
+	 * when the folios have ended.
+	 */
+	BPF_COMPUTE_OP(NULL, S_REQUESTED, S_ISOLATED, .acq = BIT(S_R_ISOLATED)),
+	BPF_COMPUTE_OP(NULL, S_ISOLATED, S_REQUESTED, .rel = BIT(S_R_ISOLATED)),
+	BPF_COMPUTE_END("bpf_reclaim_scan_done", BPF_COMPUTE_ANY),
+};
+
+static const struct bpf_compute_spawn reclaim_scan_spawns[] = {
+	{ .child = "reclaim_folio", .borrows = BIT(S_R_ISOLATED) },
+};
+
+static struct bpf_computation_graph reclaim_scan_graph = {
+	.name = "reclaim_scan",
+	.obj = "bpf_reclaim_scan",
+	BPF_COMPUTE_NODES(reclaim_scan_nodes),
+	BPF_COMPUTE_RESOURCES(reclaim_scan_res),
+	BPF_COMPUTE_EDGES(reclaim_scan_edges),
+	BPF_COMPUTE_SPAWNS(reclaim_scan_spawns),
+};
+
+/* The child path first. */
+#define BPF_COMPUTATION_GRAPHS &reclaim_folio_graph, &reclaim_scan_graph
 
 #endif /* _MM_BPF_RECLAIM_GRAPH_H */
