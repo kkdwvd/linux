@@ -209,6 +209,17 @@ An invocation cannot pass an ordered queue in line: at a node that suspends
 into an ordered queue, a program can only suspend the invocation into an
 ordered queue or end it.
 
+A program calls a continuation directly, so the code of the continuation has
+to stay loaded while the program runs. A program queue hands a continuation
+to the program that suspended it, to a member of the same struct_ops map,
+and to a program that is bound to that program. A program is bound when it
+is loaded. ``coro_prog_fd`` of ``BPF_PROG_LOAD`` names one program to bind
+to, and ``coro_prog_fds`` with ``coro_prog_cnt`` names up to 8. The program
+holds each of them for as long as it is loaded. So one program can serve the
+continuations of several programs, for example the program that a thread of
+an executor runs. The dequeue kfunc gives it no continuation of a program
+that it is not bound to.
+
 2.4 Edges
 ---------
 

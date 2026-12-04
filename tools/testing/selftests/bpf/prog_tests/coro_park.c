@@ -318,7 +318,7 @@ static void test_bound(void)
 		goto out;
 	ASSERT_ERR(load_bound(skel->progs.resume_syscall, bpf_program__fd(other->progs.owner)),
 		   "bound to another program");
-	ASSERT_HAS_SUBSTR(log_buf, "is not a map of the program that this one is bound to",
+	ASSERT_HAS_SUBSTR(log_buf, "is not a map of a program that this one is bound to",
 			  "bound to another program");
 	ASSERT_OK(load_bound(skel->progs.resume_syscall, owner), "bound, syscall");
 	/* what is loaded works */

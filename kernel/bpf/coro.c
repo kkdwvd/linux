@@ -1604,6 +1604,22 @@ void bpf_coro_destroy_list(struct llist_head *list)
 }
 EXPORT_SYMBOL_GPL(bpf_coro_destroy_list);
 
+/*
+ * Is the program @aux bound to @prog? A program is bound at its load to up to
+ * BPF_CORO_PROGS_MAX programs, and holds each of them until it is freed. So it can call a
+ * frame of each of them: the code is there.
+ */
+static bool bpf_coro_bound_to(const struct bpf_prog_aux *aux, const struct bpf_prog *prog)
+{
+	u32 i;
+
+	for (i = 0; i < aux->coro_prog_cnt; i++) {
+		if (aux->coro_progs[i] == prog)
+			return true;
+	}
+	return false;
+}
+
 /**
  * bpf_coro_resumed_by - can a program resume a frame that it takes out of a queue?
  * @frame: a frame in a queue that programs resume
@@ -1612,7 +1628,7 @@ EXPORT_SYMBOL_GPL(bpf_coro_destroy_list);
  * A program calls the continuation directly, with no kernel code in between. So the code of
  * the continuation must be there for as long as the caller runs. That holds in three cases:
  * - The caller is the program of the frame.
- * - The caller is bound to that program and holds it. See "Parked frames" above.
+ * - The caller is bound to that program and holds it. See bpf_coro_bound_to().
  * - Both are members of the same struct_ops map. Each member is a program of its own, and
  *   the map holds all of them until a grace period after it was unregistered. A member
  *   that may sleep can run for longer than that, so bpf_coro_prog_release() waits for it.
@@ -1625,7 +1641,7 @@ bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux)
 	const struct bpf_prog *prog = bpf_coro_frame_prog(frame);
 	const struct bpf_map *map;
 
-	if (prog->aux == aux || aux->coro_prog == prog)
+	if (prog->aux == aux || bpf_coro_bound_to(aux, prog))
 		return true;
 	if (prog->type != BPF_PROG_TYPE_STRUCT_OPS || aux->prog->type != BPF_PROG_TYPE_STRUCT_OPS)
 		return false;
