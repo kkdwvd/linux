@@ -2,8 +2,8 @@
 /*
  * Computation graphs: a path of bpf_testmod that a struct_ops program follows from its entry
  * to its ends, through a queue that the kernel resumes, queues that programs resume, and
- * a queue of the program's own. See progs/computation_graph.c and
- * test_kmods/bpf_testmod_graph.c.
+ * a queue of the program's own. A syscall program opens an invocation of its own. See
+ * progs/computation_graph.c and test_kmods/bpf_testmod_graph.c.
  */
 #include <test_progs.h>
 #include "computation_graph.skel.h"
@@ -359,6 +359,75 @@ out:
 	run(skel->progs.release_jobs);
 }
 
+/* Open a job with @id in a syscall program, which suspends it into "worker" at @level. */
+static int open_job(struct computation_graph *skel, __u32 id, __u32 level)
+{
+	skel->bss->job_id = id;
+	skel->bss->work_level = level;
+	return run(skel->progs.open_job);
+}
+
+/*
+ * A syscall program is no member of the struct_ops. It opens a job and suspends it, the
+ * worker of the module resumes it, and the continuation ends it.
+ */
+static void test_open(struct computation_graph *skel)
+{
+	__u64 worked = skel->bss->worked, destroyed = skel->bss->destroyed, finished;
+
+	if (!ASSERT_OK(open_job(skel, 30, 0), "open_job"))
+		return;
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	ASSERT_EQ(job_result(skel, 30), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_DONE, "result");
+	ASSERT_EQ(skel->bss->worked, worked + 1, "worked");
+
+	/* The module has no job with this id: the kfunc returns NULL. */
+	ASSERT_EQ(open_job(skel, 32, 0), 1, "open_job without id");
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+
+	/* The program throws with the job that it opened: the landing pad ends it at "ready". */
+	open_job(skel, 10, 0);
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	ASSERT_EQ(job_result(skel, 10), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_ABANDONED,
+		  "result");
+
+	/*
+	 * The program throws before it has checked the pointer. The pad tests it: it ends the
+	 * job if there is one, and does nothing if the kfunc returned NULL.
+	 */
+	skel->bss->throw_unchecked = true;
+	open_job(skel, 26, 0);
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	ASSERT_EQ(job_result(skel, 26), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_ABANDONED,
+		  "result");
+	open_job(skel, 32, 0);
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	skel->bss->throw_unchecked = false;
+
+	/*
+	 * The continuation is unwound at "worked", in a task. The graph has an end for that
+	 * node that does not abandon the job, and the pad prefers it.
+	 */
+	finished = skel->bss->finished;
+	if (ASSERT_OK(open_job(skel, 20, 0), "open_job")) {
+		ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+		ASSERT_EQ(job_result(skel, 20), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_DONE,
+			  "result");
+		ASSERT_EQ(skel->bss->finished, finished, "finished");
+	}
+
+	/* The kernel takes back an opened job that waits: the destroy function ends it. */
+	run(skel->progs.hold_jobs);
+	if (ASSERT_OK(open_job(skel, 24, 0), "open_job")) {
+		ASSERT_EQ(run(skel->progs.sync_jobs), 1, "pending");
+		ASSERT_EQ(run(skel->progs.flush_jobs), 0, "pending after flush");
+		ASSERT_EQ(job_result(skel, 24),
+			  BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_ABANDONED, "result");
+		ASSERT_EQ(skel->bss->destroyed, destroyed + 1, "destroyed");
+	}
+	run(skel->progs.release_jobs);
+}
+
 void test_computation_graph(void)
 {
 	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
@@ -420,6 +489,8 @@ void test_computation_graph(void)
 		test_bind();
 	if (test__start_subtest("unreg"))
 		test_unreg(skel, &link);
+	if (test__start_subtest("open"))
+		test_open(skel);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
