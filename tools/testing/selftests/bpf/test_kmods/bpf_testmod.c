@@ -2306,6 +2306,15 @@ BTF_ID_FLAGS(func, bpf_testmod_job_sys_slow_next,
 BTF_ID_FLAGS(func, bpf_testmod_job_sys_slow_drop, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_testmod_job_open, KF_ACQUIRE | KF_RET_NULL)
 BTF_ID_FLAGS(func, bpf_testmod_job_work, KF_CORO_ENQ)
+/* The path "testmod_turn", see bpf_testmod_graph.c */
+BTF_ID_FLAGS(func, bpf_testmod_turn_open, KF_ACQUIRE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_wait, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_turn_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_turn_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_result)
 BTF_KFUNCS_END(bpf_testmod_check_kfunc_ids)
 
 static int bpf_testmod_ops_init(struct btf *btf)
