@@ -161,6 +161,11 @@ static const struct {
 	  "unmatched attempt to enable bottom halves (kernel function bpf_local_bh_enable)" },
 	{ "round_cont_region_kept",
 	  "BPF_EXIT instruction in main prog cannot be used inside bpf_local_bh_disable-ed region" },
+	{ "case_cont_migrates",
+	  "bpf_kthread_stop() may return on another CPU, and cannot be called in a coroutine continuation" },
+	{ "case_cont_calls_migrates",
+	  "calls a kfunc that may return on another CPU, and a coroutine continuation gets to it" },
+	{ "ok_sys_migrates" },
 };
 
 static char log_buf[1 << 20];

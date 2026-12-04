@@ -1983,3 +1983,57 @@ int round_cont_region_kept(void *ctx)
 	TURN_WAIT(turn_round_region_kept);
 	return 0;
 }
+
+/*
+ * A continuation runs on top of whoever resumes it: the kernel, or a program that calls it.
+ * A kfunc that may return on another CPU would move its caller along. The continuation of
+ * the queue "sys_slow" may sleep and is code of a syscall program, which has such kfuncs.
+ */
+static __noinline __used void sent_slow_migrates(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_kthread_stop(bpf_get_current_task_btf(), 0);
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(cont_migrates, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_send_slow, sent_slow_migrates, destroy);
+	return 0;
+}
+CASE(case_cont_migrates, START(cont_migrates));
+
+/* The same in a function that the continuation calls. */
+static __noinline int stops_itself(void)
+{
+	return bpf_kthread_stop(bpf_get_current_task_btf(), 0);
+}
+
+static __noinline __used void sent_slow_calls_migrates(void *frame)
+{
+	__u64 *f = frame;
+
+	stops_itself();
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(cont_calls_migrates, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_send_slow, sent_slow_calls_migrates, destroy);
+	return 0;
+}
+CASE(case_cont_calls_migrates, START(cont_calls_migrates));
+
+/* A syscall program calls the same function itself: it is no continuation. */
+SEC("syscall")
+int ok_sys_migrates(void *ctx)
+{
+	return stops_itself();
+}
