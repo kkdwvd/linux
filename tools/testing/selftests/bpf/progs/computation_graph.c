@@ -9,6 +9,9 @@
  * A job can also go to the queue that syscall programs resume. Its continuation is code of
  * a syscall program then. It parks the job in a map, which is a queue of the program's own,
  * and a syscall program takes it out and resumes it.
+ *
+ * The member start_other() is a second program that sends jobs to that queue. A syscall
+ * program that is bound to both members resumes the frames of both.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -40,6 +43,8 @@ __u64 declined, later, served, destroyed, dropped;
 __u64 finished;
 /* The jobs that a syscall program resumed from the queue "sys", and then from the map. */
 __u64 sent, kept_resumed;
+/* The jobs of start_other() that a syscall program resumed from the queue "sys". */
+__u64 sent_other;
 
 /* The queue of the program: one parked job. */
 struct kept {
@@ -177,10 +182,40 @@ void BPF_PROG(job_serve)
 	((void (*)(void *))((void **)cont)[0])(cont);
 }
 
+/* A syscall program took a job of start_other() out of the queue "sys": the job ends. */
+static __noinline __used void job_sent_other(void *frame)
+{
+	__u64 *f = frame;
+
+	sent_other++;
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/* Another program than start(): every job goes to the queue that syscall programs resume. */
+SEC("struct_ops/start_other")
+int BPF_PROG(job_start_other, struct bpf_testmod_job *job)
+{
+	__u64 *f;
+
+	bpf_testmod_job_prepare(job);
+	f = bpf_coro_frame_alloc(JOB_FRAME_SIZE, NULL);
+	if (!f) {
+		bpf_testmod_job_abandon(job);
+		return -1;
+	}
+	f[0] = (__u64)job_sent_other;
+	f[1] = (__u64)job_destroy;
+	f[2] = (__u64)job;
+	bpf_testmod_job_send(f);
+	return 0;
+}
+
 SEC(".struct_ops.link")
 struct bpf_testmod_job_ops job_ops = {
 	.start = (void *)job_start,
 	.serve = (void *)job_serve,
+	.start_other = (void *)job_start_other,
 };
 
 /*
@@ -288,4 +323,49 @@ SEC("syscall")
 int job_result(void *ctx)
 {
 	return bpf_testmod_job_result(job_id);
+}
+
+SEC("syscall")
+int run_job_other(void *ctx)
+{
+	return bpf_testmod_job_run_other(job_id);
+}
+
+static __always_inline int take_one(void)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+
+	if (!cont)
+		return 0;
+	bpf_rcu_read_lock();
+	((void (*)(void *))((void **)cont)[0])(cont);
+	bpf_rcu_read_unlock();
+	return 1;
+}
+
+/*
+ * Take two jobs out of the queue "sys" and resume them. The test binds this program to the
+ * members start() and start_other(): it calls the frames of both. Returns the number of
+ * jobs that the queue had for it.
+ */
+SEC("syscall")
+int take_jobs(void *ctx)
+{
+	int n = take_one();
+
+	return n + take_one();
+}
+
+/*
+ * The queue "sys" is for syscall programs. A program of another type takes nothing out of
+ * it, also when it is bound to the programs of the frames.
+ */
+SEC("tc")
+int take_job_tc(struct __sk_buff *skb)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+
+	if (cont)
+		bpf_testmod_job_sys_drop(cont);
+	return 0;
 }

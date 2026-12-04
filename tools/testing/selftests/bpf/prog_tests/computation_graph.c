@@ -198,6 +198,148 @@ static void test_park(struct computation_graph *skel)
 	ASSERT_EQ(skel->bss->destroyed, destroyed + 2, "destroyed");
 }
 
+/* Load @prog bound to the members start() and start_other(), whose frames it calls. */
+static int load_bound_both(struct computation_graph *skel, struct bpf_program *prog)
+{
+	int fds[] = {
+		bpf_program__fd(skel->progs.job_start),
+		bpf_program__fd(skel->progs.job_start_other),
+	};
+	int err;
+
+	err = bpf_program__set_coro_prog_fds(prog, fds, ARRAY_SIZE(fds));
+	return err ?: bpf_program__load(prog);
+}
+
+static int run_job_other(struct computation_graph *skel, __u32 id)
+{
+	skel->bss->job_id = id;
+	return run(skel->progs.run_job_other);
+}
+
+/*
+ * Two programs send jobs to the queue that syscall programs resume. A program gets the
+ * frames of the programs that it is bound to, and no other: one that is bound to both
+ * members resumes the jobs of both.
+ */
+static void test_several(struct computation_graph *skel)
+{
+	__u64 sent = skel->bss->sent, sent_other = skel->bss->sent_other;
+
+	/* The job of start_other() is first in the queue, and the one of start() is behind it. */
+	if (!ASSERT_OK(run_job_other(skel, 20), "run_job_other") ||
+	    !ASSERT_OK(run_job(skel, 18), "run_job"))
+		return;
+	ASSERT_EQ(run(skel->progs.take_job_unbound), 1, "take_job_unbound");
+	/* take_job is bound to start(): the queue skips the frame of start_other() for it. */
+	ASSERT_EQ(run(skel->progs.take_job), 0, "take_job");
+	ASSERT_EQ(skel->bss->sent, sent + 1, "sent");
+	ASSERT_EQ(run(skel->progs.take_job), 1, "take_job again");
+	ASSERT_EQ(skel->bss->sent_other, sent_other, "sent_other");
+	ASSERT_EQ(run(skel->progs.resume_kept), 0, "resume_kept");
+	ASSERT_EQ(run(skel->progs.sync_jobs), 1, "pending");
+	/* take_jobs is bound to both. One job is left for it. */
+	ASSERT_EQ(run(skel->progs.take_jobs), 1, "take_jobs");
+	ASSERT_EQ(skel->bss->sent_other, sent_other + 1, "sent_other");
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+	ASSERT_EQ(job_result(skel, 20), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_ABANDONED,
+		  "result");
+
+	/* It takes a job of each program out of the queue and calls both. */
+	if (!ASSERT_OK(run_job(skel, 18), "run_job") ||
+	    !ASSERT_OK(run_job_other(skel, 20), "run_job_other"))
+		return;
+	ASSERT_EQ(run(skel->progs.take_jobs), 2, "take_jobs, two programs");
+	ASSERT_EQ(skel->bss->sent, sent + 2, "sent");
+	ASSERT_EQ(skel->bss->sent_other, sent_other + 2, "sent_other");
+	ASSERT_EQ(job_result(skel, 20), BPF_TESTMOD_JOB_PREPARED | BPF_TESTMOD_JOB_ABANDONED,
+		  "result");
+	/* The job of start() parked itself in the map of its program. */
+	ASSERT_EQ(run(skel->progs.resume_kept), 0, "resume_kept");
+	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
+}
+
+/*
+ * The queue "sys" names syscall programs. A program of another type is rejected where it
+ * takes a continuation out, also when it is bound to the programs of the frames.
+ */
+static void test_wrong_type(struct computation_graph *skel)
+{
+	static char log_buf[64 * 1024];
+	struct bpf_program *prog = skel->progs.take_job_tc;
+
+	if (!ASSERT_OK(bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf)), "set_log_buf"))
+		return;
+	if (ASSERT_ERR(load_bound_both(skel, prog), "take_job_tc"))
+		ASSERT_HAS_SUBSTR(log_buf, "queue sys is resumed by programs of another type",
+				  "log");
+}
+
+/* Load a program that does nothing, bound to @cnt programs, or to @fd if @cnt is 0. */
+static int load_trivial(int fd, const int *fds, __u32 cnt)
+{
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 0),
+		BPF_EXIT_INSN(),
+	};
+	LIBBPF_OPTS(bpf_prog_load_opts, opts,
+		    .coro_prog_fd = fd,
+		    .coro_prog_fds = fds,
+		    .coro_prog_cnt = cnt);
+
+	return bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, ARRAY_SIZE(insns),
+			     &opts);
+}
+
+/* What BPF_PROG_LOAD takes as the programs to bind to: up to 8, each of them once. */
+static void test_bind(void)
+{
+	int fds[9], two[2], bound, fd, i;
+
+	for (i = 0; i < ARRAY_SIZE(fds); i++)
+		fds[i] = -1;
+	for (i = 0; i < ARRAY_SIZE(fds); i++) {
+		fds[i] = load_trivial(0, NULL, 0);
+		if (!ASSERT_GE(fds[i], 0, "load"))
+			goto out;
+	}
+	bound = load_trivial(0, fds, 8);
+	if (!ASSERT_GE(bound, 0, "eight programs"))
+		goto out;
+	fd = load_trivial(0, fds, 9);
+	if (!ASSERT_EQ(fd, -E2BIG, "a ninth program"))
+		close(fd);
+	/* One form or the other. */
+	fd = load_trivial(fds[0], fds + 1, 1);
+	if (!ASSERT_EQ(fd, -EINVAL, "both forms"))
+		close(fd);
+	fd = load_trivial(0, NULL, 1);
+	if (!ASSERT_EQ(fd, -EINVAL, "a count without file descriptors"))
+		close(fd);
+	fd = load_trivial(0, fds, 0);
+	if (!ASSERT_EQ(fd, -EINVAL, "file descriptors without a count"))
+		close(fd);
+	two[0] = fds[0];
+	two[1] = fds[0];
+	fd = load_trivial(0, two, 2);
+	if (!ASSERT_EQ(fd, -EINVAL, "a program twice"))
+		close(fd);
+	/* A program is bound to programs that are bound to none. */
+	two[1] = bound;
+	fd = load_trivial(0, two, 2);
+	if (!ASSERT_EQ(fd, -EINVAL, "bound to a bound program"))
+		close(fd);
+	two[1] = -1;
+	fd = load_trivial(0, two, 2);
+	if (!ASSERT_EQ(fd, -EBADF, "no file descriptor"))
+		close(fd);
+	close(bound);
+out:
+	for (i = 0; i < ARRAY_SIZE(fds); i++)
+		if (fds[i] >= 0)
+			close(fds[i]);
+}
+
 /* The struct_ops goes away while a job waits: the kernel takes the job back first. */
 static void test_unreg(struct computation_graph *skel, struct bpf_link **link)
 {
@@ -240,11 +382,21 @@ void test_computation_graph(void)
 			       "set_load_strategy"))
 			goto out;
 	}
+	/* These two are bound to both members that start jobs. The second one does not load. */
+	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.take_jobs,
+						      BPF_PROG_LOAD_STRATEGY_MANUAL),
+		       "set_load_strategy") ||
+	    !ASSERT_OK(bpf_program__set_load_strategy(skel->progs.take_job_tc,
+						      BPF_PROG_LOAD_STRATEGY_MANUAL),
+		       "set_load_strategy"))
+		goto out;
 	if (!ASSERT_OK(computation_graph__load(skel), "load"))
 		goto out;
 	for (i = 0; i < ARRAY_SIZE(bound); i++)
 		if (!ASSERT_OK(load_bound(bound[i], skel->progs.job_start), bound_names[i]))
 			goto out;
+	if (!ASSERT_OK(load_bound_both(skel, skel->progs.take_jobs), "take_jobs"))
+		goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.job_ops);
 	if (!ASSERT_OK_PTR(link, "attach"))
 		goto out;
@@ -260,6 +412,12 @@ void test_computation_graph(void)
 		test_unwind(skel);
 	if (test__start_subtest("park"))
 		test_park(skel);
+	if (test__start_subtest("several"))
+		test_several(skel);
+	if (test__start_subtest("wrong_type"))
+		test_wrong_type(skel);
+	if (test__start_subtest("bind"))
+		test_bind();
 	if (test__start_subtest("unreg"))
 		test_unreg(skel, &link);
 out:
