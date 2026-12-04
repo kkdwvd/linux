@@ -13,6 +13,10 @@
  * resume. The continuation is code of a syscall program then, and it can park the job in a
  * queue of its own, "kept".
  *
+ * The member start_other() starts a job like start(). It is another program, so the queue
+ * "sys" can hold the frames of two programs, and one syscall program that is bound to both
+ * resumes them.
+ *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
  */
@@ -100,6 +104,7 @@ static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
 static const struct bpf_compute_entry bpf_testmod_job_entries[] = {
 	BPF_COMPUTE_ENTRY("bpf_testmod_job_ops", "start", JOB_NEW, BPF_COMPUTE_CTX_TASK),
 	BPF_COMPUTE_SERVER("bpf_testmod_job_ops", "serve", BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_ENTRY("bpf_testmod_job_ops", "start_other", JOB_NEW, BPF_COMPUTE_CTX_TASK),
 };
 
 static struct bpf_computation_graph bpf_testmod_job_graph = {

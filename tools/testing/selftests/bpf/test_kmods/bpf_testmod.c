@@ -2287,6 +2287,7 @@ BTF_ID_FLAGS(func, bpf_testmod_job_sync, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_testmod_job_flush, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_testmod_job_result)
 BTF_ID_FLAGS(func, bpf_testmod_job_pending)
+BTF_ID_FLAGS(func, bpf_testmod_job_run_other, KF_SLEEPABLE)
 BTF_KFUNCS_END(bpf_testmod_check_kfunc_ids)
 
 static int bpf_testmod_ops_init(struct btf *btf)

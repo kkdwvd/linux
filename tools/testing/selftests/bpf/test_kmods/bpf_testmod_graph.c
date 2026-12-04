@@ -280,7 +280,8 @@ __bpf_kfunc void bpf_testmod_job_send(void *frame__coro_suspend)
 
 /*
  * Take a continuation out of the queue "sys". The caller is a syscall program, and gets a
- * frame of the program that it is bound to, see bpf_coro_resumed_by().
+ * frame of a program that it is bound to, see bpf_coro_resumed_by(). The queue is not
+ * ordered, so the caller gets the first such frame, and the frames of other programs stay.
  */
 __bpf_kfunc struct bpf_testmod_job_sys *bpf_testmod_job_sys_next(struct bpf_prog_aux *aux)
 {
@@ -375,6 +376,30 @@ __bpf_kfunc int bpf_testmod_job_pending(void)
 	return atomic_read(&bpf_testmod_job_live);
 }
 
+/* Start a job with @id like bpf_testmod_job_run(), with the member start_other(). */
+__bpf_kfunc int bpf_testmod_job_run_other(u32 id)
+{
+	struct bpf_testmod_job *job;
+	int ret = -ENOENT;
+
+	if (id >= BPF_TESTMOD_JOB_IDS)
+		return -EINVAL;
+	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	if (!job)
+		return -ENOMEM;
+	job->id = id;
+	atomic_set(&bpf_testmod_job_results[id], 0);
+	mutex_lock(&bpf_testmod_job_mutex);
+	if (bpf_testmod_job_ops && bpf_testmod_job_ops->start_other) {
+		atomic_inc(&bpf_testmod_job_live);
+		ret = bpf_testmod_job_ops->start_other(job);
+		job = NULL;
+	}
+	mutex_unlock(&bpf_testmod_job_mutex);
+	kfree(job);
+	return ret;
+}
+
 __bpf_kfunc_end_defs();
 
 static int bpf_testmod_job_ops__start(struct bpf_testmod_job *job__ref)
@@ -386,9 +411,15 @@ static void bpf_testmod_job_ops__serve(void)
 {
 }
 
+static int bpf_testmod_job_ops__start_other(struct bpf_testmod_job *job__ref)
+{
+	return 0;
+}
+
 static struct bpf_testmod_job_ops bpf_testmod_job_cfi_stubs = {
 	.start = bpf_testmod_job_ops__start,
 	.serve = bpf_testmod_job_ops__serve,
+	.start_other = bpf_testmod_job_ops__start_other,
 };
 
 static int bpf_testmod_job_ops_reg(void *kdata, struct bpf_link *link)
