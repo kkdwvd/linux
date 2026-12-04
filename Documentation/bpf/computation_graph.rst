@@ -517,6 +517,11 @@ The rules for the code of a queue are:
   does not sleep.
 - A drop kfunc is not ``KF_SLEEPABLE``. A program calls it with the
   continuation in its hands, where the verifier lets nothing sleep.
+- A bare frame of a host has no header that names its program, so
+  ``bpf_coro_resumed_by()`` cannot be asked about it. If such a frame waits
+  in a program queue, the dequeue kfunc calls ``bpf_coro_prog_resumed_by()``
+  with the program that the keeper knows from its attachment. It puts no
+  program: the attachment holds it, not the frame.
 
 The test module shows all of this except a host, see
 ``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.

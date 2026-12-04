@@ -71,6 +71,7 @@ bool bpf_coro_keep(void *frame);
 bool bpf_coro_destroy(void *frame);
 void bpf_coro_destroy_later(void *frame, struct llist_head *list);
 void bpf_coro_destroy_list(struct llist_head *list);
+bool bpf_coro_prog_resumed_by(const struct bpf_prog *prog, const struct bpf_prog_aux *aux);
 bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux);
 bool bpf_coro_run_bh(const struct bpf_prog *prog, void *frame);
 bool bpf_coro_run_task(const struct bpf_prog *prog, void *frame);
