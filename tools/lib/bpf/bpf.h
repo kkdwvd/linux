@@ -131,9 +131,15 @@ struct bpf_prog_load_opts {
 
 	/* the program whose parked coroutine frames the new program calls */
 	__u32 coro_prog_fd;
+	/*
+	 * The form for several programs: coro_prog_cnt file descriptors, and
+	 * coro_prog_fd is 0.
+	 */
+	const int *coro_prog_fds;
+	__u32 coro_prog_cnt;
 	size_t :0;
 };
-#define bpf_prog_load_opts__last_field coro_prog_fd
+#define bpf_prog_load_opts__last_field coro_prog_cnt
 
 LIBBPF_API int bpf_prog_load(enum bpf_prog_type prog_type,
 			     const char *prog_name, const char *license,
