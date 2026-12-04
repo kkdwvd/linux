@@ -128,7 +128,8 @@ static inline u32 bpf_compute_park_ctx(enum bpf_prog_type type)
  * struct bpf_compute_resource - a kind of resource that an invocation can hold
  * @name: used in messages
  * @keep_ns: how long an invocation that holds this resource may stay pending in a queue.
- *	0 means it must not wait at all, like with a spinlock held.
+ *	0 means it must not wait at all, like with a spinlock held: a program does not
+ *	sleep while it holds such an invocation either.
  *	BPF_COMPUTE_KEEP_INF means nobody waits for the resource.
  * @ctx: the context properties needed to handle the resource. The caller of an operation
  *	that acquires or releases the resource needs them, and so does the caller of an end

@@ -126,7 +126,8 @@ edges ``KF_CORO_DEQ``, see Documentation/bpf/kfuncs.rst.
 
 A resource has a name, a keep time, and the context properties that are
 needed to handle it. ``keep_ns = 0`` means that an invocation which holds the
-resource must not wait at all, like code that holds a spinlock.
+resource must not wait at all, like code that holds a spinlock: no queue
+takes it, and a program does not sleep while it holds it.
 ``BPF_COMPUTE_KEEP_INF`` means that nobody waits for the resource.
 
 The resources that an invocation holds are derived from the edges.
@@ -383,6 +384,22 @@ the code started in. It checks that:
   RCU, with no lock held, and in a context with no atomic property. It calls
   the destroy function in a read section of RCU, like the functions of every
   other continuation.
+- Code does not sleep while it holds a continuation that it took out of a
+  queue. The invocation is not in the queue any more, so the kernel cannot
+  take it back, and whatever waits for the invocation waits for the program.
+  The program calls or drops the continuation first. Only the call of the
+  continuation itself may sleep, if its queue has ``BPF_COMPUTE_Q_SLEEPS``.
+  The message is "cannot sleep with a continuation of queue ...". A global
+  function is verified alone and does not see what its caller holds. If a
+  caller holds a continuation, the function is verified as code that does
+  not sleep.
+- Code does not sleep either while it holds an invocation with a resource
+  whose keep time is 0. Such an invocation must not wait in a queue, and it
+  waits as long in a program that sleeps. The program releases the resource
+  first. The message is "cannot sleep while the invocation of path ... holds
+  resource ..., which must not wait". A global function that is called with
+  such an invocation is verified as code that does not sleep, and a landing
+  pad does not sleep there.
 
 The verifier log shows the role behind the id of a reference, and the
 context that the code started in::
@@ -405,6 +422,11 @@ A pad runs in the context that the code started in. If that context is
 atomic, the pad cannot call a kfunc that may sleep. A program is rejected if
 the kernel could cancel it there while it holds a reference whose release
 may sleep.
+
+A pad does not sleep either while the program holds a continuation, because
+it may drop the continuation after another pointer. A program is rejected if
+the kernel could cancel it where it holds both a continuation and a reference
+whose release may sleep.
 
 3.3 The subsystem
 -----------------
@@ -467,6 +489,8 @@ The rules for the code of a queue are:
   read section of RCU. The kernel takes an invocation of such a queue back
   with ``bpf_coro_destroy()``, as for every other queue. The destroy function
   does not sleep.
+- A drop kfunc is not ``KF_SLEEPABLE``. A program calls it with the
+  continuation in its hands, where the verifier lets nothing sleep.
 
 The test module shows all of this except a host, see
 ``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.
