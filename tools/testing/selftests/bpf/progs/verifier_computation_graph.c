@@ -2265,3 +2265,45 @@ int timer_no_task(void *ctx)
 	bpf_timer_set_callback(&elem->timer, timer_serves);
 	return 0;
 }
+
+/*
+ * The kfuncs are those of the type too. bpf_testmod has bpf_kfunc_coro_result() for syscall
+ * programs alone: the continuation of the queue "worker" calls it in a frame of the member
+ * start(),
+ */
+static __noinline __used void worked_calls_result(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_kfunc_coro_result(0);
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(ok_queue_type_kfunc, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, job_work_first, worked_calls_result, destroy);
+	return 0;
+}
+CASE(case_ok_queue_type_kfunc, START(ok_queue_type_kfunc));
+
+/* and the continuation of the queue "later", which is code of the member, cannot. */
+static __noinline __used void later_calls_result(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_kfunc_coro_result(0);
+	bpf_testmod_job_abandon((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(queue_no_type_kfunc, struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_prepare(job);
+	SUSPEND(job, bpf_testmod_job_defer, later_calls_result, destroy);
+	return 0;
+}
+CASE(case_queue_no_type_kfunc, START(queue_no_type_kfunc));

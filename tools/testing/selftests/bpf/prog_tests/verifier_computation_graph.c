@@ -179,6 +179,9 @@ static const struct {
 	{ "timer_no_task",
 	  "kfunc bpf_testmod_job_sys_next needs a context with task, but nothing is known about the context of this code",
 	  .timer = true },
+	{ "case_ok_queue_type_kfunc" },
+	{ "case_queue_no_type_kfunc",
+	  "calling kernel function bpf_kfunc_coro_result is not allowed" },
 };
 
 static char log_buf[1 << 20];
