@@ -11,6 +11,7 @@
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
 #include "bpf_misc.h"
+#include "bpf_experimental.h"
 #include "xrp_ext.h"
 
 char _license[] SEC("license") = "GPL";
@@ -48,6 +49,25 @@ struct {
 	__type(value, struct dev_slot);
 } devs SEC(".maps");
 
+struct work_elem {
+	struct bpf_wq wq;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct work_elem);
+} works SEC(".maps");
+
+/* User space writes 1. The callback of the bpf_wq then submits its frame. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} go SEC(".maps");
+
 int dev_fd;
 /*
  * A count that a continuation carries across a suspension starts from a value that the
@@ -65,6 +85,9 @@ __u64 chain_last[NR_CHAINS];
 /* How often each chain ended. */
 __u64 chain_ends[NR_CHAINS];
 __u64 started;
+
+/* The callback of the bpf_wq has its frame. It has suspended it. */
+__u64 wq_holds, wq_done;
 
 /* read_xrp(): the program got the request of its read a second time. */
 __u64 opened_twice;
@@ -202,6 +225,65 @@ int req_round_trip(void *ctx)
 		return -1;
 	bpf_xrp_req_free(req);
 	return 0;
+}
+
+/*
+ * The callback of a bpf_wq is code of the syscall program. It runs in a read section of RCU
+ * Tasks Trace, and with no reference to the program once the bpf_wq is gone. It takes a
+ * request and a frame while the program is there, and waits until user space says go, or
+ * for five seconds. The last reference of the program goes meanwhile. Then it suspends the
+ * frame into the first read. The driver cannot keep the frame of a program that is going
+ * away, so it takes the chain back with the destroy function.
+ */
+static int wq_submits(void *map, int *key, void *value)
+{
+	__u64 begin = bpf_ktime_get_ns(), *gop;
+	struct bpf_xrp_req *req;
+	bool stop = false;
+	__u32 idx = 0;
+	__u64 *f;
+	int i, j;
+
+	req = req_alloc();
+	if (!req)
+		return 0;
+	f = chain_frame(req);
+	if (!f) {
+		bpf_xrp_req_free(req);
+		return 0;
+	}
+	wq_holds = 1;
+	bpf_for(i, 0, 1000) {
+		bpf_for(j, 0, 1000000) {
+			gop = bpf_map_lookup_elem(&go, &idx);
+			if ((gop && *gop) || bpf_ktime_get_ns() - begin > 5000000000ULL) {
+				stop = true;
+				break;
+			}
+		}
+		if (stop)
+			break;
+	}
+	bpf_xrp_submit(req, start_addr, f);
+	wq_done = 1;
+	return 0;
+}
+
+SEC("syscall")
+int start_wq(void *ctx)
+{
+	struct work_elem init = {}, *w;
+	__u32 idx = 0;
+
+	bpf_map_update_elem(&works, &idx, &init, 0);
+	w = bpf_map_lookup_elem(&works, &idx);
+	if (!w)
+		return -1;
+	if (bpf_wq_init(&w->wq, &works, 0))
+		return -2;
+	if (bpf_wq_set_callback(&w->wq, wq_submits, 0))
+		return -3;
+	return bpf_wq_start(&w->wq, 0) ? -4 : 0;
 }
 
 static __noinline __used void scratch_destroy(void *frame)
