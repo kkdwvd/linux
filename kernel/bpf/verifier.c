@@ -229,6 +229,7 @@ static bool is_kfunc_arg_coro_offer(const struct btf *btf, const struct btf_para
 static enum bpf_prog_type state_prog_type(const struct bpf_verifier_env *env,
 					  const struct bpf_verifier_state *st);
 static enum bpf_prog_type coro_handle_type(const struct bpf_reg_state *reg);
+static bool coro_handle_sleeps(const struct bpf_reg_state *reg);
 static enum bpf_prog_type coro_park_type(struct bpf_verifier_env *env, const struct bpf_insn *insn);
 static enum bpf_prog_type coro_park_kfunc_type(const struct bpf_insn *insn);
 static int check_compute_resumer(struct bpf_verifier_env *env, u8 path,
@@ -7599,6 +7600,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = reg->id;
 		mark_reg_known_zero(env, regs, value_regno);
 		regs[value_regno].type = PTR_TO_CORO_FUNC;
+		regs[value_regno].coro_destroy = off == BPF_REG_SIZE;
 		/* gone with the frame, and of that frame only */
 		regs[value_regno].parent_id = ret;
 		return 0;
@@ -14044,7 +14046,11 @@ static int check_func_callx_set(struct bpf_verifier_env *env, int regno, int *in
  *   this program. An extension replaces a global function of another one, which a continuation
  *   or an async callback of that one may call: it calls no parked frame.
  * - The callee is code that does not sleep, see push_coro_suspend(): the call is in a read
- *   section of RCU.
+ *   section of RCU. The resume function of a frame that comes out of a queue that is served
+ *   where code may sleep is the exception, see coro_handle_sleeps(). It may sleep, so the
+ *   caller is where a kfunc that sleeps may be called, in no read section of RCU. The
+ *   destroy function of such a frame does not sleep: its call is in a read section of RCU
+ *   like the others.
  * - The time slice of may_goto is the callee's own, see bpf_do_misc_fixups().
  * - The kernel unwinds the callee where it unwinds any function, and the callee leaves with
  *   cancel_exit, see push_coro_resume_cb(). That comes back to this call like cancel_exit of a
@@ -14061,6 +14067,8 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	const struct bpf_func_state *root = st->frame[0];
 	const struct bpf_reference_state *ref;
 	const struct bpf_computation_graph *g;
+	bool sleeps = !fn->coro_destroy && coro_handle_sleeps(frame);
+	const char *queue_name = NULL;
 	int err, call_idx = *insn_idx;
 	u8 path, queue;
 
@@ -14104,6 +14112,7 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			verbose(env, "R1 is not a continuation that a kfunc took out of a queue\n");
 			return -EACCES;
 		}
+		queue_name = g->queues[queue].name;
 		err = check_compute_resumer(env, path, &g->queues[queue]);
 		err = err ?: check_compute_ctx(env, g->queues[queue].ctx, "a continuation of queue",
 					       g->queues[queue].name);
@@ -14111,7 +14120,7 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return err;
 	}
 	bpf_find_containing_subprog(env, call_idx)->calls_parked = true;
-	if (!in_rcu_cs(env)) {
+	if (!sleeps && !in_rcu_cs(env)) {
 		verbose(env, "a parked coro_frame is called in a read section of RCU\n");
 		return -EACCES;
 	}
@@ -14127,6 +14136,12 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	err = release_reference(env, frame->id);
 	if (err)
 		return err;
+	/* The callee may sleep. The caller is where it may sleep itself. */
+	if (sleeps && !in_sleepable_context(env)) {
+		verbose(env, "a continuation of queue %s may sleep, and it is called in %s\n",
+			queue_name, non_sleepable_context_description(env));
+		return -EACCES;
+	}
 	clear_caller_saved_regs(env, regs);
 	invalidate_outgoing_stack_args(env, caller);
 	mark_reg_unknown(env, regs, BPF_REG_0);
@@ -16566,6 +16581,24 @@ static enum bpf_prog_type coro_park_type(struct bpf_verifier_env *env, const str
 }
 
 /*
+ * Does the kfunc that @insn calls suspend a frame whose resume function may sleep? It does if
+ * it suspends into a queue that is served where code may sleep, see BPF_COMPUTE_Q_SLEEPS,
+ * whether the kernel resumes from the queue or programs do. Like coro_park_type(), the insn
+ * is enough to tell.
+ */
+static bool coro_park_sleeps(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_compute_queue *q;
+	struct btf *btf;
+
+	if (!bpf_pseudo_kfunc_call(insn))
+		return false;
+	btf = find_kfunc_desc_btf_cached(env, insn->off);
+	q = IS_ERR(btf) ? NULL : bpf_compute_enq_queue(btf, insn->imm);
+	return q && (q->flags & BPF_COMPUTE_Q_SLEEPS);
+}
+
+/*
  * Return the type of program that calls the frame that @reg points to. The frame is either
  * one that a program parked, or a continuation that a kfunc took out of a queue of a
  * computation graph. Returns 0 if @reg is neither.
@@ -16584,6 +16617,24 @@ static enum bpf_prog_type coro_handle_type(const struct bpf_reg_state *reg)
 	path = bpf_compute_handle(reg->btf, reg->btf_id, &queue);
 	g = bpf_compute_path(path);
 	return g ? g->queues[queue].type : BPF_PROG_TYPE_UNSPEC;
+}
+
+/*
+ * Was the resume function of the frame that @reg points to verified as code that may sleep?
+ * See coro_park_sleeps(): it was if a kfunc took the frame out of a queue that is served
+ * where code may sleep. The resume function of a frame that a program parked does not sleep,
+ * and no destroy function does.
+ */
+static bool coro_handle_sleeps(const struct bpf_reg_state *reg)
+{
+	const struct bpf_computation_graph *g;
+	u8 path, queue;
+
+	if (base_type(reg->type) != PTR_TO_BTF_ID)
+		return false;
+	path = bpf_compute_handle(reg->btf, reg->btf_id, &queue);
+	g = bpf_compute_path(path);
+	return g && (g->queues[queue].flags & BPF_COMPUTE_Q_SLEEPS);
 }
 
 /*
@@ -18393,6 +18444,9 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  *   pad_can_sleep() in pads.c.
  * - When a program is cancelled, its landing pad ends an invocation with an end kfunc that
  *   is valid at the node of the invocation, see compute_release() in pads.c.
+ * - The resume function of a queue that is served where code may sleep is verified as code
+ *   that may sleep, see coro_park_sleeps(). A program calls such a continuation only where
+ *   it may sleep itself, see check_coro_callx(). The destroy function does not sleep.
  *
  * Two states that differ in any of this are never joined. The references are compared in
  * same_refs(), and the context of the first frame is part of the join_key.
@@ -19102,6 +19156,7 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 	struct bpf_func_state *callee;
 	struct bpf_reg_state *reg;
 	bool parked = type;
+	bool sleeps;
 	int i;
 
 	/*
@@ -19159,9 +19214,22 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 	 * of the continuation acquired what the frame carried, see bpf_pad_no_slots()
 	 */
 	info->no_slots |= BIT(BPF_PAD_GROUP_REFS);
-	async_cb = push_async_cb(env, env->subprog_info[subprog].start, insn_idx, subprog, false);
+	/*
+	 * The resume function of a queue that is served where code may sleep is verified as
+	 * code that may sleep, see coro_park_sleeps(). Whoever resumes it is in no read section
+	 * of RCU: the kernel, see bpf_coro_run_sleepable(), or a program, see
+	 * check_coro_callx(). The program runs sleepable code then, like one with a bpf_wq
+	 * callback, see mark_sleepable_async_cb().
+	 *
+	 * The destroy function does not sleep. The kernel runs it where it takes an invocation
+	 * back, and a landing pad of a program that drops the continuation leads to it.
+	 */
+	sleeps = !destroy && coro_park_sleeps(env, &env->prog->insnsi[insn_idx]);
+	async_cb = push_async_cb(env, env->subprog_info[subprog].start, insn_idx, subprog, sleeps);
 	if (IS_ERR(async_cb))
 		return PTR_ERR(async_cb);
+	if (sleeps)
+		env->sleepable_async_cb = true;
 	callee = async_cb->frame[0];
 	callee->in_async_callback_fn = true;
 	callee->coro_suspend_site = insn_idx + 1;
@@ -19398,7 +19466,9 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 	 * destroyed by the kernel when nothing does, see bpf_coro_drop(): it needs both functions.
 	 * Whoever calls them is in a read section of RCU. The continuation is verified as code
 	 * that does not sleep, see push_coro_resume_cb(), also where the code that parks may:
-	 * a sleepable program and a callback that may sleep park like any other code.
+	 * a sleepable program and a callback that may sleep park like any other code. The
+	 * resume function of a queue that is served where code may sleep is the exception, see
+	 * coro_park_sleeps().
 	 */
 	if (coro_park_type(env, &env->prog->insnsi[insn_idx])) {
 		if (destroy < 0) {

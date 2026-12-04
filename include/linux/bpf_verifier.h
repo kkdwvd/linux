@@ -207,6 +207,13 @@ struct bpf_reg_state {
 			/* if not 0: one of env->func_sets[func_set - 1], subprogno is 0 */
 			u32 func_set;
 		};
+
+		/*
+		 * For PTR_TO_CORO_FUNC: the function was loaded from the second slot of the
+		 * frame. It is the destroy function, which never sleeps, see
+		 * check_coro_callx().
+		 */
+		bool coro_destroy;
 	};
 	/*
 	 * Tracks the parent object this register was derived from.

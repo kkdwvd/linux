@@ -220,6 +220,15 @@ continuations of several programs, for example the program that a thread of
 an executor runs. The dequeue kfunc gives it no continuation of a program
 that it is not bound to.
 
+A queue with ``BPF_COMPUTE_Q_SLEEPS`` is served where code may sleep. The
+resume functions of its continuations are verified as code that may sleep,
+like a sleepable program. The context of such a queue has
+``BPF_COMPUTE_CTX_TASK`` and no property of ``BPF_COMPUTE_CTX_ATOMIC``.
+``BPF_COMPUTE_CTX_TASK`` alone does not allow sleeping. It says that a task
+runs the code, and a task cannot sleep everywhere. A kernel queue and a
+program queue can have the flag. A custom queue cannot. The destroy function
+of a frame never sleeps, in any queue.
+
 2.4 Edges
 ---------
 
@@ -311,6 +320,8 @@ message. The rules are:
    as its opener lends it.
 8. An invocation cannot pass an ordered queue in line. An ordered queue that
    programs resume is of struct_ops type.
+9. A queue whose continuations may sleep is served in a task, in a context
+   with no atomic property. A custom queue cannot have such continuations.
 
 Registration also resolves the names against BTF and checks the prototypes of
 the kfuncs.
@@ -364,6 +375,14 @@ the code started in. It checks that:
   ``KF_SLEEPABLE``.
 - Code cannot sleep while its context is atomic, also in a sleepable
   program.
+- The resume function of a queue with ``BPF_COMPUTE_Q_SLEEPS`` may sleep. It
+  is verified like the code of a sleepable program: it is in no read section
+  of RCU unless it takes one. The destroy function cannot sleep.
+- A program calls the resume function of such a continuation only where it
+  may sleep itself. That is in a sleepable program, outside a read section of
+  RCU, with no lock held, and in a context with no atomic property. It calls
+  the destroy function in a read section of RCU, like the functions of every
+  other continuation.
 
 The verifier log shows the role behind the id of a reference, and the
 context that the code started in::
@@ -442,6 +461,12 @@ The rules for the code of a queue are:
   invocation itself when it takes it back. Such a frame holds nothing but
   the host and has no destroy function. Its keeper follows the rules for
   hosts in ``kernel/bpf/coro.c`` and does not call ``bpf_coro_keep()``.
+- The kernel resumes a frame of a queue with ``BPF_COMPUTE_Q_SLEEPS`` with
+  ``bpf_coro_run_sleepable()`` instead of ``bpf_coro_run()``. The caller is a
+  task that may sleep. It holds no lock that forbids sleeping and is in no
+  read section of RCU. The kernel takes an invocation of such a queue back
+  with ``bpf_coro_destroy()``, as for every other queue. The destroy function
+  does not sleep.
 
 The test module shows all of this except a host, see
 ``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.

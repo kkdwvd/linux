@@ -172,6 +172,23 @@ struct bpf_compute_resource {
  * context is the one that every program of its type resumes in, see bpf_compute_park_ctx().
  */
 #define BPF_COMPUTE_Q_CUSTOM	BIT(1)
+/*
+ * The queue is served where code may sleep. Its continuations are verified as code that may
+ * sleep, like a sleepable program. The context of the queue has BPF_COMPUTE_CTX_TASK and no
+ * property of BPF_COMPUTE_CTX_ATOMIC. BPF_COMPUTE_CTX_TASK alone does not say this: it says
+ * that a task runs the code, and a task cannot sleep everywhere.
+ *
+ * The kernel resumes a frame of such a queue with bpf_coro_run_sleepable(). A program calls
+ * a continuation of such a queue only where it may sleep itself, outside a read section of
+ * RCU.
+ *
+ * The destroy function of a frame does not sleep, in this queue as in every other. The
+ * kernel runs it where it takes an invocation back.
+ *
+ * A BPF_COMPUTE_Q_CUSTOM queue cannot have this flag: the continuation of a parked frame
+ * does not sleep.
+ */
+#define BPF_COMPUTE_Q_SLEEPS	BIT(2)
 
 /* What a queue does with a new invocation when it is full, see @cap. */
 enum bpf_compute_full {
