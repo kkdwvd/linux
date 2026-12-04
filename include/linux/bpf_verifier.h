@@ -373,6 +373,8 @@ enum bpf_compute_ref {
 	BPF_COMPUTE_REF_HANDLE,
 };
 
+struct bpf_compute_entry;
+
 struct bpf_reference_state {
 	/* Each reference object has a type. Ensure REF_TYPE_PTR is zero to
 	 * default to pointer reference on zero initialization of a state.
@@ -1773,6 +1775,8 @@ struct bpf_subprog_info {
 	bool coro_parked: 1;
 	/* it has callx of a function of a parked coroutine frame, see check_coro_callx() */
 	bool calls_parked: 1;
+	/* it takes a continuation out of an ordered queue, see check_compute_ordered() */
+	bool takes_ordered: 1;
 	bool is_exception_cb: 1;
 	/* bpf_loop() or bpf_for_each_map_elem() call it in a loop */
 	bool is_loop_cb: 1;
@@ -2100,6 +2104,12 @@ struct bpf_verifier_env {
 	struct bpf_prog *prog;		/* eBPF program being verified */
 	const struct bpf_verifier_ops *ops;
 	struct module *attach_btf_mod;	/* The owner module of prog->aux->attach_btf */
+	/*
+	 * The computation graph path that lists the struct_ops member of the program, and its
+	 * entry. 0 and NULL if no path lists it. See compute_enter() in verifier.c.
+	 */
+	const struct bpf_compute_entry *compute_entry;
+	u8 compute_entry_path;
 	struct bpf_verifier_stack_elem *head; /* stack of verifier states to be processed */
 	bool strict_alignment;		/* perform strict pointer alignment checks */
 	bool test_reg_invariants;	/* fail verification on register invariants violations */
