@@ -84,6 +84,18 @@
 #define KF_PERFMON      (1 << 18) /* kfunc requires CAP_PERFMON */
 #define KF_ITER_RET_INDEPENDENT (1 << 19) /* next result outlives the current element */
 #define KF_RELEASE_CTX  (1 << 20) /* kfunc consumes the program context passed as its first argument */
+/*
+ * The kfunc suspends an invocation of a path into a queue. It takes the coroutine frame
+ * that holds the invocation. It is a BPF_COMPUTE_ENQ edge in the computation graph of the path,
+ * see <linux/bpf_computation_graph.h>.
+ */
+#define KF_CORO_ENQ     (1 << 21)
+/*
+ * The kfunc takes a suspended invocation out of a queue, and the program resumes it. The
+ * kfunc returns a pointer to the handle of the queue. It is a BPF_COMPUTE_DEQ edge. Use it
+ * together with KF_ACQUIRE and KF_RET_NULL.
+ */
+#define KF_CORO_DEQ     (1 << 22)
 
 /*
  * Tag marking a kernel function as a kfunc. This is meant to minimize the
