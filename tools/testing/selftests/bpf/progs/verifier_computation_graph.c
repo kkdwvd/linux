@@ -1246,3 +1246,169 @@ int sys_handle_pad_sleeps(void *ctx)
 	bpf_iter_kmem_cache_destroy(&it);
 	return 0;
 }
+
+/*
+ * A program that is no member of the struct_ops gets its job from the open kfunc. The job
+ * is at "ready" once the program has checked the pointer. The program ends the job or
+ * suspends it, like a job that the kernel passed in.
+ */
+SEC("syscall")
+int ok_open(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (job)
+		bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The worker of the module resumes the job at "worked", in a task. */
+static __noinline __used void ok_worked(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+#define job_work_first(frame)	bpf_testmod_job_work(0, frame)
+
+SEC("syscall")
+int ok_open_suspends(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	SUSPEND(job, job_work_first, ok_worked, destroy);
+	return 0;
+}
+
+/* The landing pad ends a job that the program opened. */
+SEC("syscall")
+int ok_open_throws(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	if (counter)
+		bpf_throw(0);
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The pad tests the pointer first if the program has not: the kfunc may have returned NULL. */
+SEC("syscall")
+int ok_open_throws_unchecked(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (counter)
+		bpf_throw(0);
+	if (job)
+		bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* A member of the struct_ops can open a second job, to make a request of the path. */
+SEC("struct_ops/start")
+int BPF_PROG(ok_member_opens, struct bpf_testmod_job *job)
+{
+	struct bpf_testmod_job *req = bpf_testmod_job_open(1);
+
+	if (req)
+		bpf_testmod_job_abandon(req);
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+CASE(case_ok_member_opens, START(ok_member_opens));
+
+/* The job that the program opened is a reference: the program cannot return with it. */
+SEC("syscall")
+int open_leak(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	counter++;
+	return 0;
+}
+
+/* The kfunc may return NULL: the program has no job before it has checked. */
+SEC("syscall")
+int open_no_check(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The job starts at "ready", and bpf_testmod_job_prepare() is an edge from "new". */
+SEC("syscall")
+int open_wrong_node(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	bpf_testmod_job_prepare(job);
+	bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* The open edge needs a task, and nothing is known about where a tc program runs. */
+SEC("tc")
+int open_wrong_ctx(struct __sk_buff *skb)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (job)
+		bpf_testmod_job_abandon(job);
+	return 0;
+}
+
+/* A frame holds one job: not the job of the member and one that the member opened. */
+SEC("struct_ops/start")
+int BPF_PROG(open_two_in_frame, struct bpf_testmod_job *job)
+{
+	struct bpf_testmod_job *req;
+	__u64 *f;
+
+	bpf_testmod_job_prepare(job);
+	req = bpf_testmod_job_open(1);
+	if (!req) {
+		bpf_testmod_job_abandon(job);
+		return 0;
+	}
+	f = bpf_coro_frame_alloc(32, NULL);
+	if (!f) {
+		bpf_testmod_job_abandon(req);
+		bpf_testmod_job_abandon(job);
+		return 0;
+	}
+	f[0] = (__u64)resume_abandon;
+	f[1] = (__u64)destroy;
+	f[2] = (__u64)job;
+	f[3] = (__u64)req;
+	bpf_testmod_job_defer(f);
+	return 0;
+}
+CASE(case_open_two_in_frame, START(open_two_in_frame));
+
+/*
+ * The members of the struct_ops resume the queue "served". A syscall program has a job of
+ * its own now, but it still cannot suspend it into that queue.
+ */
+SEC("syscall")
+int open_hands_served(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (!job)
+		return 0;
+	SUSPEND(job, bpf_testmod_job_defer, ok_later, destroy);
+	return 0;
+}
