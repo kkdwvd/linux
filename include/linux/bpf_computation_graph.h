@@ -245,8 +245,11 @@ enum bpf_compute_drop {
  *	context. A program that resumes a continuation must run in a context that has it.
  * @type: the program type that resumes continuations, if a program does. This applies to
  *	queues with a @handle and to BPF_COMPUTE_Q_CUSTOM queues. The continuation is
- *	verified as code of that type. Leave it as BPF_PROG_TYPE_UNSPEC if only the kernel
- *	resumes. In that case the type comes from the host of the frame or from the
+ *	verified as code of that type. A queue that only the kernel resumes can set it too.
+ *	The kernel then resumes the continuations, and runs the destroy functions, where
+ *	programs of that type run. This cannot be BPF_PROG_TYPE_STRUCT_OPS, because each
+ *	struct_ops has kfuncs of its own. If such a queue leaves it as
+ *	BPF_PROG_TYPE_UNSPEC, the type comes from the host of the frame or from the
  *	suspending code (see __coro_defer and __coro_suspend in
  *	Documentation/bpf/kfuncs.rst).
  * @handle: the name of the struct that represents a continuation taken out of this queue.
@@ -444,7 +447,7 @@ struct bpf_computation_graph {
 #define BPF_COMPUTE_RESOURCE(_name, _keep_ns, ...)				\
 	{ .name = _name, .keep_ns = _keep_ns, ##__VA_ARGS__ }
 
-/* A queue that only the kernel resumes. Optional: .flags, .cap, .full, .drop. */
+/* A queue that only the kernel resumes. Optional: .flags, .cap, .full, .drop, .type. */
 #define BPF_COMPUTE_KERNEL_QUEUE(_name, _ctx, ...)				\
 	{ .name = _name, .ctx = _ctx, ##__VA_ARGS__ }
 
