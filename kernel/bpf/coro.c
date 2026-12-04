@@ -1547,6 +1547,12 @@ static void bpf_coro_drop(void *frame, struct bpf_coro_drops *drops)
  * in its host (__coro_defer) holds nothing but the host, and its keeper follows the rules
  * under "Hosts": it holds the program with bpf_prog_inc_not_zero(), and where that fails
  * it ends the invocation itself, as it does when it takes one back.
+ *
+ * A bare frame of a host can wait in a queue that programs resume as well. Nothing in front
+ * of it says whose it is, so its keeper cannot ask bpf_coro_resumed_by(). The keeper knows
+ * the program by where it is attached. It hands the frame out only if
+ * bpf_coro_prog_resumed_by() allows the program that asks, and it puts nothing: the
+ * attachment holds the program, not the frame.
  */
 
 /**
@@ -1661,8 +1667,8 @@ static bool bpf_coro_bound_to(const struct bpf_prog_aux *aux, const struct bpf_p
 }
 
 /**
- * bpf_coro_resumed_by - can a program resume a frame that it takes out of a queue?
- * @frame: a frame in a queue that programs resume
+ * bpf_coro_prog_resumed_by - can a program resume the frames of another program?
+ * @prog: the program of a frame in a queue that programs resume
  * @aux: the program that asks for a continuation
  *
  * A program calls the continuation directly, with no kernel code in between. So the code of
@@ -1674,11 +1680,12 @@ static bool bpf_coro_bound_to(const struct bpf_prog_aux *aux, const struct bpf_p
  *   that may sleep can run for longer than that, so bpf_coro_prog_release() waits for it.
  *
  * The kfunc that takes a continuation out of the queue skips every frame for which this
- * returns false.
+ * returns false. The keeper of bare frames in a host calls it with the program of its
+ * attachment: a bare frame has no header that names its program. A frame with a header is
+ * asked with bpf_coro_resumed_by().
  */
-bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux)
+bool bpf_coro_prog_resumed_by(const struct bpf_prog *prog, const struct bpf_prog_aux *aux)
 {
-	const struct bpf_prog *prog = bpf_coro_frame_prog(frame);
 	const struct bpf_map *map;
 
 	if (prog->aux == aux || bpf_coro_bound_to(aux, prog))
@@ -1689,6 +1696,19 @@ bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux)
 	map = rcu_access_pointer(aux->st_ops_assoc);
 	return !IS_ERR_OR_NULL(map) && map != BPF_PTR_POISON &&
 	       map == rcu_access_pointer(prog->aux->st_ops_assoc);
+}
+EXPORT_SYMBOL_GPL(bpf_coro_prog_resumed_by);
+
+/**
+ * bpf_coro_resumed_by - can a program resume a frame that it takes out of a queue?
+ * @frame: a frame in a queue that programs resume, one that has a header
+ * @aux: the program that asks for a continuation
+ *
+ * bpf_coro_prog_resumed_by() for the program of @frame.
+ */
+bool bpf_coro_resumed_by(void *frame, const struct bpf_prog_aux *aux)
+{
+	return bpf_coro_prog_resumed_by(bpf_coro_frame_prog(frame), aux);
 }
 EXPORT_SYMBOL_GPL(bpf_coro_resumed_by);
 
