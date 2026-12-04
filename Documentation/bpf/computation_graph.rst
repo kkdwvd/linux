@@ -1,0 +1,592 @@
+.. SPDX-License-Identifier: GPL-2.0
+
+==================
+Computation graphs
+==================
+
+A computation graph describes a kernel path that BPF programs can steer. The
+subsystem that owns the path writes the graph once. The verifier then checks
+every program against it, and the subsystem enforces at run time what cannot
+be decided before a program runs.
+
+This document explains what a graph says, who enforces which part of it, what
+a subsystem has to do, and why the design is the way it is.
+``include/linux/bpf_computation_graph.h`` has the data structures.
+
+1. The model
+============
+
+One run of a path for one object is an *invocation*: one folio that is
+reclaimed, one packet that is received, one send. A BPF program sees an
+invocation as a referenced pointer to that object.
+
+A graph has *nodes* and *edges*. A node is a place where an invocation can
+be. An edge moves the invocation from one node to the next. There are three
+main kinds of edges:
+
+- An *operation* is a kfunc that runs kernel code from start to end, in the
+  context of its caller.
+- A *suspension* puts the coroutine frame that holds the invocation into a
+  *queue*. Whoever serves the queue resumes the frame later, in the context
+  of the queue.
+- An *end* gives the invocation back to the kernel.
+
+An invocation can hold *resources*, such as a locked folio or a buffer. An
+edge says which resources it acquires and releases. Each resource has a *keep
+time*: how long an invocation that holds it may wait in a queue. The smallest
+keep time of the resources held at a node is the *lease* of that node.
+
+Code runs in a *context*, which is a set of properties such as "process
+context of a task" or "bottom halves are disabled". An entry or a queue
+promises properties. An edge or a resource requires properties.
+
+2. Writing a graph
+==================
+
+The test module of the BPF selftests has a small path, in
+``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.h``:
+
+.. code-block:: c
+
+	/* The room of each queue of the module. A job that finds a queue full is taken back. */
+	#define JOB_Q_CAP	16
+	#define JOB_Q_POLICY	.cap = JOB_Q_CAP, .full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_ABANDON
+
+	static const struct bpf_compute_resource bpf_testmod_job_res[] = {
+		[JOB_BUF] = BPF_COMPUTE_RESOURCE("buf", BPF_COMPUTE_KEEP_INF),
+		[JOB_PIN] = BPF_COMPUTE_RESOURCE("pin", 0, .ctx = BPF_COMPUTE_CTX_BH_OFF),
+	};
+
+	static const struct bpf_compute_queue bpf_testmod_job_queues[] = {
+		[JOB_Q_LATER] = BPF_COMPUTE_KERNEL_QUEUE("later", BPF_COMPUTE_CTX_BH_OFF, JOB_Q_POLICY),
+		[JOB_Q_SERVED] = BPF_COMPUTE_PROG_QUEUE("served", BPF_COMPUTE_CTX_TASK,
+							BPF_PROG_TYPE_STRUCT_OPS, "bpf_testmod_job_cont",
+							.flags = BPF_COMPUTE_Q_ORDERED, JOB_Q_POLICY),
+		[JOB_Q_SYS] = BPF_COMPUTE_PROG_QUEUE("sys", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
+						     "bpf_testmod_job_sys", JOB_Q_POLICY),
+		[JOB_Q_KEPT] = BPF_COMPUTE_CUSTOM_QUEUE("kept", BPF_PROG_TYPE_SYSCALL),
+	};
+
+	static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
+		BPF_COMPUTE_OP("bpf_testmod_job_prepare", JOB_NEW, JOB_READY, .acq = BIT(JOB_BUF)),
+		BPF_COMPUTE_OP("bpf_testmod_job_try_prepare", JOB_NEW, JOB_READY, .acq = BIT(JOB_BUF),
+			       .flags = BPF_COMPUTE_E_DECLINES),
+		BPF_COMPUTE_OP("bpf_testmod_job_pin", JOB_READY, JOB_PINNED, .acq = BIT(JOB_PIN)),
+		BPF_COMPUTE_OP("bpf_testmod_job_unpin", JOB_PINNED, JOB_READY, .rel = BIT(JOB_PIN)),
+		BPF_COMPUTE_READ("bpf_testmod_job_id"),
+		BPF_COMPUTE_READ("bpf_testmod_job_tid", .ctx = BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_ENQ("bpf_testmod_job_defer", JOB_READY, JOB_LATER, JOB_Q_LATER),
+		BPF_COMPUTE_ENQ("bpf_testmod_job_hand", JOB_LATER, JOB_SERVED, JOB_Q_SERVED),
+		BPF_COMPUTE_DEQ("bpf_testmod_job_next", JOB_Q_SERVED, .ctx = BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_DROP("bpf_testmod_job_cont_drop", JOB_Q_SERVED),
+		BPF_COMPUTE_ENQ("bpf_testmod_job_send", JOB_READY, JOB_SENT, JOB_Q_SYS),
+		BPF_COMPUTE_DEQ("bpf_testmod_job_sys_next", JOB_Q_SYS, .ctx = BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_DROP("bpf_testmod_job_sys_drop", JOB_Q_SYS),
+		BPF_COMPUTE_PARK(JOB_SENT, JOB_KEPT, JOB_Q_KEPT),
+		BPF_COMPUTE_END("bpf_testmod_job_done", JOB_SERVED, .ctx = BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_END("bpf_testmod_job_done", JOB_KEPT, .ctx = BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_END("bpf_testmod_job_abandon", BPF_COMPUTE_ANY,
+				.flags = BPF_COMPUTE_E_ABANDON),
+	};
+
+	static const struct bpf_compute_entry bpf_testmod_job_entries[] = {
+		BPF_COMPUTE_ENTRY("bpf_testmod_job_ops", "start", JOB_NEW, BPF_COMPUTE_CTX_TASK),
+		BPF_COMPUTE_SERVER("bpf_testmod_job_ops", "serve", BPF_COMPUTE_CTX_TASK),
+	};
+
+The kernel calls the struct_ops member ``start()`` with a job at the node
+"new", in a task. The program prepares the job, which moves it to "ready".
+``bpf_testmod_job_try_prepare()`` does the same but may decline, and then the
+job stays at "new". At "ready" the job can be pinned for a while, by code
+that runs with bottom halves disabled: the pin is a resource that requires
+the property, so the two edges need not repeat it. A pinned job must not
+wait, so it is unpinned before it is suspended. The program can suspend the
+job into the queue "later", which the module resumes in softirq context. The
+continuation can suspend the job again into the queue "served". The
+struct_ops member ``serve()`` takes continuations out of that queue and calls
+them. The last continuation ends the job.
+
+``bpf_testmod_job_id()`` only reads the job, so it is allowed at every node.
+``bpf_testmod_job_tid()`` also reads the current task, so its edge requires a
+task context. Each queue of the module has room for 16 jobs. A job that finds
+a queue full is taken back and abandoned.
+
+A prepared job can also go to the queue "sys", which syscall programs resume.
+Its continuation is then code of a syscall program. The park edge lets that
+code park the job in a queue of its own: it calls ``bpf_coro_park_syscall()``
+and stores the pointer in a map with ``bpf_kptr_xchg()``. A syscall program
+takes the pointer out later and calls it, and the job continues at "kept".
+
+The subsystem registers the graph with ``bpf_computation_graph_register()``. It
+marks the kfuncs of suspension edges ``KF_CORO_ENQ`` and those of dequeue
+edges ``KF_CORO_DEQ``, see Documentation/bpf/kfuncs.rst.
+
+2.1 Resources
+-------------
+
+A resource has a name, a keep time, and the context properties that are
+needed to handle it. ``keep_ns = 0`` means that an invocation which holds the
+resource must not wait at all, like code that holds a spinlock.
+``BPF_COMPUTE_KEEP_INF`` means that nobody waits for the resource.
+
+The resources that an invocation holds are derived from the edges.
+Registration computes them for every node. A subsystem reads them with
+``bpf_computation_graph_held()`` and reads the lease with
+``bpf_computation_graph_lease()``.
+
+2.2 Context
+-----------
+
+============================== ================================================
+Property                       Meaning
+============================== ================================================
+``BPF_COMPUTE_CTX_TASK``       process context of a task
+``BPF_COMPUTE_CTX_BH_OFF``     bottom halves are disabled, on one CPU
+``BPF_COMPUTE_CTX_NET``        a network context, like a receive path
+``BPF_COMPUTE_CTX_CPU``        the CPU on which the invocation entered
+``BPF_COMPUTE_CTX_MM``         the address space of the entering task
+``BPF_COMPUTE_CTX_SELF``       the call that brought the invocation in has not
+                               returned yet
+============================== ================================================
+
+A context with more properties can do everything that a context with fewer
+properties can do. The caller of an edge needs the properties in the edge's
+``ctx``. It also needs the properties of the resources that it handles there:
+the resources that an operation acquires or releases, and everything that the
+invocation holds when it ends. ``bpf_compute_edge_ctx()`` computes this, so a
+property is written once, on the resource.
+
+Code cannot sleep while its context has ``BPF_COMPUTE_CTX_BH_OFF`` or
+``BPF_COMPUTE_CTX_NET``. ``BPF_COMPUTE_CTX_ATOMIC`` names the two.
+
+``BPF_COMPUTE_CTX_CPU``, ``BPF_COMPUTE_CTX_MM`` and ``BPF_COMPUTE_CTX_SELF``
+describe one invocation: where it entered, and whether the call that brought
+it in still runs. ``BPF_COMPUTE_CTX_INVOCATION`` names the three. Only an
+entry that gets the invocation and a queue that the kernel serves can promise
+them, because there the kernel knows which invocation it runs the code for. A
+program queue and a server cannot promise them. A server would have the
+property for one invocation and then call the continuation of another.
+
+A queue has ``BPF_COMPUTE_CTX_SELF`` if the entering task serves the queue
+itself before it returns, like a list that a scan fills and then walks. A
+resource that requires this property never leaves the task that entered the
+path.
+
+2.3 Queues
+----------
+
+There are three kinds of queues:
+
+- The kernel resumes a *kernel queue*. Examples are a workqueue, a softirq, a
+  completion interrupt.
+- Programs resume a *program queue*. The kernel keeps the queue. A dequeue
+  kfunc hands a continuation to a program as a pointer to the queue's handle
+  type. The program calls the continuation or passes it to the queue's drop
+  kfunc.
+- A *custom queue* is a data structure of the program. The program parks the
+  frame with ``bpf_coro_park_xdp()`` or ``bpf_coro_park_syscall()`` and keeps
+  the pointer in a map or an object with ``bpf_kptr_xchg()``.
+
+A queue states the context in which it is served. A continuation is verified
+with that context. A queue can state a capacity, what happens when it is full
+(decline, fold the new invocation into a pending one, drop the new one, or
+make the caller wait), and how a pending invocation ends when the kernel
+takes it back or a program drops it. If a full queue makes the caller wait,
+the kfuncs that suspend into it are ``KF_SLEEPABLE``.
+
+An ordered queue hands out one continuation at a time, first in, first out.
+The next one comes out after the previous one was resumed and has returned,
+or was dropped. The kernel side keeps the order and never skips the head of
+the queue.
+
+If programs resume an ordered queue, its type is struct_ops. The kernel calls
+the servers of the queue one at a time, and it has to see when a server
+returns. Only the member itself and the functions that it calls take a
+continuation out of the queue. A continuation, a callback and a global
+function cannot.
+
+An invocation cannot pass an ordered queue in line: at a node that suspends
+into an ordered queue, a program can only suspend the invocation into an
+ordered queue or end it.
+
+2.4 Edges
+---------
+
+======================== ==================================================
+Kind                     What the kfunc does
+======================== ==================================================
+``BPF_COMPUTE_OP``       runs an operation and moves the invocation from one
+                         node to another. ``BPF_COMPUTE_READ()`` declares an
+                         operation that is allowed at every node and moves
+                         nothing.
+``BPF_COMPUTE_END``      gives the invocation back to the kernel
+``BPF_COMPUTE_ENQ``      suspends the invocation into a kernel queue or a
+                         program queue
+``BPF_COMPUTE_PARK``     has no kfunc of its own. It lets a program park the
+                         invocation at a node, for a custom queue.
+``BPF_COMPUTE_DEQ``      takes a continuation out of a program queue
+``BPF_COMPUTE_DROP``     gives a continuation back without resuming it
+======================== ==================================================
+
+An edge from ``BPF_COMPUTE_ANY`` is allowed at every node.
+
+An edge can have three flags:
+
+- ``BPF_COMPUTE_E_ABANDON`` marks an end after which the remaining work of
+  the path is not done, like a packet drop.
+- ``BPF_COMPUTE_E_BATCHED`` marks an edge that the kernel runs once for all
+  invocations that wait for it, like a flush.
+- ``BPF_COMPUTE_E_DECLINES`` marks a kfunc that may decline. It returns a
+  ``bool``: true if it took the edge. If it returns false, the invocation
+  stays where it was. A suspension that may decline takes its frame in a
+  ``__coro_offer`` argument.
+
+An edge without a kfunc describes an operation that only the kernel runs. It
+is listed so that the graph knows which resources it acquires and releases.
+
+2.5 Entries and servers
+-----------------------
+
+An entry names a struct_ops member that the kernel calls with an invocation.
+The invocation is the member's ``__ref`` argument that points to the object
+of the path. A server is a member that gets no invocation. The kernel calls
+it to serve a program queue, for example from a worker.
+
+2.6 Children
+------------
+
+An invocation can open invocations of another path, such as one compression
+per folio of a reclaim batch. The opener lends resources to its children. The
+edge that releases a lent resource is the join: the kernel waits there until
+every child has ended. An opener that lends nothing does not wait for its
+children.
+
+3. Who enforces what
+====================
+
+The graph is one specification with three enforcers.
+
+3.1 Registration and the build
+------------------------------
+
+``kernel/bpf/computation_graph_check.c`` checks that a graph is consistent. It
+has no kernel dependencies. Registration runs it, and the build runs it on
+the host for every header that a Makefile lists:
+
+.. code-block:: make
+
+	computation-graphs := foo_graph.h
+	include $(srctree)/scripts/Makefile.computation_graph
+
+A graph that would fail to register then fails the build with the same
+message. The rules are:
+
+1. Resources depend only on the node. Every route to a node leaves the
+   invocation with the same resources.
+2. An entry or a queue provides the context that the resources held there
+   require.
+3. An invocation is only suspended where everything it holds may wait. A
+   queue that takes invocations with a finite lease has a capacity. A custom
+   queue only takes invocations with an unlimited lease.
+4. Only an entry that gets the invocation and a queue that the kernel serves
+   provide the properties of ``BPF_COMPUTE_CTX_INVOCATION``. A program queue
+   and a server do not.
+5. If a full queue declines, its suspension kfuncs can decline. If it makes
+   the caller wait, they are called in a task. The verifier also requires
+   them to be ``KF_SLEEPABLE``.
+6. Every node at which a program can hold an invocation has an end. Every
+   program queue has a dequeue kfunc and a drop kfunc.
+7. A child path borrows a resource with the same name, keep time and context
+   as its opener lends it.
+8. An invocation cannot pass an ordered queue in line. An ordered queue that
+   programs resume is of struct_ops type.
+
+Registration also resolves the names against BTF and checks the prototypes of
+the kfuncs.
+
+3.2 The verifier
+----------------
+
+The verifier keeps the role of a reference in its state: the node of an
+invocation, or the queue of a continuation. It also keeps the context that
+the code started in. It checks that:
+
+- A kfunc of the graph is called with the invocation that the program holds,
+  at a node that the kfunc has an edge from, in a context that has what the
+  edge requires.
+- An operation moves the invocation to the target node. An operation that
+  may decline leaves two outcomes, and the program has to handle both. The
+  verifier knows the byte that the ``bool`` is returned in and nothing of the
+  rest of R0, which the calling convention leaves undefined. Compiled code
+  tests that byte.
+- An invocation leaves a program only through an end kfunc, or in a coroutine
+  frame that a suspension kfunc of the graph takes. No helper and no other
+  kfunc can release it.
+- A suspended frame holds exactly one invocation, and no continuation that
+  the program took out of a queue. Unless the kernel keeps the frame in its
+  host, the frame has a destroy function.
+- The resume function of the frame starts with the invocation at the target
+  node of the edge. The destroy function is verified at each node at which it
+  can run. The kernel runs it for an invocation that it takes back, which
+  never took the edge: the invocation is at the node that it was suspended
+  from. A program that holds the continuation can call it in place of the
+  resume function, and that invocation took the edge: it is at the target
+  node. So the node is the source of the edge for a frame in a queue that the
+  kernel resumes. It is the target for a parked frame, and for a frame that
+  the kernel keeps in its host in a program queue, which the kernel never
+  destroys. For any other frame in a program queue the destroy function is
+  verified twice, once at each node. Both functions run in the context of the
+  queue. Both have to end the invocation or, for the resume function, suspend
+  it again. The destroy function cannot suspend.
+- A landing pad in a destroy function that is verified at two nodes serves
+  both. The two nodes have to give it the same end kfunc, as an end at any
+  node does. A program whose pad would need two is not loaded.
+- Only a program of the queue's type takes continuations out of a program
+  queue. For a struct_ops queue this is a member that the path lists. A
+  program calls or drops each continuation exactly once.
+- A program holds one continuation of an ordered queue at a time. Only the
+  member itself and the functions that it calls take one out. The verifier
+  sees everything that this code holds. It does not see what the caller of a
+  continuation, a callback or a global function holds, so these cannot take
+  one out.
+- A kfunc that suspends into a queue which makes the caller wait is
+  ``KF_SLEEPABLE``.
+- Code cannot sleep while its context is atomic, also in a sleepable
+  program.
+
+The verifier log shows the role behind the id of a reference, and the
+context that the code started in::
+
+	refs=4@ready ctx=task
+	refs=5<served> ctx=task
+
+Reference 4 is an invocation at the node "ready", and 5 is a continuation of
+the queue "served".
+
+When the kernel cancels a program, the landing pad of the program gives back
+what the program holds. For an invocation, the pad calls an end kfunc that
+the graph allows at the node of the invocation. For a continuation, it calls
+the drop kfunc of the queue. The kfunc must not need more context than the
+code started in. The pad prefers an end without ``BPF_COMPUTE_E_ABANDON``,
+and an end from every node. A graph is easiest to use if it has one end
+kfunc from ``BPF_COMPUTE_ANY`` that needs no context.
+
+A pad runs in the context that the code started in. If that context is
+atomic, the pad cannot call a kfunc that may sleep. A program is rejected if
+the kernel could cancel it there while it holds a reference whose release
+may sleep.
+
+3.3 The subsystem
+-----------------
+
+The subsystem keeps the queues and enforces what depends on run-time state:
+the capacity of a queue and what happens when it is full, the lease, the
+order inside a queue, the drop path, and the join of children. It reads the
+limits from the graph, so each one is written down once.
+
+The rules for the code of a queue are:
+
+- The subsystem registers the graph first in its init function, before
+  programs can reach the kfuncs and the struct_ops of the path. It
+  unregisters the graph last.
+- The kfunc that suspends calls ``bpf_coro_keep()`` on the frame. If it
+  returns true, the program of the frame is held and the frame can wait. If
+  it returns false, the program is going away. The frame must not wait: the
+  kfunc hands it to the code that takes invocations back.
+- To resume a frame, the kernel reads ``bpf_coro_frame_prog()``, calls
+  ``bpf_coro_run()``, and puts the program. It does so outside any program,
+  in the context that the graph states for the queue.
+- To take an invocation back, the kernel calls ``bpf_coro_destroy()`` in the
+  same way. This runs the destroy function of the frame. The destroy
+  function is code of the program. It releases what the program keeps in the
+  frame and gives the invocation back with an end kfunc. The subsystem then
+  finishes the object as the drop path of the queue says, whichever end
+  kfunc the destroy function called.
+- When the kernel destroys a frame, the destroy function gets the invocation
+  as it was when it was suspended. If the kernel has already acquired or
+  released what the edge says, it undoes that before it destroys the frame.
+  It need not for a continuation that a program took out of a queue and
+  dropped: the destroy function of such a frame is verified at both nodes of
+  the edge.
+- A program that holds a continuation can call the destroy function of the
+  frame in place of the resume function. The invocation is at the target
+  node of the edge then, and the end kfunc that the destroy function calls
+  ends it like any end.
+- A kfunc runs inside a program, so it cannot destroy a frame itself. It
+  puts the frame on a list with ``bpf_coro_destroy_later()``, and the queue
+  destroys the list from its own context with ``bpf_coro_destroy_list()``.
+  The frame has the link, so this works when the queue is full and when no
+  memory is left.
+- A dequeue kfunc hands a frame only to a program for which
+  ``bpf_coro_resumed_by()`` returns true, and puts the program of the frame.
+  The handle type is an empty struct, and the pointer is the frame.
+- A drop kfunc calls ``bpf_coro_keep()`` again and has the kernel destroy
+  the frame.
+- An ordered queue hands out its head or nothing. If the caller may not
+  resume the head, it gets no continuation. An ordered program queue calls
+  its servers one at a time.
+- When the struct_ops is unregistered, the subsystem takes back every
+  invocation that still waits.
+- A kfunc whose frame the kernel keeps in a host (``__coro_defer``) ends the
+  invocation itself when it takes it back. Such a frame holds nothing but
+  the host and has no destroy function. Its keeper follows the rules for
+  hosts in ``kernel/bpf/coro.c`` and does not call ``bpf_coro_keep()``.
+
+The test module shows all of this except a host, see
+``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.
+
+4. Limits
+=========
+
+- A kfunc that is not an edge of a graph is not checked against the context.
+  If a subsystem filters such kfuncs by struct_ops member, a continuation
+  that runs somewhere else can still call them. The subsystem states what
+  such a kfunc needs as an edge of the graph instead. The same holds for a
+  helper that ``get_func_proto`` offers to some members only. A helper cannot
+  be an edge, so the subsystem offers it as a kfunc.
+- A continuation that was parked for an XDP program runs with bottom halves
+  disabled, in a network context. A continuation that was parked for a
+  syscall program has no context properties, because such a program can call
+  it from a timer callback.
+- A program is rejected if the kernel could cancel it at a place where no
+  end kfunc can be called with the context that the code started in.
+- A global function gets no invocation: it is verified alone, and its
+  argument has no role.
+
+5. Design choices
+=================
+
+Each choice below has a reason from the semantics, and most follow an older
+work.
+
+One declared graph, apart from the code.
+  The subsystem states which steps a path has and in which order they may
+  happen. The program chooses among the allowed steps. The policy cannot
+  break the path, because it can only take edges. Path expressions declare
+  the permitted orderings of an object's operations in its type, apart from
+  the code of the operations. Supervisory control restricts a plant by
+  disabling events and leaves the rest to the controller. Halide and Legion
+  separate what is computed from when and where, so that the schedule cannot
+  change the result.
+
+The node is part of the type of the reference.
+  The verifier already tracks references. A node on the reference makes "is
+  this call allowed now" a lookup, and it follows the invocation through
+  copies, function calls and frames. This is typestate. Vault checks driver
+  protocols this way, with types that track the set of held keys. Sing#
+  combines checked protocols with ownership transfer, which is what a
+  suspension is.
+
+Resources depend only on the node.
+  The verifier then needs no set of resources in its state, and two states
+  at one node agree by construction. A loop in the graph cannot leak a
+  resource. The cost is that a path with an optional resource needs two
+  nodes, which also makes the difference visible to the reader.
+
+Context is a set of properties, and needs are a subset test.
+  A kernel function is correct in a context if the context has what the
+  function relies on. A set with inclusion states exactly that, and adding a
+  property never breaks an existing graph. Coeffects annotate a function
+  with what it requires of its calling context. Vault tracks the interrupt
+  level as a held key. The kernel's own context analysis uses capability
+  sets in the same way. A continuation is verified for the context of its
+  queue, as typed assembly language types a code pointer by the state that
+  it requires.
+
+A property is written once, on the resource.
+  The caller of an edge needs what the resources of the edge need. Deriving
+  this removes a class of mistakes where an edge forgets a property, and it
+  keeps tables short.
+
+The properties of one invocation come from the kernel.
+  The CPU, the address space and the call that an invocation entered with
+  belong to the invocation and not to the code. The verifier tracks the
+  context of code. So these properties hold only where the kernel runs code
+  for one invocation that it knows: at an entry, and in a queue that the
+  kernel serves. A server takes out the continuations of many invocations,
+  so its own context says nothing about theirs.
+
+Leases and capacities are stated in the graph and enforced at run time.
+  How long an invocation has waited and how many wait are facts of a run.
+  The graph states the bound, and the kernel enforces it by taking the
+  invocation back. A bound in seconds on waiting is a safety property, but
+  stopping the program does not enforce it, because time passes whether the
+  program runs or not (Schneider's Real-Time Availability). The kernel has
+  to act itself: taking back inserts the drop path, as an edit automaton
+  inserts an action. A lease is a promise with a time limit, as in Gray and
+  Cheriton's leases. sched_ext's watchdog enforces a bound on runnable tasks
+  the same way. A queue with a finite lease needs a capacity, because
+  otherwise an unbounded number of invocations could be due at once. SEDA
+  bounds its stages for the same reason.
+
+Three kinds of queues.
+  The kinds differ in who resumes and who can find a pending invocation. The
+  kernel can take back from a kernel queue and from a program queue, so both
+  can have leases, capacity and order. It cannot look into a data structure
+  of the program, so a custom queue takes only invocations that may wait
+  forever. sched_ext has the same split between built-in dispatch queues and
+  queues that the BPF scheduler manages.
+
+A continuation is called or dropped exactly once.
+  A suspended frame owns an invocation. Calling it twice would run the rest
+  of the path twice, and losing it would leak the invocation. The handle is
+  a reference that the program has to consume. Procedures, exceptions and
+  coroutines use their continuations linearly (Berdine et al.), and Tang et
+  al. track control-flow linearity so that a continuation which captures a
+  linear resource is resumed exactly once. A parked frame moves with
+  ``bpf_kptr_xchg()``, which replaces and never copies, as Affect requires
+  of shared references that hold one-shot continuations.
+
+The destroy function ends the invocation.
+  When the kernel takes an invocation back, the program may keep things in
+  the frame that only its own code can release. So the kernel runs the
+  destroy function, and the verifier makes that function release everything,
+  the invocation included. The program is compelled: the invocation is a
+  reference that it has to give back with a kfunc of the graph, and the
+  graph decides which kfuncs are allowed at the node. For a take-back the
+  node is the one that the invocation was suspended from: the edge was not
+  taken, so the function gives back what the invocation held before the
+  suspension. A program that holds a continuation can call the destroy
+  function too, where it decides not to resume. That invocation took the
+  edge, so the node is the target of the edge. The verifier checks the
+  function at each node at which it can run, so one function serves the
+  kernel and the program. A side effect that has
+  to be reversed is an operation edge before the end, or part of the end.
+  No landing pad is appended to a suspended coroutine, and nothing looks up
+  the suspension point at run time: the verifier checks the destroy function
+  for each suspension point, with the frame as it is there. VINO recovers
+  from a misbehaving extension with compensating cleanup in the same spirit.
+
+The kernel can always end an invocation of a running program.
+  A cancelled program cannot be asked to cooperate. So every node at which a
+  program can hold an invocation has an end kfunc that a landing pad can
+  call. KFlex combines verification of kernel-resource use with run-time
+  cancellation in this way.
+
+Declining is an outcome, not an error.
+  A queue that is full, or an operation that is not worth doing, lets the
+  invocation continue in line. The program sees a boolean and the verifier
+  checks both outcomes. Lazy task creation, Lazy Threads and Optimistic
+  Active Messages run work in line until a separate context is needed.
+
+Folding and batched edges.
+  A service queue has one pending invocation per object and folds new
+  requests into it, as NAPI does for a device that is already scheduled. A
+  batched edge runs once for every invocation that waits for it, like a TLB
+  flush or a group commit. Combining requests whose effects compose goes
+  back to Kruskal et al. and to flat combining.
+
+Children borrow, and the release is the join.
+  A child may use what its opener holds for as long as the opener holds it.
+  Tying the join to the release of the lent resource states this without a
+  separate join construct. X10's ``finish``, Cilk's fully strict
+  computations and Swift's structured concurrency tie the lifetime of
+  children to a scope of the parent in the same way.
+
+Order is a flag of the queue.
+  Order is a property of how the queue is served, so the queue states it.
+  The kernel keeps the order inside the queue and calls the servers one at a
+  time. The verifier lets a server hold one continuation at a time and lets
+  only the server's own code take one out. The graph check stops an
+  invocation from going around the queue. The kernel's ordered workqueues
+  give the same guarantee.
