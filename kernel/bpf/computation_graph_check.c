@@ -54,6 +54,12 @@
  *    ordered queues and ends. An end gives the invocation to the kernel, which keeps the
  *    order itself. An ordered queue that programs resume is one of struct_ops members:
  *    the kernel calls its servers one at a time, and it has to see when a server returns.
+ *
+ * 9. Sleeping. A queue whose continuations may sleep (BPF_COMPUTE_Q_SLEEPS) is served in a
+ *    task, in a context with no atomic property. The verifier lets such a continuation
+ *    call what sleeps, so the queue has to promise a place where that is allowed. A queue
+ *    of the program cannot have the flag, because a parked frame is also called where code
+ *    cannot sleep.
  */
 #ifdef __KERNEL__
 #include <linux/bpf_computation_graph.h>
@@ -171,7 +177,8 @@ static void compute_check_queues(struct compute_check *c)
 	u32 i, j;
 
 	for (i = 0, q = g->queues; i < g->nr_queues; i++, q++) {
-		if (q->flags & ~(BPF_COMPUTE_Q_ORDERED | BPF_COMPUTE_Q_CUSTOM)) {
+		if (q->flags & ~(BPF_COMPUTE_Q_ORDERED | BPF_COMPUTE_Q_CUSTOM |
+				 BPF_COMPUTE_Q_SLEEPS)) {
 			compute_bad(c, "queue %s has unknown flags", q->name);
 			continue;
 		}
@@ -188,6 +195,11 @@ static void compute_check_queues(struct compute_check *c)
 					    q->name);
 			continue;
 		}
+		/* Rule 9 */
+		if ((q->flags & BPF_COMPUTE_Q_SLEEPS) &&
+		    (!(q->ctx & BPF_COMPUTE_CTX_TASK) || (q->ctx & BPF_COMPUTE_CTX_ATOMIC)))
+			compute_bad(c, "queue %s has continuations that sleep, so its context needs task and cannot have bh_off or net",
+				    q->name);
 		if (!q->handle) {
 			/* The type would be ignored: the host or the suspending code decides. */
 			if (q->type != BPF_PROG_TYPE_UNSPEC)

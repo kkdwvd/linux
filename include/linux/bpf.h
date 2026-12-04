@@ -1988,7 +1988,8 @@ struct bpf_prog_aux {
 	bool attach_btf_trace; /* true if attaching to BTF-enabled raw tp */
 	bool attach_tracing_prog; /* true if tracing another tracing program */
 	bool tramp_linked; /* true if it was ever linked to a trampoline */
-	bool sleepable_async_cb; /* has a bpf_wq or bpf_task_work callback */
+	/* has a bpf_wq or bpf_task_work callback, or a continuation that may sleep */
+	bool sleepable_async_cb;
 	bool func_proto_unreliable;
 	bool tail_call_reachable;
 	bool xdp_has_frags;
