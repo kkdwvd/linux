@@ -66,6 +66,7 @@ void bpf_coro_frames_stop(struct bpf_prog *prog);
 void bpf_coro_frames_free(struct bpf_prog *prog);
 struct bpf_prog *bpf_coro_frame_prog(void *frame);
 bool bpf_coro_run(void *frame);
+bool bpf_coro_run_sleepable(void *frame);
 bool bpf_coro_keep(void *frame);
 bool bpf_coro_destroy(void *frame);
 void bpf_coro_destroy_later(void *frame, struct llist_head *list);
@@ -96,6 +97,11 @@ static inline struct bpf_prog *bpf_coro_frame_prog(void *frame)
 }
 
 static inline bool bpf_coro_run(void *frame)
+{
+	return false;
+}
+
+static inline bool bpf_coro_run_sleepable(void *frame)
 {
 	return false;
 }

@@ -1228,7 +1228,7 @@ static int bpf_coro_run_level(void)
  * Returns true when the continuation did not return: the kernel unwound it, or the program's
  * own unwinding left it. The kfunc can react, by closing a connection or waking a waiter, say.
  */
-static noinline bool __bpf_coro_run(void *frame, int slot)
+static noinline bool __bpf_coro_run(void *frame, int slot, bool sleeps)
 {
 	struct bpf_prog *prog = bpf_coro_frame_prog(frame);
 	bpf_callback_t resume = (bpf_callback_t)(unsigned long)READ_ONCE(((u64 *)frame)[slot]);
@@ -1241,7 +1241,9 @@ static noinline bool __bpf_coro_run(void *frame, int slot)
 
 	if (sleepable)
 		rcu_read_lock_trace();
-	rcu_read_lock();
+	/* a continuation that may sleep has the read section of RCU Tasks Trace alone */
+	if (!sleeps)
+		rcu_read_lock();
 	migrate_disable();
 	level = bpf_coro_run_level();
 	runner = this_cpu_cmpxchg(bpf_coro_runners.task[level], NULL, current);
@@ -1258,7 +1260,8 @@ done:
 	if (!runner)
 		this_cpu_write(bpf_coro_runners.task[level], NULL);
 	migrate_enable();
-	rcu_read_unlock();
+	if (!sleeps)
+		rcu_read_unlock();
 	if (sleepable)
 		rcu_read_unlock_trace();
 	return unwound;
@@ -1266,9 +1269,46 @@ done:
 
 bool bpf_coro_run(void *frame)
 {
-	return __bpf_coro_run(frame, 0);
+	return __bpf_coro_run(frame, 0, false);
 }
 EXPORT_SYMBOL_GPL(bpf_coro_run);
+
+/**
+ * bpf_coro_run_sleepable - resume a frame whose continuation may sleep
+ * @frame: the frame, whose program the caller holds
+ *
+ * bpf_coro_run() for a frame whose resume function the verifier checked as code that may
+ * sleep. The caller is a task that may sleep: it holds no lock that forbids it and is in no
+ * read section of RCU. The rules of bpf_coro_run() hold for the rest.
+ *
+ * The continuation runs in a read section of RCU Tasks Trace with migration off, like a
+ * sleepable program. A program with such a continuation counts as one that runs sleepable,
+ * see bpf_prog_runs_sleepable(): it is freed after a grace period of RCU Tasks Trace, and its
+ * maps count it as a sleepable user.
+ *
+ * The continuation stays on its CPU while it sleeps, so the time slice of its may_goto is
+ * put back on the CPU that it was taken from. The slice measures time on the clock, so the
+ * time that the continuation sleeps counts. An invocation of the program that starts on the
+ * CPU in the meantime owns the slice from then on, as when it preempts a callback that may
+ * sleep, see bpf_timed_may_goto_save().
+ *
+ * A landing pad of the continuation runs in this task like the continuation, whether it has
+ * slept or not: what the pad needs is in the stack and in the frame.
+ *
+ * The destroy function of the frame is code that does not sleep: bpf_coro_destroy() calls
+ * it as for any other queue.
+ *
+ * Returns true when the continuation did not return, as bpf_coro_run() does.
+ */
+bool bpf_coro_run_sleepable(void *frame)
+{
+	might_sleep();
+	/* No continuation of the program was verified as code that may sleep. */
+	if (WARN_ON_ONCE(!bpf_prog_runs_sleepable(bpf_coro_frame_prog(frame))))
+		return __bpf_coro_run(frame, 0, false);
+	return __bpf_coro_run(frame, 0, true);
+}
+EXPORT_SYMBOL_GPL(bpf_coro_run_sleepable);
 
 /*
  * bpf_coro_run_bh() for a program that has loops with a time slice: an invocation of its
@@ -1436,7 +1476,7 @@ static void bpf_coro_drop_work(struct work_struct *work)
 			net = bpf_net_ctx_set(&net_ctx);
 		}
 		/* The destroy function frees the frame, also when the kernel unwinds it. */
-		__bpf_coro_run(frame, 1);
+		__bpf_coro_run(frame, 1, false);
 		if (drops->net) {
 			bpf_net_ctx_clear(net);
 			local_bh_enable();
@@ -1565,7 +1605,7 @@ bool bpf_coro_destroy(void *frame)
 
 	if (doomed > 1)
 		return false;
-	unwound = __bpf_coro_run(frame, 1);
+	unwound = __bpf_coro_run(frame, 1, false);
 	if (!doomed)
 		bpf_prog_put(prog);
 	else if (atomic_long_dec_and_test(&prog->aux->coro_doomed))
