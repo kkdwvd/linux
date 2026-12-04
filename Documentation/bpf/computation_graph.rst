@@ -204,6 +204,11 @@ make the caller wait), and how a pending invocation ends when the kernel
 takes it back or a program drops it. If a full queue makes the caller wait,
 the kfuncs that suspend into it are ``KF_SLEEPABLE``.
 
+A queue can have several instances, which a key or an object names, like one
+for each thread that serves. The capacity counts for each instance. A queue
+that folds has one pending invocation for each object, like a socket to push,
+and its capacity counts for each object.
+
 A queue can have levels. The kfunc that suspends takes a key below the number
 of levels, and a continuation with a lower key leaves the queue first. The
 capacity counts all levels together. The subsystem keeps the levels, and does
@@ -336,8 +341,10 @@ message. The rules are:
 2. An entry or a queue provides the context that the resources held there
    require.
 3. An invocation is only suspended where everything it holds may wait. A
-   queue that takes invocations with a finite lease has a capacity. A custom
-   queue only takes invocations with an unlimited lease and has no levels.
+   queue that takes invocations with a finite lease has a capacity, which
+   counts for each instance of the queue, and for each object if the queue
+   folds. A custom queue only takes invocations with an unlimited lease and
+   has no levels.
 4. Only an entry that gets the invocation and a queue that the kernel serves
    provide the properties of ``BPF_COMPUTE_CTX_INVOCATION``. A program queue
    and a server do not.
