@@ -449,6 +449,9 @@ the code started in. It checks that:
   resource ..., which must not wait". A global function that is called with
   such an invocation is verified as code that does not sleep, and a landing
   pad does not sleep there.
+- Code whose context has bottom halves disabled is in a read section of RCU,
+  also without ``bpf_rcu_read_lock()``. It can use pointers that RCU
+  protects, and it can call a continuation.
 
 The verifier log shows the role behind the id of a reference, and the
 context that the code started in::

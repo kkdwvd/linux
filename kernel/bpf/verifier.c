@@ -5448,8 +5448,11 @@ static bool in_sleepable(struct bpf_verifier_env *env)
 	return env->cur_state->in_sleepable;
 }
 
-/* The non-sleepable programs and sleepable programs with explicit bpf_rcu_read_lock()
- * can dereference RCU protected pointers and result is PTR_TRUSTED.
+/*
+ * The non-sleepable programs and sleepable programs with explicit bpf_rcu_read_lock()
+ * can dereference RCU protected pointers and result is PTR_TRUSTED. Code whose context has
+ * bottom halves disabled is in a read section of RCU as well, see BPF_COMPUTE_CTX_BH_OFF:
+ * local_bh_disable() takes rcu_read_lock() where it does not disable preemption.
  */
 static bool in_rcu_cs(struct bpf_verifier_env *env)
 {
@@ -5457,7 +5460,8 @@ static bool in_rcu_cs(struct bpf_verifier_env *env)
 	       env->cur_state->active_preempt_locks ||
 	       env->cur_state->active_locks ||
 	       env->cur_state->active_irq_id ||
-	       !in_sleepable(env);
+	       !in_sleepable(env) ||
+	       (bpf_state_compute_ctx(env->cur_state) & BPF_COMPUTE_CTX_BH_OFF);
 }
 
 /* Once GCC supports btf_type_tag the following mechanism will be replaced with tag check */
@@ -18574,6 +18578,8 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  *   invocation with a resource whose keep time is 0, see check_compute_sleep(). Neither does
  *   its landing pad, see pad_can_sleep() in pads.c, nor a global function that it calls, see
  *   BPF_FUNC_CTX_NO_SLEEP.
+ * - Code whose context has bottom halves disabled is in a read section of RCU, see
+ *   in_rcu_cs().
  *
  * Two states that differ in any of this are never joined. The references are compared in
  * same_refs(), and the context of the first frame is part of the join_key.
