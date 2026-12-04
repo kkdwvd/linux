@@ -1970,7 +1970,12 @@ struct bpf_prog_aux {
 	struct bpf_prog *coro_prog;
 	/* how often the kernel was given a parked frame of the program to destroy */
 	atomic_long_t coro_drops;
-	/* it parks frames: they are destroyed before it is freed, see bpf_coro_prog_release() */
+	/* frames that the kernel still has to destroy for it, see bpf_coro_keep() */
+	atomic_long_t coro_doomed;
+	/*
+	 * It parks frames, or suspends invocations of a computation graph. The kernel destroys the
+	 * frames that are left before the program is freed, see bpf_coro_prog_release().
+	 */
 	bool coro_parks;
 	/* the size classes of the frames that it allocates, see bpf_coro_frame_size() */
 	u16 coro_classes;
