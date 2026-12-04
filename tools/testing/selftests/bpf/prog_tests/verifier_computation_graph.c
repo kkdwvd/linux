@@ -13,6 +13,7 @@
 static const struct {
 	const char *name;
 	const char *msg;
+	bool timer;	/* the case has a bpf_timer, which PREEMPT_RT does not have */
 } cases[] = {
 	{ "case_ok_end" },
 	{ "case_ok_path" },
@@ -166,6 +167,18 @@ static const struct {
 	{ "case_cont_calls_migrates",
 	  "calls a kfunc that may return on another CPU, and a coroutine continuation gets to it" },
 	{ "ok_sys_migrates" },
+	{ "ok_kthread_slow" },
+	{ "ok_kthread_sys" },
+	{ "kthread_handle_parks", "cannot sleep with a continuation of queue sys_slow" },
+	{ "kthread_handle_parks_global", "cannot sleep with a continuation of queue sys" },
+	{ "kthread_slow_in_rcu",
+	  "a continuation of queue sys_slow may sleep, and it is called in rcu_read_lock region" },
+	{ "kthread_sys_no_rcu", "a parked coro_frame is called in a read section of RCU" },
+	{ "kthread_wrong_type", "queue slow is resumed by programs of another type" },
+	{ "ok_kthread_round" },
+	{ "timer_no_task",
+	  "kfunc bpf_testmod_job_sys_next needs a context with task, but nothing is known about the context of this code",
+	  .timer = true },
 };
 
 static char log_buf[1 << 20];
@@ -205,7 +218,13 @@ void test_verifier_computation_graph(void)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(cases); i++)
-		if (test__start_subtest(cases[i].name))
-			test_case(cases[i].name, cases[i].msg);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		if (!test__start_subtest(cases[i].name))
+			continue;
+		if (cases[i].timer && is_preempt_rt()) {
+			test__skip();
+			continue;
+		}
+		test_case(cases[i].name, cases[i].msg);
+	}
 }

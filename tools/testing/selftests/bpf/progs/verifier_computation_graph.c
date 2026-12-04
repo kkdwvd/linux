@@ -2037,3 +2037,231 @@ int ok_sys_migrates(void *ctx)
 {
 	return stops_itself();
 }
+
+/*
+ * A BPF kthread serves a queue that syscall programs resume. Its body is code of the
+ * syscall program that creates the thread, in the context of a task. It calls a
+ * continuation of the queue "sys_slow" where it may sleep itself, or drops it, and waits in
+ * bpf_task_park() with no continuation in its hands.
+ */
+#define KTHREAD(body)							\
+	({								\
+		struct task_struct *__t = bpf_kthread_create(body, 0, 0);	\
+									\
+		if (__t)						\
+			bpf_task_release(__t);				\
+		0;							\
+	})
+
+static int kthread_slow(__u64 arg)
+{
+	struct bpf_testmod_job_sys_slow *cont;
+
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (bpf_kthread_should_stop())
+			break;
+		cont = bpf_testmod_job_sys_slow_next();
+		if (!cont) {
+			bpf_task_park(0, 0);
+			continue;
+		}
+		if (counter) {
+			bpf_testmod_job_sys_slow_drop(cont);
+			continue;
+		}
+		coro_resume(cont);
+	}
+	return 0;
+}
+
+SEC("syscall")
+int ok_kthread_slow(void *ctx)
+{
+	return KTHREAD(kthread_slow);
+}
+
+/* A continuation of the queue "sys" does not sleep: the body calls it in a read section. */
+static int kthread_sys(__u64 arg)
+{
+	struct bpf_testmod_job_sys *cont;
+
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (bpf_kthread_should_stop())
+			break;
+		cont = bpf_testmod_job_sys_next();
+		if (!cont) {
+			bpf_task_park(0, 0);
+			continue;
+		}
+		bpf_rcu_read_lock();
+		coro_resume(cont);
+		bpf_rcu_read_unlock();
+	}
+	return 0;
+}
+
+SEC("syscall")
+int ok_kthread_sys(void *ctx)
+{
+	return KTHREAD(kthread_sys);
+}
+
+/* The body does not wait for work with a continuation in its hands. */
+static int kthread_parks(__u64 arg)
+{
+	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
+
+	if (!cont)
+		return 0;
+	bpf_task_park(0, 0);
+	coro_resume(cont);
+	return 0;
+}
+
+SEC("syscall")
+int kthread_handle_parks(void *ctx)
+{
+	return KTHREAD(kthread_parks);
+}
+
+/* Nor in a global function that parks. Weak, so that the compiler does not inline it. */
+__noinline __weak int global_parks(void)
+{
+	return bpf_task_park(0, 0);
+}
+
+static int kthread_parks_global(__u64 arg)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+
+	if (!cont)
+		return 0;
+	global_parks();
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+SEC("syscall")
+int kthread_handle_parks_global(void *ctx)
+{
+	return KTHREAD(kthread_parks_global);
+}
+
+/* A continuation that may sleep is called outside a read section of RCU. */
+static int kthread_slow_rcu(__u64 arg)
+{
+	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
+
+	if (!cont)
+		return 0;
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+SEC("syscall")
+int kthread_slow_in_rcu(void *ctx)
+{
+	return KTHREAD(kthread_slow_rcu);
+}
+
+/* A continuation that does not sleep is called inside one. The body has none of its own. */
+static int kthread_sys_plain(__u64 arg)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+
+	if (cont)
+		coro_resume(cont);
+	return 0;
+}
+
+SEC("syscall")
+int kthread_sys_no_rcu(void *ctx)
+{
+	return KTHREAD(kthread_sys_plain);
+}
+
+/* The body is code of a syscall program: it does not serve a queue of the struct_ops. */
+static int kthread_struct_ops(__u64 arg)
+{
+	struct bpf_testmod_job_slow *cont = bpf_testmod_job_slow_next();
+
+	if (cont)
+		coro_resume(cont);
+	return 0;
+}
+
+SEC("syscall")
+int kthread_wrong_type(void *ctx)
+{
+	return KTHREAD(kthread_struct_ops);
+}
+
+/*
+ * The body of a thread is code of a syscall program, so it has the region of
+ * bpf_local_bh_disable(). It serves the queue "round" in one, and waits for work outside.
+ */
+static int kthread_round(__u64 arg)
+{
+	struct bpf_testmod_turn_cont *cont;
+
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (bpf_kthread_should_stop())
+			break;
+		bpf_local_bh_disable();
+		cont = bpf_testmod_turn_next();
+		if (cont)
+			coro_resume(cont);
+		bpf_local_bh_enable();
+		if (!cont)
+			bpf_task_park(0, 0);
+	}
+	return 0;
+}
+
+SEC("syscall")
+int ok_kthread_round(void *ctx)
+{
+	return KTHREAD(kthread_round);
+}
+
+/*
+ * Only the body of a thread has the context of a task. Another async callback has none: a
+ * timer calls this one from a softirq.
+ */
+struct timer_elem {
+	struct bpf_timer timer;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct timer_elem);
+} timers SEC(".maps");
+
+static int timer_serves(void *map, __u32 *key, struct timer_elem *elem)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+
+	if (cont)
+		coro_resume(cont);
+	return 0;
+}
+
+SEC("syscall")
+int timer_no_task(void *ctx)
+{
+	struct timer_elem *elem;
+	__u32 key = 0;
+
+	elem = bpf_map_lookup_elem(&timers, &key);
+	if (!elem)
+		return 0;
+	bpf_timer_init(&elem->timer, &timers, 1 /* CLOCK_MONOTONIC */);
+	bpf_timer_set_callback(&elem->timer, timer_serves);
+	return 0;
+}
