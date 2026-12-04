@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Extensions on the path of a folio through reclaim that the verifier rejects, and a few that
+ * it accepts. The path is the computation graph "reclaim_folio" of mm/bpf_reclaim_graph.h.
+ *
+ * Each case is a struct_ops map of its own. prog_tests/reclaim_ext.c loads one map at a time
+ * and has the message that it expects.
+ */
+#include <vmlinux.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "bpf_misc.h"
+#include "bpf_experimental.h"
+
+extern void bpf_reclaim_finish(struct folio *folio) __ksym;
+extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
+extern void bpf_reclaim_flush(struct folio *folio) __ksym;
+extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
+extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
+
+char _license[] SEC("license") = "GPL";
+
+__u64 sum;
+
+#define CASE(name, fn, ...)						\
+	SEC(".struct_ops.link")						\
+	struct bpf_reclaim_ops name = {					\
+		.folio = (void *)fn, __VA_ARGS__			\
+	}
+
+/* The whole path in the scanning task. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_path, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	sum += bpf_reclaim_write(folio);
+	sum += bpf_reclaim_nr_pages(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_path, ok_path);
+
+/* A folio can be kept at every node. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_keep, struct folio *folio, __u32 why)
+{
+	if (why == 1) {
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_flush(folio);
+	if (why == 2) {
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		return;
+	}
+	bpf_reclaim_write(folio);
+	bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+}
+CASE(case_ok_keep, ok_keep);
+
+/* Code that throws at each node. The landing pad ends the folio with bpf_reclaim_finish(). */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_throw, struct folio *folio, __u32 why)
+{
+	if (why == 1)
+		bpf_throw(0);
+	bpf_reclaim_flush(folio);
+	if (why == 2)
+		bpf_throw(0);
+	bpf_reclaim_write(folio);
+	bpf_throw(0);
+}
+CASE(case_ok_throw, ok_throw);
+
+/* The code returns with the folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(leak, struct folio *folio, __u32 why)
+{
+	sum += folio->flags.f;
+}
+CASE(case_leak, leak);
+
+/* It returns with the folio at "ready". */
+SEC("struct_ops/folio")
+void BPF_PROG(leak_ready, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+}
+CASE(case_leak_ready, leak_ready);
+
+/* It ends the folio twice. */
+SEC("struct_ops/folio")
+void BPF_PROG(twice, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_twice, twice);
+
+/* It keeps a folio that it has given to the kernel. */
+SEC("struct_ops/folio")
+void BPF_PROG(keep_after, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+}
+CASE(case_keep_after, keep_after);
+
+/* It reads the folio after the end. */
+SEC("struct_ops/folio")
+void BPF_PROG(read_after, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	sum += folio->flags.f;
+}
+CASE(case_read_after, read_after);
+
+/* It asks about the folio after the end. */
+SEC("struct_ops/folio")
+void BPF_PROG(ask_after, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	sum += bpf_reclaim_nr_pages(folio);
+}
+CASE(case_ask_after, ask_after);
+
+/* It writes to the folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(stores, struct folio *folio, __u32 why)
+{
+	folio->flags.f = 0;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_stores, stores);
+
+/* bpf_reclaim_write() is an edge from "ready", and the folio is at "unmapped". */
+SEC("struct_ops.s/folio")
+void BPF_PROG(write_unmapped, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_unmapped, write_unmapped);
+
+/* The folio is written once. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(write_twice, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_twice, write_twice);
+
+/* bpf_reclaim_flush() is an edge from "unmapped", and the folio is at "ready". */
+SEC("struct_ops/folio")
+void BPF_PROG(flush_ready, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_flush_ready, flush_ready);
+
+/* And not from "written". */
+SEC("struct_ops.s/folio")
+void BPF_PROG(flush_written, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_flush_written, flush_written);
+
+/* The folio is at "ready" on one way and at "unmapped" on the other. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(write_maybe, struct folio *folio, __u32 why)
+{
+	if (why)
+		bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_maybe, write_maybe);
+
+/* bpf_reclaim_write() sleeps, and this member may not. */
+SEC("struct_ops/folio")
+void BPF_PROG(write_no_sleep, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_no_sleep, write_no_sleep);
+
+/* Flags that do not exist. The map takes its values at the attachment, past the verifier. */
+SEC("struct_ops/folio")
+void BPF_PROG(flags, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+}
+CASE(case_flags, flags, .flags = 1U << 31);
