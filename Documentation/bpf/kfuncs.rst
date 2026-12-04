@@ -764,6 +764,63 @@ over to the reference that such a kfunc returns, and ends where that goes. A
 KF_RELEASE_CTX kfunc that returns no reference is not called while the
 context has such a frame.
 
+2.5.12 KF_CORO_ENQ flag
+-----------------------
+
+The KF_CORO_ENQ flag is used for kfuncs that suspend an invocation of a path
+into a queue. The subsystem that owns the path describes it with a
+computation graph, see Documentation/bpf/computation_graph.rst, and the kfunc
+is a ``BPF_COMPUTE_ENQ`` edge of that graph. The kfunc takes the coroutine
+frame that holds the invocation, in an argument with one of the suffixes
+``__coro_suspend``, ``__coro_defer`` or ``__coro_offer`` described above.
+
+The verifier checks that the frame holds the invocation at a node that the
+edge starts from, that the frame holds no other reference, and that the
+caller has the context that the edge requires. It verifies the continuation
+of the frame with the invocation at the target node of the edge, in the
+context of the queue. It verifies the destroy function of the frame in the
+same context, at each node at which the function can run: the node that the
+edge starts from where the kernel takes the invocation back, and the target
+node where a program that holds the continuation calls it. A kfunc with this
+flag that is not an edge of a registered graph cannot be called.
+
+The kfunc calls bpf_coro_keep() on the frame before it queues it. A
+KF_CORO_ENQ kfunc has neither KF_ACQUIRE nor KF_RELEASE: the invocation goes
+to the queue with the frame. If the queue makes the caller wait when it is
+full, the kfunc also has KF_SLEEPABLE.
+
+2.5.13 KF_CORO_DEQ flag
+-----------------------
+
+The KF_CORO_DEQ flag is used for kfuncs that take a suspended invocation out
+of a queue that programs resume. The kfunc is a ``BPF_COMPUTE_DEQ`` edge of
+the computation graph. It also has KF_ACQUIRE and KF_RET_NULL, and it returns a
+pointer to the handle type of the queue, which is an empty struct. The
+pointer is the coroutine frame.
+
+The program calls the returned continuation once, like a function pointer, or
+passes it to the kfunc of the queue's ``BPF_COMPUTE_DROP`` edge. The verifier
+only lets programs of the queue's type call the kfunc. For an ordered queue
+it also checks that the program holds one continuation at a time, and that
+only a struct_ops member itself and the functions that it calls take one out.
+
+The kfunc usually has KF_IMPLICIT_ARGS and takes a ``struct bpf_prog_aux *``,
+which it passes to bpf_coro_resumed_by() to check that the caller may resume
+the frame:
+
+.. code-block:: c
+
+	__bpf_kfunc struct foo_cont *foo_next(struct bpf_prog_aux *aux)
+	{
+		void *frame = foo_queue_peek();
+
+		if (!frame || !bpf_coro_resumed_by(frame, aux))
+			return NULL;
+		foo_queue_pop();
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+		return frame;
+	}
+
 2.6 Registering the kfuncs
 --------------------------
 
