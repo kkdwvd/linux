@@ -789,8 +789,10 @@ of the frame with the invocation at the target node of the edge, in the
 context of the queue. It verifies the destroy function of the frame in the
 same context, at each node at which the function can run: the node that the
 edge starts from where the kernel takes the invocation back, and the target
-node where a program that holds the continuation calls it. A kfunc with this
-flag that is not an edge of a registered graph cannot be called.
+node where a program that holds the continuation calls it. If a queue that
+the kernel resumes states a program type, both functions are verified as
+code of that type. A kfunc with this flag that is not an edge of a
+registered graph cannot be called.
 
 The kfunc calls bpf_coro_keep() on the frame before it queues it. A
 KF_CORO_ENQ kfunc has neither KF_ACQUIRE nor KF_RELEASE: the invocation goes
