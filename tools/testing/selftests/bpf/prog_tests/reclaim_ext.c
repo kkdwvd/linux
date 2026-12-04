@@ -872,6 +872,91 @@ static void test_gather_decline(void)
 	ASSERT_EQ(seen(), swapped(&d), "entries, swapped");
 }
 
+/* Mirrors struct scan_args of progs/reclaim_ext.c. */
+struct scan_args {
+	__u64 nr_pages;
+	__u32 list;
+	int swappiness;
+};
+
+/*
+ * A request to reclaim, which a program makes and runs in the calling task. The scan of the
+ * request takes lists of @list folios off the LRU, where the kernel takes 32, so a staged
+ * batch can have that many. The request counts for itself what the extension counts for
+ * all scans, and nothing else scans here.
+ */
+static void scan_one(__u32 list, int k, const char *name)
+{
+	struct scan_args args = { .nr_pages = CHILD_SIZE / page_size, .list = list, .swappiness = -1 };
+	typeof(skel->bss->req) *req = &skel->bss->req;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	struct stats before, d;
+	__u64 flushes, per_flush;
+	struct child c;
+	int i;
+
+	counts_reset(MODE_GATHER);
+	skel->bss->gather_k = k;
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_gather);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	stats_read(&before);
+	/* A request is one pass, which may stop short. */
+	for (i = 0; i < 4 && args.nr_pages > 64; i++) {
+		if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, name))
+			goto out;
+		args.nr_pages -= args.nr_pages < skel->bss->scan_reclaimed ?
+				 args.nr_pages : skel->bss->scan_reclaimed;
+		if (i)
+			continue;
+		/* The first request scanned alone since the attach. */
+		st = ext_stats();
+		ASSERT_GT(req->entries, 0, name);
+		ASSERT_EQ(req->entries, st->entries, name);
+		ASSERT_EQ(req->scanned, st->scanned, name);
+		ASSERT_EQ(req->gathered, st->gathered, name);
+		ASSERT_EQ(req->resumed, st->resumed, name);
+		ASSERT_GE(req->scanned, req->entries, name);
+		ASSERT_GT(skel->bss->scan_reclaimed, 0, name);
+	}
+	stats_delta(&d, &before);
+	st = ext_stats();
+	flushes = st->flushes_full + st->flushes_end + st->flushes_early;
+	per_flush = flushes ? st->gathered / flushes : 0;
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_GT(d.v[S_PGSTEAL], CHILD_SIZE / page_size / 2, name);
+	/* A batch has what the list has, up to k. */
+	if (!list)
+		ASSERT_LE(per_flush, 32, name);
+	else
+		ASSERT_GE(per_flush, (list < k ? list : k) / 2, name);
+	ASSERT_LE(per_flush, k, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu scanned, %llu entries, %llu gathered, flushes %llu full "
+			"%llu end %llu early (%llu for each), lost %llu lock %llu mapped %llu kept, "
+			"%lld stolen\n", name, st->scanned, st->entries, st->gathered,
+			st->flushes_full, st->flushes_end, st->flushes_early, per_flush,
+			st->relock_failed, st->relock_mapped, st->relock_kept, d.v[S_PGSTEAL]);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+static void test_scan(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_one(0, 1024, "scan, the list of the LRU");
+	scan_one(256, 1024, "scan, lists of 256");
+	scan_one(1024, 512, "scan, lists of 1024, batches of 512");
+	scan_one(512, 64, "scan, lists of 512, batches of 64");
+}
+
 /*
  * A folio() that may sleep takes the whole path in the scanning task: it flushes, writes,
  * and gives the folio to the kernel, which frees it. Every folio that came went to the
@@ -1093,6 +1178,13 @@ static const struct {
 	{ "case_cont_flushes",
 	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
 	{ "case_cont_leak", "Unreleased reference" },
+	{ "ok_scan" },
+	{ "scan_leak", "Unreleased reference" },
+	{ "scan_twice",
+	  "kfunc bpf_reclaim_scan_run cannot be called while the invocation is at node scanned of path reclaim_scan" },
+	{ "scan_read_after", "invalid mem access 'scalar'" },
+	{ "scan_stores", "only read is supported" },
+	{ "scan_no_sleep", "calling kernel function bpf_reclaim_request is not allowed" },
 };
 
 static void refused(const char *name, const char *msg)
@@ -1107,8 +1199,14 @@ static void refused(const char *name, const char *msg)
 	bpf_object__for_each_map(map, fail->obj)
 		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
 			bpf_map__set_autocreate(map, !strcmp(bpf_map__name(map), name));
-	/* The program of case_x is x. */
-	prog = bpf_object__find_program_by_name(fail->obj, name + strlen("case_"));
+	/* The program of case_x is x. Any other case is a program that is no member. */
+	if (!strncmp(name, "case_", 5)) {
+		prog = bpf_object__find_program_by_name(fail->obj, name + 5);
+	} else {
+		prog = bpf_object__find_program_by_name(fail->obj, name);
+		if (prog)
+			bpf_program__set_autoload(prog, true);
+	}
 	if (!ASSERT_OK_PTR(prog, name))
 		goto out;
 	log_buf[0] = 0;
@@ -1279,6 +1377,8 @@ void serial_test_reclaim_ext(void)
 		test_gather_k();
 	if (test__start_subtest("gather_decline"))
 		test_gather_decline();
+	if (test__start_subtest("scan"))
+		test_scan();
 	if (test__start_subtest("write"))
 		test_write();
 	if (test__start_subtest("written_keep"))
