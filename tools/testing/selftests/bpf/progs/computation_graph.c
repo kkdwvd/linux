@@ -12,6 +12,9 @@
  *
  * The member start_other() is a second program that sends jobs to that queue. A syscall
  * program that is bound to both members resumes the frames of both.
+ *
+ * A syscall program is no member of the struct_ops. It opens a job of its own and suspends
+ * it into the queue "worker", which a worker of the module resumes.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -32,6 +35,8 @@ char _license[] SEC("license") = "GPL";
 #define JOB_ID_THROW_SERVED	16
 /* A job with this id goes to the queue that syscall programs resume. */
 #define JOB_ID_SEND	18
+/* The continuation of a job with this id throws at "worked". */
+#define JOB_ID_THROW_WORKED	20
 
 __u32 job_id;
 /* serve() drops the continuations that it takes out, it does not call them. */
@@ -45,6 +50,12 @@ __u64 finished;
 __u64 sent, kept_resumed;
 /* The jobs of start_other() that a syscall program resumed from the queue "sys". */
 __u64 sent_other;
+/* open_job() throws before it has checked the pointer that the open kfunc returned. */
+bool throw_unchecked;
+/* The level at which the next job waits in the queue "worker". */
+__u32 work_level;
+/* The jobs that the worker of the module resumed. */
+__u64 worked;
 
 /* The queue of the program: one parked job. */
 struct kept {
@@ -130,6 +141,21 @@ static __noinline __used void job_later(void *frame)
 		bpf_throw(0);
 	f[0] = (__u64)job_served;
 	bpf_testmod_job_hand(frame);
+}
+
+/* The worker of the module resumed the job, in a kernel thread. */
+static __noinline __used void job_worked(void *frame)
+{
+	__u64 *f = frame;
+	__u32 id = bpf_testmod_job_id((struct bpf_testmod_job *)f[2]);
+
+	worked++;
+	/* The landing pad ends the job with the end that the graph has for "worked". */
+	if (id == JOB_ID_THROW_WORKED)
+		bpf_throw(0);
+	finished++;
+	bpf_testmod_job_done((struct bpf_testmod_job *)f[2]);
+	bpf_coro_frame_free(frame);
 }
 
 SEC("struct_ops/start")
@@ -367,5 +393,36 @@ int take_job_tc(struct __sk_buff *skb)
 
 	if (cont)
 		bpf_testmod_job_sys_drop(cont);
+	return 0;
+}
+
+/*
+ * Open a job and suspend it into the queue "worker", at the level that the test asks for.
+ * A syscall program gets its job from the open kfunc, at the node "ready". Returns 1 if the
+ * module has no job with this id.
+ */
+SEC("syscall")
+int open_job(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(job_id);
+	__u64 *f;
+
+	/* The landing pad tests the pointer first: the kfunc may have returned NULL. */
+	if (throw_unchecked)
+		bpf_throw(0);
+	if (!job)
+		return 1;
+	/* The landing pad ends the job with the kfunc that the graph has for "ready". */
+	if (job_id == JOB_ID_THROW)
+		bpf_throw(0);
+	f = bpf_coro_frame_alloc(JOB_FRAME_SIZE, NULL);
+	if (!f) {
+		bpf_testmod_job_abandon(job);
+		return -1;
+	}
+	f[0] = (__u64)job_worked;
+	f[1] = (__u64)job_destroy;
+	f[2] = (__u64)job;
+	bpf_testmod_job_work(work_level, f);
 	return 0;
 }

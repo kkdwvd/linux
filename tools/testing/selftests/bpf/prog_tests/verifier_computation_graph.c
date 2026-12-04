@@ -106,6 +106,20 @@ static const struct {
 	{ "case_ok_handle_global" },
 	{ "sys_handle_pad_sleeps",
 	  "conflict: the program can call nothing that releases a resource" },
+	{ "ok_open" },
+	{ "ok_open_suspends" },
+	{ "ok_open_throws" },
+	{ "ok_open_throws_unchecked" },
+	{ "case_ok_member_opens" },
+	{ "open_leak", "Unreleased reference" },
+	{ "open_no_check", "Possibly NULL pointer passed to trusted R1" },
+	{ "open_wrong_node",
+	  "kfunc bpf_testmod_job_prepare cannot be called while the invocation is at node ready of path testmod_job" },
+	{ "open_wrong_ctx",
+	  "kfunc bpf_testmod_job_open needs a context with task, but nothing is known about the context of this code" },
+	{ "case_open_two_in_frame", "a suspended coro_frame cannot hold two invocations" },
+	{ "open_hands_served",
+	  "queue served is resumed by struct_ops members that path testmod_job lists, so only such a member can suspend into it" },
 };
 
 static char log_buf[1 << 20];
