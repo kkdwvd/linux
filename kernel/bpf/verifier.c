@@ -18400,6 +18400,27 @@ static bool coro_frame_is_bare(struct bpf_verifier_env *env,
 	       bpf_coro_host_bare(insn->imm);
 }
 
+/* Is @t the bool that a kfunc returns to say whether it took its frame? */
+static bool kfunc_ret_is_bool(const struct btf_type *t)
+{
+	return btf_type_is_int(t) && t->size == 1 && (btf_int_encoding(t) & BTF_INT_BOOL);
+}
+
+/*
+ * A kfunc returned the bool @val in @reg, and the verifier knows which one. The calling
+ * convention defines only the low byte of the register for a bool. A compiler can leave
+ * what was in the other bits, so they are unknown here. The program narrows the value
+ * before it tests it, as clang does with "w0 &= 1".
+ */
+static void mark_reg_bool_ret(struct bpf_reg_state *reg, bool val)
+{
+	struct scalar *s = scalar_of(reg);
+
+	scalar_set_unknown(s);
+	s->var_off = tnum_or(tnum_const(val), tnum_lshift(tnum_unknown, 8));
+	scalar_bounds_sync(s);
+}
+
 /*
  * A kfunc with a __coro_offer argument did not take the frame: the state behind the call in
  * which the frame and what it holds are the program's as before, and the kfunc returned
@@ -18420,7 +18441,7 @@ static int push_coro_declined(struct bpf_verifier_env *env, int insn_idx)
 	for (i = 0; i < CALLER_SAVED_REGS; i++)
 		bpf_mark_reg_not_init(env, &regs[caller_saved[i]]);
 	mark_reg_unknown(env, regs, BPF_REG_0);
-	__mark_reg_const_zero(&regs[BPF_REG_0]);
+	mark_reg_bool_ret(&regs[BPF_REG_0], false);
 	return 0;
 }
 
@@ -18974,7 +18995,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (meta.coro_frames.offer_mask) {
 		t = btf_type_skip_modifiers(desc_btf, meta.func_proto->type, NULL);
 		if (meta.coro_frames.cnt != 1 || meta.release_regno || is_kfunc_acquire(&meta) ||
-		    !btf_type_is_scalar(t) || env->cur_state->unwound) {
+		    !kfunc_ret_is_bool(t) || env->cur_state->unwound) {
 			verbose(env, "kfunc %s offers a coro_frame and does more than take or decline it\n",
 				func_name);
 			return -EFAULT;
@@ -19351,7 +19372,7 @@ unwound:
 
 	/* it took the frame: the other outcome is the state of push_coro_declined() */
 	if (meta.coro_frames.offer_mask)
-		__mark_reg_known(&regs[BPF_REG_0], 1);
+		mark_reg_bool_ret(&regs[BPF_REG_0], true);
 
 	if (meta.func_id == special_kfunc_list[KF_bpf_session_cookie])
 		env->prog->call_session_cookie = true;

@@ -547,10 +547,12 @@ The kfunc returns true where it took the frame: then all of ``__coro_defer``
 holds, and the code that called it has neither the frame nor its host. It
 returns false where it did not: nothing has happened to the frame or to
 what it holds, and the code goes on with both. The verifier checks the two
-outcomes apart, each with the return value known, so a program tells them
-by that value alone. In C++ it is an ``await_suspend()`` that returns bool.
+outcomes apart, each with the returned bool known, so a program tells them
+by that value alone. The bool is the low byte of R0. The calling convention
+leaves the rest of the register undefined, and so does the verifier. In C++
+it is an ``await_suspend()`` that returns bool.
 
-Such a kfunc takes one frame and no other reference, and returns a scalar.
+Such a kfunc takes one frame and no other reference, and returns ``bool``.
 
 .. _BPF_kfunc_nodef:
 
