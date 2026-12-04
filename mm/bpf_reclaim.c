@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Extensions on the path of a folio through reclaim.
+ *
+ * The path is the computation graph "reclaim_folio" of mm/bpf_reclaim_graph.h, which says
+ * where shrink_folio_list() enters the extension and what its code may do at each node.
+ * This file is the kernel side of the path: the entry, the kfuncs of the edges, and the
+ * struct_ops bpf_reclaim_ops.
+ *
+ * The entry. shrink_folio_list() enters folio() for a folio that it has just unmapped and
+ * is going to write, see reclaim_ext_takes() in mm/vmscan.c. The entry is in the scanning
+ * task: kswapd, a direct reclaimer, a task over the limit of its memcg, a writer of
+ * memory.reclaim. PF_MEMALLOC is set, the folio is locked, and no spinlock is held.
+ *
+ * The state of a folio. While code of the extension has the folio, folio->lru.next names
+ * a struct reclaim_ext_state. shrink_folio_list() has the folio off every list then, so
+ * nothing else uses folio->lru. The kfuncs record there what the code did. When the code
+ * returns, reclaim_ext_decide() turns the state into a verdict, and shrink_folio_list()
+ * goes on at the label of its own code that does the rest. So the kernel's steps run for
+ * a folio of the extension as they run without one.
+ *
+ * Sleeping. bpf_reclaim_write() sleeps, so a folio() that calls it is sleepable. Folios of
+ * the staged batch stay locked until the batch is flushed, and nothing should sleep while
+ * they are. The write keeps to that: a folio is written at "ready", and the flush that
+ * brought it there unlocked the batch. Nothing stops a sleepable folio() from sleeping in
+ * another call while the batch is locked. Faults on those folios wait that long.
+ *
+ * Page faults. The code holds a locked, unmapped folio in a task that may have an address
+ * space. A fault of that task on the folio would wait for the lock that the task holds. So
+ * the code runs with page faults disabled: a read of user memory that is not there fails.
+ *
+ * Scans do not nest. A scan that starts in a task whose own scan is in the extension does
+ * not enter the extension. The kernel's path takes its folios.
+ *
+ * One extension is attached at a time, to the whole system. With none attached the
+ * kernel's path only has jump labels more than a kernel without this file.
+ */
+#include <linux/bpf.h>
+#include <linux/bpf_reclaim.h>
+#include <linux/bpf_verifier.h>
+#include <linux/btf.h>
+#include <linux/btf_ids.h>
+#include <linux/cgroup.h>
+#include <linux/memcontrol.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/pagemap.h>
+#include <linux/percpu.h>
+#include <linux/poison.h>
+#include <linux/rcupdate.h>
+#include <linux/rcupdate_trace.h>
+#include <linux/sched.h>
+#include <linux/static_call.h>
+#include <linux/swap_ops.h>
+#include <linux/uaccess.h>
+#include <linux/wait_bit.h>
+
+#include "internal.h"
+#include "bpf_reclaim_graph.h"
+
+DEFINE_STATIC_KEY_FALSE(reclaim_ext_key);
+/* The kernel calls folio() directly, not through the trampoline of the struct_ops member. */
+static DEFINE_STATIC_KEY_FALSE(reclaim_ext_direct_key);
+/* folio() of the extension that is attached may sleep. */
+static DEFINE_STATIC_KEY_FALSE(reclaim_ext_sleeps_key);
+
+static unsigned int reclaim_ext_no_folio(const void *ctx, const struct bpf_insn *insn)
+{
+	return 0;
+}
+
+/*
+ * folio() of the extension that is attached: the program itself, not the trampoline of the
+ * member. A trampoline is for a caller that may be anywhere. It enters a read section of
+ * RCU, disables migration, and notes the program for the helpers that ask what runs. The
+ * entry does the first two itself, and no helper of this program type asks. The run
+ * statistics of the program do not count these calls.
+ */
+DEFINE_STATIC_CALL(reclaim_ext_folio_call, reclaim_ext_no_folio);
+static const struct bpf_prog *reclaim_ext_prog;
+static const struct bpf_reclaim_ops __rcu *reclaim_ext_ops;
+static DEFINE_MUTEX(reclaim_ext_mutex);
+/* The calls that are open. A detach waits for them. */
+static atomic_t reclaim_ext_calls_open;
+
+/* How the code ended a folio. */
+enum reclaim_ext_end {
+	RECLAIM_EXT_END_NONE,
+	RECLAIM_EXT_END_FINISH,
+	RECLAIM_EXT_END_KEEP,
+	RECLAIM_EXT_END_ACTIVATE,
+};
+
+struct reclaim_ext_stats {
+	u64 v[BPF_RECLAIM_STAT_NR];
+};
+static DEFINE_PER_CPU(struct reclaim_ext_stats, reclaim_ext_stats);
+
+static void reclaim_ext_count(enum bpf_reclaim_stat item, u64 n)
+{
+	this_cpu_add(reclaim_ext_stats.v[item], n);
+}
+
+/*
+ * folio->lru.next is the first word of the union in struct page. Bit 0 of that word says
+ * PageTail() to everyone who looks at a page without holding it: a fault that finds the
+ * folio in the swap cache, the walkers of PFNs, /proc/kpageflags. The state is aligned, so
+ * the bit is clear, as it is in a list pointer.
+ */
+static void reclaim_ext_set_state(struct folio *folio, struct reclaim_ext_state *st)
+{
+	folio->lru.next = (struct list_head *)st;
+}
+
+static struct reclaim_ext_state *reclaim_ext_state(const struct folio *folio)
+{
+	return (struct reclaim_ext_state *)folio->lru.next;
+}
+
+/**
+ * reclaim_ext_flushed - count a flush of a staged batch
+ * @why: what asked for the flush
+ * @waited: the folios that waited locked in the batch
+ *
+ * shrink_folio_list() calls it before the flush, while an extension is attached. A flush
+ * that finds nothing pending costs nothing and is not counted.
+ */
+void reclaim_ext_flushed(enum reclaim_ext_flush why, unsigned int waited)
+{
+	static const u8 items[] = {
+		[RECLAIM_EXT_FLUSH_FULL] = BPF_RECLAIM_STAT_FLUSHES_FULL,
+		[RECLAIM_EXT_FLUSH_END] = BPF_RECLAIM_STAT_FLUSHES_END,
+		[RECLAIM_EXT_FLUSH_EARLY] = BPF_RECLAIM_STAT_FLUSHES_EARLY,
+		[RECLAIM_EXT_FLUSH_KFUNC] = BPF_RECLAIM_STAT_FLUSHED,
+		[RECLAIM_EXT_FLUSH_KEEP] = BPF_RECLAIM_STAT_FLUSHES_KEEP,
+	};
+
+	if (!try_to_unmap_flush_pending())
+		return;
+	reclaim_ext_count(items[why], 1);
+	reclaim_ext_count(BPF_RECLAIM_STAT_GATHERED, waited);
+}
+
+static void reclaim_ext_call_open(struct reclaim_ext_call *call)
+{
+	call->open = true;
+	atomic_inc(&reclaim_ext_calls_open);
+	current->reclaim_ext_call = call;
+}
+
+/**
+ * reclaim_ext_call_end - shrink_folio_list() returns, with an extension attached
+ * @call: the call. It is open if it entered the extension.
+ * @nr_scanned: the pages that the call scanned
+ */
+void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanned)
+{
+	reclaim_ext_count(BPF_RECLAIM_STAT_SCANNED, nr_scanned);
+	if (!call->open)
+		return;
+	current->reclaim_ext_call = NULL;
+	call->open = false;
+	if (atomic_dec_and_test(&reclaim_ext_calls_open))
+		wake_up_var(&reclaim_ext_calls_open);
+}
+
+/*
+ * The code has ended a folio in the scanning task. Say what shrink_folio_list() does with
+ * it. The verifier makes sure that the code ended the folio, and a landing pad ends it for
+ * code that the kernel unwinds.
+ */
+static enum reclaim_ext_verdict reclaim_ext_decide(struct reclaim_ext_state *st)
+{
+	bool activate = st->end == RECLAIM_EXT_END_ACTIVATE;
+	bool finish = st->end == RECLAIM_EXT_END_FINISH;
+
+	if (WARN_ON_ONCE(st->end == RECLAIM_EXT_END_NONE))
+		finish = true;
+	if (st->node != F_WRITTEN) {
+		if (finish) {
+			reclaim_ext_count(BPF_RECLAIM_STAT_STAGED, 1);
+			return RECLAIM_EXT_STAGE;
+		}
+		/* No CPU may write to a folio that is unlocked, so its flush comes first. */
+		if (st->node == F_UNMAPPED)
+			reclaim_ext_staged_flush(st->call, RECLAIM_EXT_FLUSH_KEEP);
+		reclaim_ext_count(BPF_RECLAIM_STAT_KEPT, 1);
+		return activate ? RECLAIM_EXT_ACTIVATE_LOCKED : RECLAIM_EXT_KEEP_LOCKED;
+	}
+	if (finish)
+		reclaim_ext_count(st->write == FOLIO_WRITE_CLEAN ? BPF_RECLAIM_STAT_FREED :
+				  BPF_RECLAIM_STAT_PUT_BACK, 1);
+	else
+		reclaim_ext_count(BPF_RECLAIM_STAT_KEPT, 1);
+	switch (st->write) {
+	case FOLIO_WRITE_CLEAN:
+		if (finish)
+			return RECLAIM_EXT_FREE;
+		break;
+	case FOLIO_WRITE_PENDING:
+		/* The write left it unlocked. It is activated only if it can be locked at once. */
+		if (activate && folio_trylock(st->folio))
+			return RECLAIM_EXT_ACTIVATE_LOCKED;
+		return RECLAIM_EXT_KEEP;
+	case FOLIO_WRITE_ACTIVATE:
+		/* The kernel activates a folio that nothing took. */
+		if (finish)
+			return RECLAIM_EXT_ACTIVATE_LOCKED;
+		break;
+	default:
+		break;
+	}
+	return activate ? RECLAIM_EXT_ACTIVATE_LOCKED : RECLAIM_EXT_KEEP_LOCKED;
+}
+
+/**
+ * reclaim_ext_folio - enter the extension with a folio that the scan has unmapped
+ * @call: the shrink_folio_list() call, with its fields but @open and @here set
+ * @folio: the folio, see reclaim_ext_takes() in mm/vmscan.c
+ * @unmapped: this scan unmapped the folio
+ *
+ * Returns what shrink_folio_list() does with the folio. That is the kernel's own path if no
+ * extension is attached.
+ */
+enum reclaim_ext_verdict reclaim_ext_folio(struct reclaim_ext_call *call, struct folio *folio,
+					   bool unmapped)
+{
+	/* The context of a struct_ops program is the array of the arguments of its member. */
+	u64 args[2] = { (unsigned long)folio, call->why };
+	enum reclaim_ext_verdict v = RECLAIM_EXT_STAGE;
+	const struct bpf_reclaim_ops *ops;
+	struct reclaim_ext_state *st;
+	bool sleeps;
+
+	if (current->reclaim_ext_call && current->reclaim_ext_call != call)
+		return v;
+	sleeps = static_branch_unlikely(&reclaim_ext_sleeps_key);
+	if (sleeps) {
+		rcu_read_lock_trace();
+		migrate_disable();
+	} else {
+		rcu_read_lock_dont_migrate();
+	}
+	ops = rcu_dereference_check(reclaim_ext_ops, rcu_read_lock_trace_held());
+	/*
+	 * The key may be that of an extension that has gone since. The read section that this
+	 * task is in must be the one that the program runs in.
+	 */
+	if (likely(ops) && likely(reclaim_ext_prog->sleepable == sleeps)) {
+		/* In the read section, so that a detach finds every call that is open. */
+		if (!call->open)
+			reclaim_ext_call_open(call);
+		st = &call->here;
+		*st = (struct reclaim_ext_state){
+			.folio = folio, .call = call, .node = F_UNMAPPED, .unmapped = unmapped,
+		};
+		reclaim_ext_set_state(folio, st);
+		pagefault_disable();
+		if (static_branch_likely(&reclaim_ext_direct_key))
+			static_call(reclaim_ext_folio_call)(args, reclaim_ext_prog->insnsi);
+		else
+			ops->folio(folio, call->why);
+		pagefault_enable();
+		st = reclaim_ext_state(folio);
+		/* The poison of list_del(), as shrink_folio_list() left it. */
+		folio->lru.next = LIST_POISON1;
+		folio->lru.prev = LIST_POISON2;
+		reclaim_ext_count(BPF_RECLAIM_STAT_ENTRIES, 1);
+		v = reclaim_ext_decide(st);
+	}
+	if (sleeps) {
+		migrate_enable();
+		rcu_read_unlock_trace();
+	} else {
+		rcu_read_unlock_migrate();
+	}
+	return v;
+}
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_reclaim_flush - flush the TLB entries that the unmap of a folio left pending
+ * @folio: the folio, at the node "unmapped"
+ *
+ * The flush is the one that the scanning task batches. So it also serves the folios that
+ * wait in the staged batch of the scan, which are unlocked with it. A program that calls
+ * this for every folio has one flush for each folio that was mapped.
+ *
+ * The folio is at "ready" afterwards, and still locked.
+ */
+__bpf_kfunc void bpf_reclaim_flush(struct folio *folio)
+{
+	struct reclaim_ext_state *st = reclaim_ext_state(folio);
+
+	reclaim_ext_staged_flush(st->call, RECLAIM_EXT_FLUSH_KFUNC);
+	st->node = F_READY;
+}
+
+/**
+ * bpf_reclaim_write - write a folio out
+ * @folio: the folio, at the node "ready"
+ *
+ * This is pageout(): zswap or the swap device takes the folio. It may sleep. The folio is
+ * at "written" afterwards.
+ *
+ * Returns an enum bpf_reclaim_outcome.
+ */
+__bpf_kfunc u32 bpf_reclaim_write(struct folio *folio)
+{
+	struct reclaim_ext_state *st = reclaim_ext_state(folio);
+	struct reclaim_ext_call *call = st->call;
+
+	/*
+	 * The folio may have been poisoned while it was locked. The kernel does not read
+	 * such a folio, see stage (c) of shrink_folio_list().
+	 */
+	if (folio_contain_hwpoisoned_page(folio))
+		st->write = FOLIO_WRITE_KEEP;
+	else
+		st->write = reclaim_folio_write(call->ctx, folio, call->folio_list);
+	st->node = F_WRITTEN;
+	reclaim_ext_count(BPF_RECLAIM_STAT_WRITTEN, 1);
+	switch (st->write) {
+	case FOLIO_WRITE_CLEAN:
+		return BPF_RECLAIM_STORED;
+	case FOLIO_WRITE_PENDING:
+	case FOLIO_WRITE_REDIRTIED:
+		return BPF_RECLAIM_WRITTEN;
+	case FOLIO_WRITE_ACTIVATE:
+		return BPF_RECLAIM_REFUSED;
+	default:
+		return BPF_RECLAIM_NOT_WRITTEN;
+	}
+}
+
+/**
+ * bpf_reclaim_finish - give a folio to the kernel, which runs the rest of its path
+ * @folio: the folio, at any node
+ *
+ * Before the write, the folio joins the staged batch of its scan: the kernel flushes,
+ * writes and frees it as it does without an extension. After the write, the kernel frees a
+ * folio that is clean and puts any other folio back on the LRU.
+ *
+ * This is the end that a landing pad calls.
+ */
+__bpf_kfunc void bpf_reclaim_finish(struct folio *folio)
+{
+	reclaim_ext_state(folio)->end = RECLAIM_EXT_END_FINISH;
+}
+
+/**
+ * bpf_reclaim_keep - put a folio back on the LRU without reclaiming it
+ * @folio: the folio, at "unmapped", "ready" or "written"
+ * @how: BPF_RECLAIM_KEEP for the LRU as it is, BPF_RECLAIM_ACTIVATE for the active list.
+ *	Any other value is bpf_reclaim_finish().
+ *
+ * A folio that the write has left unlocked is activated only if the kernel can lock it at
+ * once.
+ */
+__bpf_kfunc void bpf_reclaim_keep(struct folio *folio, u32 how)
+{
+	struct reclaim_ext_state *st = reclaim_ext_state(folio);
+
+	switch (how) {
+	case BPF_RECLAIM_KEEP:
+		st->end = RECLAIM_EXT_END_KEEP;
+		break;
+	case BPF_RECLAIM_ACTIVATE:
+		st->end = RECLAIM_EXT_END_ACTIVATE;
+		break;
+	default:
+		st->end = RECLAIM_EXT_END_FINISH;
+		break;
+	}
+}
+
+/**
+ * bpf_reclaim_cgroup_id - the cgroup of the memcg that a folio is charged to
+ * @folio: the folio, at any node
+ *
+ * Returns the id of the cgroup, or 0 for a folio that is charged to none.
+ */
+__bpf_kfunc u64 bpf_reclaim_cgroup_id(struct folio *folio)
+{
+#ifdef CONFIG_MEMCG
+	struct mem_cgroup *memcg;
+	u64 id;
+
+	/* The folio is isolated and locked, so its memcg does not change. */
+	rcu_read_lock();
+	memcg = folio_memcg(folio);
+	id = memcg ? cgroup_id(memcg->css.cgroup) : 0;
+	rcu_read_unlock();
+	return id;
+#else
+	return 0;
+#endif
+}
+
+/**
+ * bpf_reclaim_nr_pages - the number of pages of a folio
+ * @folio: the folio, at any node
+ */
+__bpf_kfunc u32 bpf_reclaim_nr_pages(struct folio *folio)
+{
+	return folio_nr_pages(folio);
+}
+
+/**
+ * bpf_reclaim_stat - read a counter of the extension
+ * @item: an enum bpf_reclaim_stat
+ *
+ * Returns the count since the extension was attached, or 0 for an item that does not exist.
+ */
+__bpf_kfunc u64 bpf_reclaim_stat(u32 item)
+{
+	u64 sum = 0;
+	int cpu;
+
+	if (item >= BPF_RECLAIM_STAT_NR)
+		return 0;
+	for_each_possible_cpu(cpu)
+		sum += per_cpu(reclaim_ext_stats.v[item], cpu);
+	return sum;
+}
+
+__bpf_kfunc_end_defs();
+
+static void bpf_reclaim_ops__folio(struct folio *folio__ref, u32 why)
+{
+}
+
+static struct bpf_reclaim_ops __bpf_reclaim_ops_stubs = {
+	.folio = bpf_reclaim_ops__folio,
+};
+
+/* The edges of the path. The graph says where code may call each of them. */
+BTF_KFUNCS_START(reclaim_ext_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_reclaim_finish, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_reclaim_keep, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_reclaim_flush)
+BTF_ID_FLAGS(func, bpf_reclaim_write, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_cgroup_id)
+BTF_ID_FLAGS(func, bpf_reclaim_nr_pages)
+BTF_KFUNCS_END(reclaim_ext_kfunc_ids)
+
+static const struct btf_kfunc_id_set reclaim_ext_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &reclaim_ext_kfunc_ids,
+};
+
+/* For syscall programs, which act on no folio. */
+BTF_KFUNCS_START(reclaim_ext_sys_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_reclaim_stat)
+BTF_KFUNCS_END(reclaim_ext_sys_kfunc_ids)
+
+static const struct btf_kfunc_id_set reclaim_ext_sys_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &reclaim_ext_sys_kfunc_ids,
+};
+
+static const struct bpf_verifier_ops bpf_reclaim_verifier_ops = {
+	.get_func_proto = bpf_base_func_proto,
+	/* The folio is read through BTF and never written, so there is no btf_struct_access. */
+	.is_valid_access = bpf_tracing_btf_ctx_access,
+};
+
+static int bpf_reclaim_ops_init(struct btf *btf)
+{
+	return 0;
+}
+
+static int bpf_reclaim_ops_init_member(const struct btf_type *t,
+				       const struct btf_member *member,
+				       void *kdata, const void *udata)
+{
+	const struct bpf_reclaim_ops *uops = udata;
+	struct bpf_reclaim_ops *ops = kdata;
+
+	switch (__btf_member_bit_offset(t, member) / 8) {
+	case offsetof(struct bpf_reclaim_ops, flags):
+		if (uops->flags & ~BPF_RECLAIM_OPS_F_INDIRECT)
+			return -EINVAL;
+		ops->flags = uops->flags;
+		return 1;
+	}
+	return 0;
+}
+
+static int bpf_reclaim_ops_check_member(const struct btf_type *t,
+					const struct btf_member *member,
+					const struct bpf_prog *prog)
+{
+	return 0;
+}
+
+static int bpf_reclaim_ops_validate(void *kdata)
+{
+	const struct bpf_reclaim_ops *ops = kdata;
+
+	return ops->folio ? 0 : -EINVAL;
+}
+
+/* The program of the first member of a struct_ops, which is folio(). */
+static int reclaim_ext_first_prog(struct bpf_prog *prog, void *data)
+{
+	*(const struct bpf_prog **)data = prog;
+	return 1;
+}
+
+static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
+{
+	const struct bpf_reclaim_ops *ops = kdata;
+	int err = 0, cpu;
+
+	mutex_lock(&reclaim_ext_mutex);
+	if (rcu_access_pointer(reclaim_ext_ops)) {
+		err = -EBUSY;
+		goto out;
+	}
+	/* The counters are the extension's. Nothing counts while none is attached. */
+	for_each_possible_cpu(cpu)
+		memset(per_cpu_ptr(&reclaim_ext_stats, cpu), 0, sizeof(struct reclaim_ext_stats));
+	bpf_struct_ops_for_each_prog(kdata, reclaim_ext_first_prog, &reclaim_ext_prog);
+	/* All of this before a folio can enter. */
+	if (reclaim_ext_prog->sleepable)
+		static_branch_enable(&reclaim_ext_sleeps_key);
+	if (!(ops->flags & BPF_RECLAIM_OPS_F_INDIRECT)) {
+		static_call_update(reclaim_ext_folio_call, reclaim_ext_prog->bpf_func);
+		static_branch_enable(&reclaim_ext_direct_key);
+	}
+	rcu_assign_pointer(reclaim_ext_ops, ops);
+	static_branch_inc(&reclaim_ext_key);
+out:
+	mutex_unlock(&reclaim_ext_mutex);
+	return err;
+}
+
+/* Take the extension off. The caller holds reclaim_ext_mutex. */
+static void reclaim_ext_detach(void)
+{
+	rcu_assign_pointer(reclaim_ext_ops, NULL);
+	/* No entry runs any more, and none begins. An entry that may sleep is in the second. */
+	synchronize_rcu();
+	synchronize_rcu_tasks_trace();
+	/*
+	 * No call is opened any more. The scans that have one open close it before they
+	 * return, behind the key, which stays on until they have.
+	 */
+	wait_var_event(&reclaim_ext_calls_open, !atomic_read(&reclaim_ext_calls_open));
+	static_branch_dec(&reclaim_ext_key);
+	if (static_key_enabled(&reclaim_ext_sleeps_key))
+		static_branch_disable(&reclaim_ext_sleeps_key);
+	if (static_key_enabled(&reclaim_ext_direct_key)) {
+		static_branch_disable(&reclaim_ext_direct_key);
+		static_call_update(reclaim_ext_folio_call, reclaim_ext_no_folio);
+	}
+}
+
+static void bpf_reclaim_ops_unreg(void *kdata, struct bpf_link *link)
+{
+	mutex_lock(&reclaim_ext_mutex);
+	if (rcu_access_pointer(reclaim_ext_ops) == kdata)
+		reclaim_ext_detach();
+	mutex_unlock(&reclaim_ext_mutex);
+}
+
+static struct bpf_struct_ops bpf_bpf_reclaim_ops = {
+	.verifier_ops = &bpf_reclaim_verifier_ops,
+	.reg = bpf_reclaim_ops_reg,
+	.unreg = bpf_reclaim_ops_unreg,
+	.validate = bpf_reclaim_ops_validate,
+	.init_member = bpf_reclaim_ops_init_member,
+	.check_member = bpf_reclaim_ops_check_member,
+	.init = bpf_reclaim_ops_init,
+	.name = "bpf_reclaim_ops",
+	.cfi_stubs = &__bpf_reclaim_ops_stubs,
+	.owner = THIS_MODULE,
+};
+
+static int __init reclaim_ext_init(void)
+{
+	int ret;
+
+	/* The graph first: the verifier checks every program of the path against it. */
+	ret = bpf_computation_graph_register(&reclaim_folio_graph);
+	/* A kernel without BTF has no kfuncs for programs, and no extension. */
+	if (ret == -EOPNOTSUPP)
+		return 0;
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &reclaim_ext_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &reclaim_ext_sys_kfunc_set);
+	return ret ?: register_bpf_struct_ops(&bpf_bpf_reclaim_ops, bpf_reclaim_ops);
+}
+late_initcall(reclaim_ext_init);

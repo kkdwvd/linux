@@ -1,0 +1,182 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Extensions on the path of a folio through reclaim. mm/bpf_reclaim.c has the kernel side, and
+ * mm/bpf_reclaim_graph.h has the computation graph of the path.
+ */
+#ifndef _LINUX_BPF_RECLAIM_H
+#define _LINUX_BPF_RECLAIM_H
+
+#include <linux/jump_label.h>
+#include <linux/types.h>
+
+struct folio;
+struct list_head;
+struct mem_cgroup;
+struct reclaim_ext_call;
+struct staged_folios;
+struct swap_io_ctx;
+
+/* Why the folio is being reclaimed: what the scan is. */
+enum bpf_reclaim_why {
+	BPF_RECLAIM_KSWAPD,	/* kswapd */
+	BPF_RECLAIM_DIRECT,	/* a direct reclaimer, global */
+	BPF_RECLAIM_MEMCG,	/* the limits of a memcg: memory.high, memory.max */
+	BPF_RECLAIM_PROACTIVE,	/* memory.reclaim, bpf_proactive_reclaim() */
+	BPF_RECLAIM_OTHER,	/* reclaim_pages(): MADV_PAGEOUT, DAMON */
+};
+
+/* How bpf_reclaim_keep() puts the folio back. */
+enum bpf_reclaim_keep_how {
+	BPF_RECLAIM_KEEP,	/* on the LRU as it is */
+	BPF_RECLAIM_ACTIVATE,	/* on the LRU, activated */
+};
+
+/* What bpf_reclaim_write() did. */
+enum bpf_reclaim_outcome {
+	/* The kernel did not write the folio, because something else uses it. It is dirty. */
+	BPF_RECLAIM_NOT_WRITTEN,
+	/* The write is complete and the folio is clean: zswap has it, or it was all zero. */
+	BPF_RECLAIM_STORED,
+	/* The folio went to the swap device. The write is under way, or the folio is dirty again. */
+	BPF_RECLAIM_WRITTEN,
+	/* Nothing took the folio, and it is dirty again. The kernel activates such a folio. */
+	BPF_RECLAIM_REFUSED,
+};
+
+/**
+ * struct bpf_reclaim_ops - the extension on the path of a folio through reclaim
+ * @folio: shrink_folio_list() has unmapped an anonymous folio that it is going to write. The
+ *	folio is at the node "unmapped" of the path "reclaim_folio", see
+ *	mm/bpf_reclaim_graph.h. The code takes the edges of the path and ends the folio with
+ *	bpf_reclaim_finish() or bpf_reclaim_keep(). It runs in the scanning task, with
+ *	PF_MEMALLOC set and with page faults disabled. The member may be sleepable, and
+ *	must be to call bpf_reclaim_write(). Folios of the staged batch are locked while
+ *	it runs, so it should sleep in bpf_reclaim_write() only.
+ * @flags: BPF_RECLAIM_OPS_F_INDIRECT, or 0
+ */
+struct bpf_reclaim_ops {
+	void (*folio)(struct folio *folio, u32 why);
+	u32 flags;
+};
+
+/* Call folio() through the struct_ops member, to compare with the direct call. */
+#define BPF_RECLAIM_OPS_F_INDIRECT	1
+
+/*
+ * What bpf_reclaim_stat() counts, since the extension was attached. A flush is counted if
+ * it found TLB entries to flush.
+ */
+enum bpf_reclaim_stat {
+	/* Pages that shrink_folio_list() scanned while the extension was attached. */
+	BPF_RECLAIM_STAT_SCANNED,
+	BPF_RECLAIM_STAT_ENTRIES,	/* folios that entered folio() */
+	/*
+	 * Folios that the code ended before their write with bpf_reclaim_finish(). They joined
+	 * the staged batch of their scan.
+	 */
+	BPF_RECLAIM_STAT_STAGED,
+	BPF_RECLAIM_STAT_KEPT,		/* ended with bpf_reclaim_keep(), at any node */
+	/* bpf_reclaim_flush() calls that flushed: one flush for one folio. */
+	BPF_RECLAIM_STAT_FLUSHED,
+	BPF_RECLAIM_STAT_WRITTEN,	/* bpf_reclaim_write() calls */
+	/* Ended after the write with bpf_reclaim_finish(), clean: given to be freed. */
+	BPF_RECLAIM_STAT_FREED,
+	/* Ended after the write with bpf_reclaim_finish(), not clean: put back on the LRU. */
+	BPF_RECLAIM_STAT_PUT_BACK,
+	/*
+	 * Folios that waited locked in a staged batch when it was flushed, for any reason.
+	 * Divided by the flushes below, this is the size of a batch in effect.
+	 */
+	BPF_RECLAIM_STAT_GATHERED,
+	/* Flushes of a staged batch, by what asked for them: */
+	BPF_RECLAIM_STAT_FLUSHES_FULL,	/* the batch had its size: stage (b) */
+	BPF_RECLAIM_STAT_FLUSHES_END,	/* the scan had no more folios: stage (b) */
+	BPF_RECLAIM_STAT_FLUSHES_EARLY,	/* the kernel was about to wait, before stage (b) */
+	BPF_RECLAIM_STAT_FLUSHES_KEEP,	/* bpf_reclaim_keep() at "unmapped", before stage (b) */
+	BPF_RECLAIM_STAT_NR,
+};
+
+/* What shrink_folio_list() does with a folio after the code of the extension has run. */
+enum reclaim_ext_verdict {
+	/* The kernel's own path from here. The folio joins the staged batch. */
+	RECLAIM_EXT_STAGE,
+	/* Unlocked. Keep it. */
+	RECLAIM_EXT_KEEP,
+	/* Locked. Keep it. */
+	RECLAIM_EXT_KEEP_LOCKED,
+	/* Locked. Activate it. */
+	RECLAIM_EXT_ACTIVATE_LOCKED,
+	/* Clean and locked. Take it off its mapping and free it. */
+	RECLAIM_EXT_FREE,
+};
+
+/* Why shrink_folio_list() flushes its staged batch. */
+enum reclaim_ext_flush {
+	RECLAIM_EXT_FLUSH_FULL,		/* the batch has its size */
+	RECLAIM_EXT_FLUSH_END,		/* the scan has no more folios */
+	RECLAIM_EXT_FLUSH_EARLY,	/* the kernel is about to wait: writeback, a discard */
+	RECLAIM_EXT_FLUSH_KFUNC,	/* bpf_reclaim_flush() */
+	RECLAIM_EXT_FLUSH_KEEP,		/* bpf_reclaim_keep() of a folio that was not flushed */
+};
+
+/**
+ * struct reclaim_ext_state - what the kernel knows about a folio that the extension has
+ * @folio: the folio
+ * @call: the shrink_folio_list() call that isolated it
+ * @node: the node of the path that the folio is at, see mm/bpf_reclaim_graph.h
+ * @end: how the code ended the folio, an enum reclaim_ext_end. 0 while the code has it.
+ * @write: what bpf_reclaim_write() left, an enum folio_write. Valid at the node "written".
+ * @unmapped: this scan unmapped the folio, so TLB entries of it may wait for the flush
+ *
+ * folio->lru.next names the state while code of the extension has the folio.
+ */
+struct reclaim_ext_state {
+	struct folio *folio;
+	struct reclaim_ext_call *call;
+	u8 node;
+	u8 end;
+	u8 write;
+	bool unmapped;
+};
+
+/**
+ * struct reclaim_ext_call - one shrink_folio_list() call that entered the extension
+ * @open: the call has entered the extension. current->reclaim_ext_call names it.
+ * @why: what the scan is, an enum bpf_reclaim_why
+ * @target: the memcg that the scan reclaims for, or NULL
+ * @staged: the staged batch of the call
+ * @ctx: the swap writes of the call
+ * @folio_list: the list of the call, which takes the parts of a folio that a write splits
+ * @here: the folio that is in folio() now
+ *
+ * It is on the stack of the scanning task.
+ */
+struct reclaim_ext_call {
+	bool open;
+	u32 why;
+	struct mem_cgroup *target;
+	struct staged_folios *staged;
+	struct swap_io_ctx *ctx;
+	struct list_head *folio_list;
+	struct reclaim_ext_state here;
+};
+
+/* mm/vmscan.c asks RECLAIM_EXT before it names any of this. */
+#define RECLAIM_EXT	(IS_ENABLED(CONFIG_BPF_SYSCALL) && IS_ENABLED(CONFIG_BPF_JIT) &&	\
+			 IS_ENABLED(CONFIG_SWAP))
+DECLARE_STATIC_KEY_FALSE(reclaim_ext_key);
+
+/* Is an extension attached? */
+static inline bool reclaim_ext_on(void)
+{
+	return RECLAIM_EXT && static_branch_unlikely(&reclaim_ext_key);
+}
+
+enum reclaim_ext_verdict reclaim_ext_folio(struct reclaim_ext_call *call, struct folio *folio,
+					   bool unmapped);
+void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanned);
+void reclaim_ext_flushed(enum reclaim_ext_flush why, unsigned int waited);
+/* In mm/vmscan.c, which has the staged batch. */
+void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
+
+#endif /* _LINUX_BPF_RECLAIM_H */

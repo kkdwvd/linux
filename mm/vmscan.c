@@ -59,6 +59,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#include <linux/bpf_reclaim.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -1156,25 +1157,11 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 	return false;
 }
 
-/* What reclaim_folio_write() left to do with a folio. */
-enum folio_write {
-	/* Not written, and locked. Keep it. */
-	FOLIO_WRITE_KEEP,
-	/* Not written, and locked. Activate it. */
-	FOLIO_WRITE_ACTIVATE,
-	/* Written, and unlocked: under writeback, or dirty again. Keep it. */
-	FOLIO_WRITE_PENDING,
-	/* Written at once and locked again, but dirty or under writeback. Keep it. */
-	FOLIO_WRITE_REDIRTIED,
-	/* Clean, and locked. Try to free it. */
-	FOLIO_WRITE_CLEAN,
-};
-
 /*
  * Write a dirty folio out for reclaim. The folio is locked, unmapped, and in
  * the swap cache or in a shmem mapping. See pageout() for @folio_list.
  */
-static enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
+enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
 		struct folio *folio, struct list_head *folio_list)
 {
 	switch (pageout(ctx, folio_mapping(folio), folio, folio_list)) {
@@ -1371,13 +1358,16 @@ static void staged_folios_add(struct staged_folios *staged,
 
 /*
  * Flush the TLB and unlock the folios that waited for the flush. Returns the
- * number of folios that waited.
+ * number of folios that waited. @why is for the counts of an extension.
  */
-static unsigned int staged_folios_flush(struct staged_folios *staged)
+static unsigned int staged_folios_flush(struct staged_folios *staged,
+		enum reclaim_ext_flush why)
 {
 	unsigned int nr_unflushed = staged->nr_unflushed;
 	struct folio *folio;
 
+	if (reclaim_ext_on())
+		reclaim_ext_flushed(why, nr_unflushed);
 	try_to_unmap_flush();
 	list_for_each_entry(folio, &staged->unflushed, lru)
 		folio_unlock(folio);
@@ -1398,7 +1388,8 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 		return NULL;
 
 	/* Flush the TLB and unlock the folios that waited for the flush. */
-	staged_folios_flush(staged);
+	staged_folios_flush(staged, staged->nr_folios >= staged->max_folios ?
+			    RECLAIM_EXT_FLUSH_FULL : RECLAIM_EXT_FLUSH_END);
 
 	folio = list_first_entry(&staged->flushed, struct folio, lru);
 	list_del(&folio->lru);
@@ -1424,9 +1415,61 @@ static int staged_folios_alloc_swap(struct staged_folios *staged,
 	 * Don't wait for synchronous discard I/O while keeping other folios
 	 * locked: there is potential for deadlocks and long delays.
 	 */
-	staged_folios_flush(staged);
+	staged_folios_flush(staged, RECLAIM_EXT_FLUSH_EARLY);
 	may_sync_discard = true;
 	return folio_alloc_swap(folio, may_sync_discard);
+}
+
+/*
+ * Does the extension get this folio? It gets what stage (c) would write: an
+ * anonymous folio in the swap cache that is dirty and not mapped any more,
+ * in a scan that may write. The folio is locked since stage (a) checked it
+ * for writeback, so stage (c) would find it as it is now.
+ */
+static bool reclaim_ext_takes(struct folio *folio, struct scan_control *sc)
+{
+	return folio_test_anon(folio) && folio_test_swapcache(folio) &&
+	       !folio_mapped(folio) && folio_test_dirty(folio) &&
+	       !folio_maybe_dma_pinned(folio) &&
+	       may_enter_fs(folio, sc->gfp_mask) && sc->may_writepage;
+}
+
+/*
+ * Enter the extension with a folio that stage (a) has unmapped. This is out
+ * of line, so that shrink_folio_list() keeps its code as without the
+ * extension but for the jump label in front of the call.
+ */
+static noinline enum reclaim_ext_verdict
+reclaim_ext_enter(struct reclaim_ext_call *call, struct folio *folio,
+		  struct scan_control *sc, struct staged_folios *staged,
+		  struct swap_io_ctx *ctx, struct list_head *folio_list,
+		  bool unmapped)
+{
+	if (!call->open) {
+		if (current_is_kswapd())
+			call->why = BPF_RECLAIM_KSWAPD;
+		else if (sc->proactive)
+			call->why = BPF_RECLAIM_PROACTIVE;
+		/* reclaim_pages() is the only scan without demotion. */
+		else if (sc->no_demotion)
+			call->why = BPF_RECLAIM_OTHER;
+		else if (cgroup_reclaim(sc))
+			call->why = BPF_RECLAIM_MEMCG;
+		else
+			call->why = BPF_RECLAIM_DIRECT;
+		call->target = sc->target_mem_cgroup;
+		call->staged = staged;
+		call->ctx = ctx;
+		call->folio_list = folio_list;
+	}
+	return reclaim_ext_folio(call, folio, unmapped);
+}
+
+/* Flush the staged batch of @call for the extension, before it is complete. */
+void reclaim_ext_staged_flush(struct reclaim_ext_call *call,
+			      enum reclaim_ext_flush why)
+{
+	staged_folios_flush(call->staged, why);
 }
 
 /*
@@ -1449,7 +1492,10 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	unsigned int pgactivate = 0;
 	bool do_demote_pass;
 	struct swap_io_ctx ctx = {};
+	unsigned long nr_scanned = sc->nr_scanned;
+	struct reclaim_ext_call ext;
 
+	ext.open = false;
 	folio_batch_init(&free_folios);
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
@@ -1634,7 +1680,7 @@ retry:
 				 * Don't wait for writeback while keeping
 				 * staged folios locked.
 				 */
-				staged_folios_flush(&staged);
+				staged_folios_flush(&staged, RECLAIM_EXT_FLUSH_EARLY);
 				folio_wait_writeback(folio);
 				/* then go back and try same folio again */
 				list_add_tail(&folio->lru, folio_list);
@@ -1775,6 +1821,27 @@ retry:
 			}
 		}
 
+		/*
+		 * The folio is unmapped, and its TLB flush may be pending. An
+		 * extension steers it from here, or leaves it to the stages
+		 * below.
+		 */
+		if (reclaim_ext_on() && reclaim_ext_takes(folio, sc)) {
+			switch (reclaim_ext_enter(&ext, folio, sc, &staged, &ctx,
+						  folio_list, unmapped)) {
+			case RECLAIM_EXT_STAGE:
+				break;
+			case RECLAIM_EXT_KEEP:
+				goto keep;
+			case RECLAIM_EXT_KEEP_LOCKED:
+				goto keep_locked;
+			case RECLAIM_EXT_ACTIVATE_LOCKED:
+				goto activate_locked;
+			case RECLAIM_EXT_FREE:
+				goto free_clean;
+			}
+		}
+
 		staged_folios_add(&staged, folio, unmapped);
 		continue;
 
@@ -1850,6 +1917,7 @@ reclaim_staged:
 			}
 		}
 
+free_clean:
 		switch (reclaim_folio_free(folio, sc->gfp_mask,
 					   sc->target_mem_cgroup, nr_pages)) {
 		case FOLIO_FREE_DONE:
@@ -1931,6 +1999,8 @@ keep:
 	count_vm_events(PGACTIVATE, pgactivate);
 
 	swap_write_submit(&ctx);
+	if (reclaim_ext_on())
+		reclaim_ext_call_end(&ext, sc->nr_scanned - nr_scanned);
 	return nr_reclaimed;
 }
 
