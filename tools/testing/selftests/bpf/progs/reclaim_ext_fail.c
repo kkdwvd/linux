@@ -19,6 +19,13 @@ extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
 extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
+extern struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
+						    unsigned long nr_pages, int swappiness,
+						    __u32 list) __ksym;
+extern bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan) __ksym;
+extern void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan) __ksym;
+extern struct mem_cgroup *bpf_get_root_mem_cgroup(void) __ksym;
+extern void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -360,3 +367,97 @@ void BPF_PROG(flags, struct folio *folio, __u32 why)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_flags, flags, .flags = 1U << 31);
+
+/*
+ * The path "reclaim_scan": programs that are no member of a struct_ops. A program makes a
+ * request for the root memcg, which is never run with a number of pages of 0.
+ */
+static __always_inline struct bpf_reclaim_scan *request(void)
+{
+	struct mem_cgroup *memcg = bpf_get_root_mem_cgroup();
+	struct bpf_reclaim_scan *scan;
+
+	if (!memcg)
+		return NULL;
+	scan = bpf_reclaim_request(memcg, 0, -1, 0);
+	bpf_put_mem_cgroup(memcg);
+	return scan;
+}
+
+/* The whole path. */
+SEC("?syscall")
+int ok_scan(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	if (bpf_reclaim_scan_run(scan))
+		sum += scan->nr_reclaimed;
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* The program returns with the request. */
+SEC("?syscall")
+int scan_leak(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	bpf_reclaim_scan_run(scan);
+	return 0;
+}
+
+/* A request is scanned once. */
+SEC("?syscall")
+int scan_twice(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	if (bpf_reclaim_scan_run(scan))
+		bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* It reads the request after the end. */
+SEC("?syscall")
+int scan_read_after(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	bpf_reclaim_scan_done(scan);
+	sum += scan->nr_reclaimed;
+	return 0;
+}
+
+/* The kernel writes the request. A program does not. */
+SEC("?syscall")
+int scan_stores(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	scan->list = 512;
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* The scan sleeps, and this program may not. */
+SEC("?tc")
+int scan_no_sleep(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}

@@ -18,6 +18,15 @@ extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_stat(__u32 item) __ksym;
 extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
 extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
+extern struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
+						    unsigned long nr_pages, int swappiness,
+						    __u32 list) __ksym;
+extern bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan) __ksym;
+extern void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan) __ksym;
+extern struct cgroup *bpf_cgroup_from_id(__u64 cgid) __ksym;
+extern void bpf_cgroup_release(struct cgroup *cgrp) __ksym;
+extern struct mem_cgroup *bpf_get_mem_cgroup(struct cgroup_subsys_state *css) __ksym;
+extern void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -342,4 +351,56 @@ int read_stats(void *ctx)
 	st.relock_mapped = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_MAPPED);
 	st.relock_kept = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_KEPT);
 	return 0;
+}
+
+/*
+ * A request to reclaim from the cgroup, which the program runs in the calling task. The
+ * scan takes @list folios off the LRU at a time.
+ */
+struct scan_args {
+	__u64 nr_pages;
+	__u32 list;
+	int swappiness;
+};
+
+/* What the request reclaimed, and its own counters. */
+__u64 scan_reclaimed;
+struct {
+	__u64 scanned, entries, gathered, flushes_full, flushes_end, flushes_early, resumed;
+	__u64 relock_failed, relock_mapped, relock_kept;
+} req;
+
+SEC("syscall")
+int scan(struct scan_args *ctx)
+{
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	bool ran;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, ctx->nr_pages, ctx->swappiness, ctx->list);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 3;
+	ran = bpf_reclaim_scan_run(scan);
+	scan_reclaimed = scan->nr_reclaimed;
+	req.scanned = scan->stat[BPF_RECLAIM_STAT_SCANNED];
+	req.entries = scan->stat[BPF_RECLAIM_STAT_ENTRIES];
+	req.gathered = scan->stat[BPF_RECLAIM_STAT_GATHERED];
+	req.flushes_full = scan->stat[BPF_RECLAIM_STAT_FLUSHES_FULL];
+	req.flushes_end = scan->stat[BPF_RECLAIM_STAT_FLUSHES_END];
+	req.flushes_early = scan->stat[BPF_RECLAIM_STAT_FLUSHES_EARLY];
+	req.resumed = scan->stat[BPF_RECLAIM_STAT_RESUMED];
+	req.relock_failed = scan->stat[BPF_RECLAIM_STAT_RELOCK_FAILED];
+	req.relock_mapped = scan->stat[BPF_RECLAIM_STAT_RELOCK_MAPPED];
+	req.relock_kept = scan->stat[BPF_RECLAIM_STAT_RELOCK_KEPT];
+	bpf_reclaim_scan_done(scan);
+	return ran ? 0 : 4;
 }
