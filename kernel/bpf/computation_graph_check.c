@@ -189,7 +189,7 @@ static void compute_check_queues(struct compute_check *c)
 		if (q->flags & BPF_COMPUTE_Q_CUSTOM) {
 			/* The kernel does not see what is in a queue of the program. */
 			if ((q->flags & ~BPF_COMPUTE_Q_CUSTOM) || q->ctx || q->handle || q->cap ||
-			    q->full || q->drop)
+			    q->full || q->drop || q->levels)
 				compute_bad(c, "queue %s belongs to the program, so it can only set a program type",
 					    q->name);
 			if (q->type != BPF_PROG_TYPE_XDP && q->type != BPF_PROG_TYPE_SYSCALL)

@@ -204,10 +204,17 @@ make the caller wait), and how a pending invocation ends when the kernel
 takes it back or a program drops it. If a full queue makes the caller wait,
 the kfuncs that suspend into it are ``KF_SLEEPABLE``.
 
+A queue can have levels. The kfunc that suspends takes a key below the number
+of levels, and a continuation with a lower key leaves the queue first. The
+capacity counts all levels together. The subsystem keeps the levels, and does
+not queue an invocation whose key is out of range. A custom queue has no
+levels, because the kernel does not see what is in it.
+
 An ordered queue hands out one continuation at a time, first in, first out.
 The next one comes out after the previous one was resumed and has returned,
 or was dropped. The kernel side keeps the order and never skips the head of
-the queue.
+the queue. If the queue has levels, it is first in, first out within a level,
+and its head is the first continuation of the lowest level that has one.
 
 If programs resume an ordered queue, its type is struct_ops. The kernel calls
 the servers of the queue one at a time, and it has to see when a server
@@ -330,7 +337,7 @@ message. The rules are:
    require.
 3. An invocation is only suspended where everything it holds may wait. A
    queue that takes invocations with a finite lease has a capacity. A custom
-   queue only takes invocations with an unlimited lease.
+   queue only takes invocations with an unlimited lease and has no levels.
 4. Only an entry that gets the invocation and a queue that the kernel serves
    provide the properties of ``BPF_COMPUTE_CTX_INVOCATION``. A program queue
    and a server do not.
@@ -459,8 +466,8 @@ whose release may sleep.
 
 The subsystem keeps the queues and enforces what depends on run-time state:
 the capacity of a queue and what happens when it is full, the lease, the
-order inside a queue, the drop path, and the join of children. It reads the
-limits from the graph, so each one is written down once.
+order and the levels inside a queue, the drop path, and the join of children.
+It reads the limits from the graph, so each one is written down once.
 
 The rules for the code of a queue are:
 
