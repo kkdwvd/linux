@@ -22,12 +22,19 @@
  *	run, so the folio cannot leave this task.
  *	- bpf_reclaim_flush() flushes now and moves the folio to "ready". The staged batch
  *	  of the scan is flushed and unlocked with it. This is a batch of one.
+ *	- bpf_reclaim_gather() suspends the frame of the folio into the queue "gather",
+ *	  which is the staged batch. The folio waits locked for stage (b), the one flush
+ *	  of the batch, and the kernel resumes the frame in stage (c) at "ready". The
+ *	  kfunc says how many folios the batch may have. It declines if the folio has no
+ *	  flush to wait for.
  *	- bpf_reclaim_finish() gives the folio to the kernel's own path. It joins the
  *	  staged batch, and stage (c) writes and frees it after the flush of the batch.
  *	- bpf_reclaim_keep() puts the folio back on the LRU. The kernel flushes first.
  *
  * ready
- *	The TLB entries are flushed, and the folio is still locked. Any task may write it.
+ *	The TLB entries are flushed, and the folio is locked. Any task may write it. A
+ *	program is here in stage (a) after bpf_reclaim_flush(), and in stage (c) in a
+ *	continuation that waited in "gather". The continuation may sleep.
  *	- bpf_reclaim_write() runs pageout(), which may sleep, and moves the folio to
  *	  "written". It returns what the write did, an enum bpf_reclaim_outcome.
  *	- bpf_reclaim_finish() gives the folio to the kernel's own path, as above.
@@ -41,6 +48,22 @@
  *	- bpf_reclaim_keep() puts the folio back on the LRU and does not free it.
  *
  * bpf_reclaim_nr_pages() and bpf_reclaim_cgroup_id() read the folio at every node.
+ * bpf_coro_frame_alloc_folio() gives the folio a coroutine frame at every node.
+ *
+ * The queue "gather" has no kfunc that takes a frame out: the kernel resumes every frame
+ * itself, after the flush. A folio that stage (c) cannot lock again, or that was mapped
+ * again while it was unlocked, is not resumed. The kernel's path completes it, which is
+ * the drop of the queue.
+ *
+ * The staged batch and its stages are those of the series [1] [2]. A larger batch keeps more
+ * folios locked for longer [3]. Earlier work batches the flush for a fixed number of folios
+ * [4] [5].
+ *
+ * [1] https://patch.msgid.link/20261118-file_folio_flush-v1-4-e9e739ed14e0@kernel.org
+ * [2] https://lore.kernel.org/linux-mm/20261201-file_folio_flush-v2-0-994d587aec8e@kernel.org/
+ * [3] https://lore.kernel.org/linux-mm/CAMgjq7DWWCF_iB+GmTciuXr=m=uk7mMmidvY=8yg6MH98X4oPg@mail.gmail.com/
+ * [4] https://lore.kernel.org/linux-mm/20261031-batch-tlb-flush-v6-0-190539839eec@tencent.com/
+ * [5] https://lore.kernel.org/linux-mm/CALf+9Yc3WjbG89uRWiDC_qYshJ5z_9WCrbEJe42Vbv+gJjs26g@mail.gmail.com/
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
@@ -62,6 +85,11 @@ enum {
 	F_ISOLATED,
 	F_LOCK,
 	F_TLB,
+};
+
+/* queues */
+enum {
+	F_Q_GATHER,
 };
 
 /*
@@ -95,9 +123,23 @@ static const struct bpf_compute_resource reclaim_folio_res[] = {
 	[F_TLB] = BPF_COMPUTE_RESOURCE("tlb", 4 * RECLAIM_MS, .ctx = BPF_COMPUTE_CTX_SELF),
 };
 
+static const struct bpf_compute_queue reclaim_folio_queues[] = {
+	/*
+	 * The staged batch of the scanning task: stage (b) is one flush for all that wait.
+	 * 1024 is BPF_RECLAIM_GATHER_MAX, the largest batch that a folio can ask for.
+	 */
+	[F_Q_GATHER] = BPF_COMPUTE_KERNEL_QUEUE("gather", RECLAIM_SCANNER,
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1024,
+			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
+};
+
 static const struct bpf_compute_edge reclaim_folio_edges[] = {
 	/* Stage (b) for this folio alone, and for what the staged batch holds. */
 	BPF_COMPUTE_OP("bpf_reclaim_flush", F_UNMAPPED, F_READY, .rel = BIT(F_TLB)),
+	/* Stage (b) for the batch: the folio waits for it, and goes on in stage (c). */
+	BPF_COMPUTE_ENQ("bpf_reclaim_gather", F_UNMAPPED, F_READY, F_Q_GATHER,
+			.rel = BIT(F_TLB),
+			.flags = BPF_COMPUTE_E_BATCHED | BPF_COMPUTE_E_DECLINES),
 	/* The write of stage (c): pageout(), which may sleep. */
 	BPF_COMPUTE_OP("bpf_reclaim_write", F_READY, F_WRITTEN, .rel = BIT(F_LOCK),
 		       .ctx = RECLAIM_TASK),
@@ -112,6 +154,7 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 			.flags = BPF_COMPUTE_E_ABANDON),
 	BPF_COMPUTE_READ("bpf_reclaim_nr_pages"),
 	BPF_COMPUTE_READ("bpf_reclaim_cgroup_id"),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_folio"),
 };
 
 static const struct bpf_compute_entry reclaim_folio_entries[] = {
@@ -124,6 +167,7 @@ static struct bpf_computation_graph reclaim_folio_graph = {
 	.held = BIT(F_ISOLATED) | BIT(F_LOCK) | BIT(F_TLB),
 	BPF_COMPUTE_NODES(reclaim_folio_nodes),
 	BPF_COMPUTE_RESOURCES(reclaim_folio_res),
+	BPF_COMPUTE_QUEUES(reclaim_folio_queues),
 	BPF_COMPUTE_EDGES(reclaim_folio_edges),
 	BPF_COMPUTE_ENTRIES(reclaim_folio_entries),
 };

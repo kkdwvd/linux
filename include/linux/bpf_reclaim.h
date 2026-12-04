@@ -62,6 +62,11 @@ struct bpf_reclaim_ops {
 /* Call folio() through the struct_ops member, to compare with the direct call. */
 #define BPF_RECLAIM_OPS_F_INDIRECT	1
 
+/* The largest coroutine frame that a folio hosts, see bpf_coro_frame_alloc_folio(). */
+#define BPF_RECLAIM_FRAME_ROOM		192
+/* The most folios that a staged batch waits for, see bpf_reclaim_gather(). */
+#define BPF_RECLAIM_GATHER_MAX		1024
+
 /*
  * What bpf_reclaim_stat() counts, since the extension was attached. A flush is counted if
  * it found TLB entries to flush.
@@ -93,6 +98,20 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_FLUSHES_END,	/* the scan had no more folios: stage (b) */
 	BPF_RECLAIM_STAT_FLUSHES_EARLY,	/* the kernel was about to wait, before stage (b) */
 	BPF_RECLAIM_STAT_FLUSHES_KEEP,	/* bpf_reclaim_keep() at "unmapped", before stage (b) */
+	BPF_RECLAIM_STAT_FRAMES,	/* frames that bpf_coro_frame_alloc_folio() gave */
+	BPF_RECLAIM_STAT_NO_SLOT,	/* and those that it did not have a slot for */
+	/* bpf_reclaim_gather() calls that declined: the folio had no flush to wait for. */
+	BPF_RECLAIM_STAT_GATHER_DECLINED,
+	/* Continuations that the kernel resumed at "ready", after the flush of their batch. */
+	BPF_RECLAIM_STAT_RESUMED,
+	/*
+	 * Folios that waited for the flush with a frame and were not resumed, by what stage (c)
+	 * found after the flush. The kernel's path took them. This is what a batch costs that
+	 * is too large.
+	 */
+	BPF_RECLAIM_STAT_RELOCK_FAILED,	/* another task has the folio lock: kept */
+	BPF_RECLAIM_STAT_RELOCK_MAPPED,	/* a fault mapped the folio again: activated */
+	BPF_RECLAIM_STAT_RELOCK_KEPT,	/* anything else: under writeback, poisoned, pinned */
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -108,6 +127,17 @@ enum reclaim_ext_verdict {
 	RECLAIM_EXT_ACTIVATE_LOCKED,
 	/* Clean and locked. Take it off its mapping and free it. */
 	RECLAIM_EXT_FREE,
+	/* Locked, in stage (c). Write it. */
+	RECLAIM_EXT_WRITE,
+	/* Locked, in stage (c). The checks of the stage decide. */
+	RECLAIM_EXT_RECHECK,
+};
+
+/* Why a folio that waited for the flush with a frame is not resumed. */
+enum reclaim_ext_lost {
+	RECLAIM_EXT_LOST_LOCK,
+	RECLAIM_EXT_LOST_MAPPED,
+	RECLAIM_EXT_LOST_KEPT,
 };
 
 /* Why shrink_folio_list() flushes its staged batch. */
@@ -127,8 +157,10 @@ enum reclaim_ext_flush {
  * @end: how the code ended the folio, an enum reclaim_ext_end. 0 while the code has it.
  * @write: what bpf_reclaim_write() left, an enum folio_write. Valid at the node "written".
  * @unmapped: this scan unmapped the folio, so TLB entries of it may wait for the flush
+ * @k: the size of the staged batch that bpf_reclaim_gather() asked for
  *
- * folio->lru.next names the state while code of the extension has the folio.
+ * folio->lru.next names the state while code of the extension has the folio. The state is
+ * in the call for a folio without a frame, and in the slot of the frame otherwise.
  */
 struct reclaim_ext_state {
 	struct folio *folio;
@@ -137,6 +169,21 @@ struct reclaim_ext_state {
 	u8 end;
 	u8 write;
 	bool unmapped;
+	u16 k;
+};
+
+/**
+ * struct reclaim_ext_slot - a folio with a coroutine frame
+ * @st: the state of the folio
+ * @next: the next folio that waits with a frame for the flush of the staged batch
+ * @frame: the header of the frame and the frame, see bpf_coro_frame_alloc_folio()
+ *
+ * The slots are a reserve that the attach allocates, because reclaim cannot allocate.
+ */
+struct reclaim_ext_slot {
+	struct reclaim_ext_state st;
+	struct reclaim_ext_slot *next;
+	u64 frame[];
 };
 
 /**
@@ -147,7 +194,10 @@ struct reclaim_ext_state {
  * @staged: the staged batch of the call
  * @ctx: the swap writes of the call
  * @folio_list: the list of the call, which takes the parts of a folio that a write splits
- * @here: the folio that is in folio() now
+ * @here: the folio that is in folio() now, if it has no frame
+ * @gathered: the folios that wait with a frame for the flush of the staged batch, first in,
+ *	first out. The folios are on the lists of the batch, in the same order.
+ * @gathered_tail: where the next one goes
  *
  * It is on the stack of the scanning task.
  */
@@ -159,6 +209,8 @@ struct reclaim_ext_call {
 	struct swap_io_ctx *ctx;
 	struct list_head *folio_list;
 	struct reclaim_ext_state here;
+	struct reclaim_ext_slot *gathered;
+	struct reclaim_ext_slot **gathered_tail;
 };
 
 /* mm/vmscan.c asks RECLAIM_EXT before it names any of this. */
@@ -176,7 +228,17 @@ enum reclaim_ext_verdict reclaim_ext_folio(struct reclaim_ext_call *call, struct
 					   bool unmapped);
 void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanned);
 void reclaim_ext_flushed(enum reclaim_ext_flush why, unsigned int waited);
+enum reclaim_ext_verdict reclaim_ext_ready(struct reclaim_ext_call *call, struct folio *folio);
+void reclaim_ext_lost(struct reclaim_ext_call *call, enum reclaim_ext_lost why);
 /* In mm/vmscan.c, which has the staged batch. */
 void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
+void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k);
+
+/* Does stage (c) have a folio that waited for the flush with a frame? */
+static inline bool reclaim_ext_gathered(const struct reclaim_ext_call *call,
+					const struct folio *folio)
+{
+	return call->open && call->gathered && call->gathered->st.folio == folio;
+}
 
 #endif /* _LINUX_BPF_RECLAIM_H */
