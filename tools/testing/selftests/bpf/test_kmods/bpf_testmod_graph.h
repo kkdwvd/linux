@@ -17,6 +17,11 @@
  * "sys" can hold the frames of two programs, and one syscall program that is bound to both
  * resumes them.
  *
+ * Three queues are served where code may sleep, see BPF_COMPUTE_Q_SLEEPS. The module resumes
+ * the queue "nap" from a kernel thread. The member serve() resumes the queue "slow", and
+ * syscall programs resume the queue "sys_slow". A continuation of these queues can call
+ * bpf_testmod_job_wait(), which sleeps.
+ *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
  */
@@ -34,6 +39,9 @@ enum {
 	JOB_SERVED,	/* resumed by serve() */
 	JOB_SENT,	/* resumed by a syscall program */
 	JOB_KEPT,	/* parked by that program, and resumed by it again */
+	JOB_NAPPED,	/* resumed by the module, where it may sleep */
+	JOB_SLOW,	/* resumed by serve(), where it may sleep */
+	JOB_SENT_SLOW,	/* resumed by a syscall program, where it may sleep */
 };
 
 /* resources */
@@ -48,6 +56,9 @@ enum {
 	JOB_Q_SERVED,
 	JOB_Q_SYS,
 	JOB_Q_KEPT,
+	JOB_Q_NAP,
+	JOB_Q_SLOW,
+	JOB_Q_SYS_SLOW,
 };
 
 /* The room of each queue of the module. A job that finds a queue full is taken back. */
@@ -62,6 +73,9 @@ static const char *const bpf_testmod_job_nodes[] = {
 	[JOB_SERVED] = "served",
 	[JOB_SENT] = "sent",
 	[JOB_KEPT] = "kept",
+	[JOB_NAPPED] = "napped",
+	[JOB_SLOW] = "slow",
+	[JOB_SENT_SLOW] = "sent_slow",
 };
 
 static const struct bpf_compute_resource bpf_testmod_job_res[] = {
@@ -77,6 +91,14 @@ static const struct bpf_compute_queue bpf_testmod_job_queues[] = {
 	[JOB_Q_SYS] = BPF_COMPUTE_PROG_QUEUE("sys", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
 					     "bpf_testmod_job_sys", JOB_Q_POLICY),
 	[JOB_Q_KEPT] = BPF_COMPUTE_CUSTOM_QUEUE("kept", BPF_PROG_TYPE_SYSCALL),
+	[JOB_Q_NAP] = BPF_COMPUTE_KERNEL_QUEUE("nap", BPF_COMPUTE_CTX_TASK,
+					       .flags = BPF_COMPUTE_Q_SLEEPS, JOB_Q_POLICY),
+	[JOB_Q_SLOW] = BPF_COMPUTE_PROG_QUEUE("slow", BPF_COMPUTE_CTX_TASK,
+					      BPF_PROG_TYPE_STRUCT_OPS, "bpf_testmod_job_slow",
+					      .flags = BPF_COMPUTE_Q_SLEEPS, JOB_Q_POLICY),
+	[JOB_Q_SYS_SLOW] = BPF_COMPUTE_PROG_QUEUE("sys_slow", BPF_COMPUTE_CTX_TASK,
+						  BPF_PROG_TYPE_SYSCALL, "bpf_testmod_job_sys_slow",
+						  .flags = BPF_COMPUTE_Q_SLEEPS, JOB_Q_POLICY),
 };
 
 static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
@@ -99,6 +121,19 @@ static const struct bpf_compute_edge bpf_testmod_job_edges[] = {
 	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_KEPT, .ctx = BPF_COMPUTE_CTX_TASK),
 	BPF_COMPUTE_END("bpf_testmod_job_abandon", BPF_COMPUTE_ANY,
 			.flags = BPF_COMPUTE_E_ABANDON),
+	BPF_COMPUTE_READ("bpf_testmod_job_wait", .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_rest", JOB_READY, JOB_NAPPED, JOB_Q_NAP),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_hand_slow", JOB_READY, JOB_SLOW, JOB_Q_SLOW),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_hand_slow", JOB_NAPPED, JOB_SLOW, JOB_Q_SLOW),
+	BPF_COMPUTE_DEQ("bpf_testmod_job_slow_next", JOB_Q_SLOW, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_testmod_job_slow_drop", JOB_Q_SLOW),
+	BPF_COMPUTE_ENQ("bpf_testmod_job_send_slow", JOB_READY, JOB_SENT_SLOW, JOB_Q_SYS_SLOW),
+	BPF_COMPUTE_DEQ("bpf_testmod_job_sys_slow_next", JOB_Q_SYS_SLOW,
+			.ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_testmod_job_sys_slow_drop", JOB_Q_SYS_SLOW),
+	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_NAPPED, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_SLOW, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_END("bpf_testmod_job_done", JOB_SENT_SLOW, .ctx = BPF_COMPUTE_CTX_TASK),
 };
 
 static const struct bpf_compute_entry bpf_testmod_job_entries[] = {

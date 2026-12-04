@@ -10,8 +10,10 @@
  *
  * The module keeps three queues of the graph. This file shows what the kernel side of a
  * queue has to do, see "Frames in the queues of a computation graph" in kernel/bpf/coro.c.
+ * It keeps three more that are served where code may sleep, see BPF_COMPUTE_Q_SLEEPS.
  */
 #include <linux/bpf_computation_graph.h>
+#include <linux/delay.h>
 #include <linux/llist.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -52,6 +54,9 @@ struct bpf_testmod_job_queue {
 static void bpf_testmod_job_later_fn(struct work_struct *work);
 static void bpf_testmod_job_served_fn(struct work_struct *work);
 static void bpf_testmod_job_sys_fn(struct work_struct *work);
+static void bpf_testmod_job_nap_fn(struct work_struct *work);
+static void bpf_testmod_job_slow_fn(struct work_struct *work);
+static void bpf_testmod_job_sys_slow_fn(struct work_struct *work);
 
 /* Softirq context serves this queue: the graph says BPF_COMPUTE_CTX_BH_OFF. */
 static struct bpf_testmod_job_queue bpf_testmod_job_later = {
@@ -75,6 +80,30 @@ static struct bpf_testmod_job_queue bpf_testmod_job_served = {
 static struct bpf_testmod_job_queue bpf_testmod_job_sys = {
 	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_sys.lock),
 	.work = __WORK_INITIALIZER(bpf_testmod_job_sys.work, bpf_testmod_job_sys_fn),
+	.wq = &system_percpu_wq,
+};
+
+/*
+ * A kernel thread serves this queue where it may sleep: the graph says BPF_COMPUTE_CTX_TASK
+ * and BPF_COMPUTE_Q_SLEEPS.
+ */
+static struct bpf_testmod_job_queue bpf_testmod_job_nap = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_nap.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_job_nap.work, bpf_testmod_job_nap_fn),
+	.wq = &system_percpu_wq,
+};
+
+/* The member serve() resumes the frames of this queue, where it may sleep. */
+static struct bpf_testmod_job_queue bpf_testmod_job_slow = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_slow.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_job_slow.work, bpf_testmod_job_slow_fn),
+	.wq = &system_percpu_wq,
+};
+
+/* Syscall programs resume the frames of this queue, where they may sleep. */
+static struct bpf_testmod_job_queue bpf_testmod_job_sys_slow = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_sys_slow.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_job_sys_slow.work, bpf_testmod_job_sys_slow_fn),
 	.wq = &system_percpu_wq,
 };
 
@@ -188,6 +217,51 @@ static void bpf_testmod_job_served_fn(struct work_struct *work)
 static void bpf_testmod_job_sys_fn(struct work_struct *work)
 {
 	bpf_coro_destroy_list(&bpf_testmod_job_sys.doomed);
+}
+
+/*
+ * The continuations of this queue may sleep, so the work resumes them with
+ * bpf_coro_run_sleepable(). It holds no lock and is in no read section of RCU. The destroy
+ * function of a frame does not sleep: the work destroys frames as the other queues do.
+ */
+static void bpf_testmod_job_nap_fn(struct work_struct *work)
+{
+	struct bpf_prog *prog;
+	void *frame;
+
+	bpf_coro_destroy_list(&bpf_testmod_job_nap.doomed);
+	while (!READ_ONCE(bpf_testmod_job_held) &&
+	       (frame = bpf_testmod_job_queue_take(&bpf_testmod_job_nap, NULL))) {
+		prog = bpf_coro_frame_prog(frame);
+		bpf_coro_run_sleepable(frame);
+		bpf_prog_put(prog);
+	}
+}
+
+/*
+ * The work calls the member serve() like the work of the queue "served". The member is a
+ * sleepable program here: it calls the continuations where they may sleep. The mutex is one
+ * that a task may sleep with.
+ */
+static void bpf_testmod_job_slow_fn(struct work_struct *work)
+{
+	u32 i;
+
+	bpf_coro_destroy_list(&bpf_testmod_job_slow.doomed);
+	mutex_lock(&bpf_testmod_job_mutex);
+	for (i = 0; i < JOB_Q_CAP; i++) {
+		if (READ_ONCE(bpf_testmod_job_held) || !READ_ONCE(bpf_testmod_job_slow.nr) ||
+		    !bpf_testmod_job_ops || !bpf_testmod_job_ops->serve)
+			break;
+		bpf_testmod_job_ops->serve();
+	}
+	mutex_unlock(&bpf_testmod_job_mutex);
+	bpf_coro_destroy_list(&bpf_testmod_job_slow.doomed);
+}
+
+static void bpf_testmod_job_sys_slow_fn(struct work_struct *work)
+{
+	bpf_coro_destroy_list(&bpf_testmod_job_sys_slow.doomed);
 }
 
 static void bpf_testmod_job_end(struct bpf_testmod_job *job, u32 how)
@@ -308,6 +382,67 @@ __bpf_kfunc void bpf_testmod_job_abandon(struct bpf_testmod_job *job)
 }
 
 /*
+ * The job waits for a moment, and the caller sleeps. Only code that may sleep calls this: a
+ * sleepable program, or a continuation of a queue with BPF_COMPUTE_Q_SLEEPS.
+ */
+__bpf_kfunc void bpf_testmod_job_wait(struct bpf_testmod_job *job)
+{
+	might_sleep();
+	msleep(1);
+	job->steps |= BPF_TESTMOD_JOB_SLEPT;
+}
+
+/* Suspend into the queue "nap". */
+__bpf_kfunc void bpf_testmod_job_rest(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_nap, frame__coro_suspend, false);
+}
+
+/* Suspend into the queue "slow". */
+__bpf_kfunc void bpf_testmod_job_hand_slow(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_slow, frame__coro_suspend, false);
+}
+
+/* Take a continuation out of the queue "slow", like bpf_testmod_job_next(). */
+__bpf_kfunc struct bpf_testmod_job_slow *bpf_testmod_job_slow_next(struct bpf_prog_aux *aux)
+{
+	void *frame = bpf_testmod_job_queue_take(&bpf_testmod_job_slow, aux);
+
+	if (frame)
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+	return frame;
+}
+
+/* A drop kfunc does not sleep: the caller has the continuation in its hands. */
+__bpf_kfunc void bpf_testmod_job_slow_drop(struct bpf_testmod_job_slow *cont)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_slow, cont, true);
+}
+
+/* Suspend into the queue "sys_slow". */
+__bpf_kfunc void bpf_testmod_job_send_slow(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_sys_slow, frame__coro_suspend, false);
+}
+
+/* Take a continuation out of the queue "sys_slow", like bpf_testmod_job_sys_next(). */
+__bpf_kfunc struct bpf_testmod_job_sys_slow *
+bpf_testmod_job_sys_slow_next(struct bpf_prog_aux *aux)
+{
+	void *frame = bpf_testmod_job_queue_take(&bpf_testmod_job_sys_slow, aux);
+
+	if (frame)
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+	return frame;
+}
+
+__bpf_kfunc void bpf_testmod_job_sys_slow_drop(struct bpf_testmod_job_sys_slow *cont)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_sys_slow, cont, true);
+}
+
+/*
  * Start a job with @id: call the member start() with it. Returns what the member returns,
  * or -ENOENT if no struct_ops is registered. A syscall program calls this.
  */
@@ -343,6 +478,8 @@ __bpf_kfunc void bpf_testmod_job_hold(bool hold)
 		return;
 	queue_work(*bpf_testmod_job_later.wq, &bpf_testmod_job_later.work);
 	queue_work(*bpf_testmod_job_served.wq, &bpf_testmod_job_served.work);
+	queue_work(*bpf_testmod_job_nap.wq, &bpf_testmod_job_nap.work);
+	queue_work(*bpf_testmod_job_slow.wq, &bpf_testmod_job_slow.work);
 }
 
 /* Wait until the work of every queue has run. */
@@ -352,6 +489,9 @@ __bpf_kfunc void bpf_testmod_job_sync(void)
 	flush_work(&bpf_testmod_job_served.work);
 	flush_work(&bpf_testmod_job_later.work);
 	flush_work(&bpf_testmod_job_sys.work);
+	flush_work(&bpf_testmod_job_nap.work);
+	flush_work(&bpf_testmod_job_slow.work);
+	flush_work(&bpf_testmod_job_sys_slow.work);
 }
 
 /* Take back every job that waits in a queue. */
@@ -360,6 +500,9 @@ __bpf_kfunc void bpf_testmod_job_flush(void)
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_later);
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_served);
 	bpf_testmod_job_queue_flush(&bpf_testmod_job_sys);
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_nap);
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_slow);
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_sys_slow);
 }
 
 /* How the last job with @id ended, 0 if it has not ended. */
@@ -465,10 +608,26 @@ static const struct bpf_verifier_ops bpf_testmod_job_verifier_ops = {
 	.is_valid_access = bpf_testmod_ops_is_valid_access,
 };
 
+/*
+ * The module calls serve() from a kernel thread that holds nothing but a mutex, so that
+ * member can be a sleepable program. It serves the queue "slow" then.
+ */
+static int bpf_testmod_job_ops_check_member(const struct btf_type *t,
+					    const struct btf_member *member,
+					    const struct bpf_prog *prog)
+{
+	u32 moff = __btf_member_bit_offset(t, member) / 8;
+
+	if (prog->sleepable && moff != offsetof(struct bpf_testmod_job_ops, serve))
+		return -EINVAL;
+	return 0;
+}
+
 static struct bpf_struct_ops bpf_testmod_job_struct_ops = {
 	.verifier_ops = &bpf_testmod_job_verifier_ops,
 	.init = bpf_testmod_job_ops_init,
 	.init_member = bpf_testmod_job_ops_init_member,
+	.check_member = bpf_testmod_job_ops_check_member,
 	.reg = bpf_testmod_job_ops_reg,
 	.unreg = bpf_testmod_job_ops_unreg,
 	.cfi_stubs = &bpf_testmod_job_cfi_stubs,

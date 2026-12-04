@@ -225,6 +225,7 @@ struct bpf_testmod_job {
 
 #define BPF_TESTMOD_JOB_PREPARED	0x1
 #define BPF_TESTMOD_JOB_WAS_PINNED	0x2
+#define BPF_TESTMOD_JOB_SLEPT		0x4
 #define BPF_TESTMOD_JOB_DONE		0x100
 #define BPF_TESTMOD_JOB_ABANDONED	0x200
 
@@ -236,10 +237,18 @@ struct bpf_testmod_job_cont {
 struct bpf_testmod_job_sys {
 };
 
+/* The handle of a continuation that bpf_testmod_job_slow_next() took out of the queue "slow". */
+struct bpf_testmod_job_slow {
+};
+
+/* The same for bpf_testmod_job_sys_slow_next() and the queue "sys_slow". */
+struct bpf_testmod_job_sys_slow {
+};
+
 struct bpf_testmod_job_ops {
 	/* The kernel starts a job. The member owns it: it ends it, or suspends it. */
 	int (*start)(struct bpf_testmod_job *job);
-	/* The kernel asks for the queue "served" to be served. */
+	/* The kernel asks for the queue "served" or the queue "slow" to be served. */
 	void (*serve)(void);
 	/* A second member that starts a job: another program, with frames of its own. */
 	int (*start_other)(struct bpf_testmod_job *job);
