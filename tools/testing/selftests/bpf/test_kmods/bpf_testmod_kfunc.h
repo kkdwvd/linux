@@ -410,6 +410,14 @@ extern void bpf_testmod_job_flush(void) __weak __ksym;
 extern int bpf_testmod_job_result(__u32 id) __weak __ksym;
 extern int bpf_testmod_job_pending(void) __weak __ksym;
 extern int bpf_testmod_job_run_other(__u32 id) __weak __ksym;
+extern void bpf_testmod_job_wait(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_rest(void *frame) __weak __ksym;
+extern void bpf_testmod_job_hand_slow(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_slow *bpf_testmod_job_slow_next(void) __weak __ksym;
+extern void bpf_testmod_job_slow_drop(struct bpf_testmod_job_slow *cont) __weak __ksym;
+extern void bpf_testmod_job_send_slow(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_sys_slow *bpf_testmod_job_sys_slow_next(void) __weak __ksym;
+extern void bpf_testmod_job_sys_slow_drop(struct bpf_testmod_job_sys_slow *cont) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;
