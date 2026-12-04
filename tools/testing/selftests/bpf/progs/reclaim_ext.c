@@ -16,6 +16,8 @@ extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_cgroup_id(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_stat(__u32 item) __ksym;
+extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
+extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -36,6 +38,10 @@ enum {
 	MODE_WRITE,	/* flushes, writes, and ends it at "written" */
 	MODE_WRITE_KEEP,	/* flushes, writes, and keeps it at "written" */
 	MODE_WRITE_ACTIVATE,	/* flushes, writes, and activates it at "written" */
+	/* and folio_gather(), whose frame waits for the flush of the staged batch: */
+	MODE_GATHER,	/* the continuation ends it at "ready": the kernel writes */
+	MODE_GATHER_WRITE,	/* the continuation writes, and ends it at "written" */
+	MODE_GATHER_KEEP,	/* the continuation keeps it at "ready" */
 };
 
 /* Set by the test: what the extension does with the folios of cgroup @cgid. */
@@ -198,6 +204,79 @@ struct bpf_reclaim_ops reclaim_ext_sleeps_indirect = {
 	.flags = BPF_RECLAIM_OPS_F_INDIRECT,
 };
 
+/*
+ * A folio() whose frame waits for the flush of the staged batch, which may grow to gather_k
+ * folios. The kernel resumes gather_resume() after the flush, at "ready". A folio with no
+ * flush to wait for is declined, and goes the same way in line.
+ */
+__u32 gather_k;
+__u64 gather_took, gather_declined, gather_resumed, gather_no_frame;
+
+static __always_inline void ready(struct folio *folio)
+{
+	__u32 out;
+
+	switch (mode) {
+	case MODE_GATHER_WRITE:
+		out = bpf_reclaim_write(folio);
+		if (out < 4)
+			__sync_fetch_and_add(&outcome[out], 1);
+		break;
+	case MODE_GATHER_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+static __noinline __used void gather_resume(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&gather_resumed, 1);
+	ready((struct folio *)f[2]);
+}
+
+/* The kernel does not destroy a frame of "gather": it forgets it. */
+static __noinline __used void gather_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_gather, struct folio *folio, __u32 reason)
+{
+	__u64 *f;
+
+	if (!counted(folio, reason)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f = bpf_coro_frame_alloc_folio(24, folio);
+	if (!f) {
+		__sync_fetch_and_add(&gather_no_frame, 1);
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)gather_resume;
+	f[1] = (__u64)gather_destroy;
+	f[2] = (__u64)folio;
+	if (bpf_reclaim_gather(f, gather_k)) {
+		__sync_fetch_and_add(&gather_took, 1);
+		return;
+	}
+	__sync_fetch_and_add(&gather_declined, 1);
+	bpf_reclaim_flush(folio);
+	ready(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_gather = {
+	.folio = (void *)folio_gather,
+};
+
 /* The null extension: the kernel's own path for every folio. */
 SEC("struct_ops/folio")
 void BPF_PROG(folio_null, struct folio *folio, __u32 reason)
@@ -235,6 +314,8 @@ int BPF_PROG(word_keep, struct folio *folio, __u32 how)
 struct {
 	__u64 scanned, entries, staged, kept, flushed, written, freed, put_back;
 	__u64 gathered, flushes_full, flushes_end, flushes_early, flushes_keep;
+	__u64 frames, no_slot, gather_declined, resumed;
+	__u64 relock_failed, relock_mapped, relock_kept;
 } st;
 
 SEC("syscall")
@@ -253,5 +334,12 @@ int read_stats(void *ctx)
 	st.flushes_end = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_END);
 	st.flushes_early = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_EARLY);
 	st.flushes_keep = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_KEEP);
+	st.frames = bpf_reclaim_stat(BPF_RECLAIM_STAT_FRAMES);
+	st.no_slot = bpf_reclaim_stat(BPF_RECLAIM_STAT_NO_SLOT);
+	st.gather_declined = bpf_reclaim_stat(BPF_RECLAIM_STAT_GATHER_DECLINED);
+	st.resumed = bpf_reclaim_stat(BPF_RECLAIM_STAT_RESUMED);
+	st.relock_failed = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_FAILED);
+	st.relock_mapped = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_MAPPED);
+	st.relock_kept = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_KEPT);
 	return 0;
 }

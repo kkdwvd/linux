@@ -17,6 +17,8 @@ extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
 extern void bpf_reclaim_flush(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
+extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
+extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -193,6 +195,163 @@ void BPF_PROG(write_no_sleep, struct folio *folio, __u32 why)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_write_no_sleep, write_no_sleep);
+
+/* A continuation of "gather" ends the folio at "ready". */
+static __noinline __used void resume_finish(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+/* The destroy function of every frame. */
+static __noinline __used void destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+/* A frame of the folio with the functions @resume and destroy(), or NULL. */
+#define FRAME(folio, size, resume)					\
+	({								\
+		__u64 *__f = bpf_coro_frame_alloc_folio(size, folio);	\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)destroy;			\
+			__f[2] = (__u64)(folio);			\
+		}							\
+		__f;							\
+	})
+
+/* The frame waits for the flush of the batch, and its continuation writes. It may sleep. */
+static __noinline __used void resume_write(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	sum += bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(ok_gather, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_write);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_gather, ok_gather);
+
+/* The largest frame that a folio hosts. */
+SEC("struct_ops/folio")
+void BPF_PROG(ok_room, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 192, resume_finish);
+
+	if (f && bpf_reclaim_gather(f, 1))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_room, ok_room);
+
+/* A frame that does not fit in the slot of a folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(frame_fat, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 200, resume_finish);
+
+	if (f && bpf_reclaim_gather(f, 1))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_frame_fat, frame_fat);
+
+/* bpf_reclaim_gather() is an edge from "unmapped", and the folio is at "ready". */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_ready, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_finish);
+
+	bpf_reclaim_flush(folio);
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_gather_ready, gather_ready);
+
+/* The frame took the folio, and the code ends it. */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_then_end, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_finish);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_gather(f, 64);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_gather_then_end, gather_then_end);
+
+/* The kfunc declined, and the code returns with the folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_declined, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_finish);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_gather(f, 64);
+}
+CASE(case_gather_declined, gather_declined);
+
+/* The continuation is at "ready", where there is nothing to flush. */
+static __noinline __used void resume_flush(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(cont_flushes, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_flush);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_cont_flushes, cont_flushes);
+
+/* The continuation returns with the folio. */
+static __noinline __used void resume_leak(void *frame)
+{
+	__u64 *f = frame;
+
+	sum += bpf_reclaim_nr_pages((struct folio *)f[2]);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(cont_leak, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_leak);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_cont_leak, cont_leak);
 
 /* Flags that do not exist. The map takes its values at the attachment, past the verifier. */
 SEC("struct_ops/folio")
