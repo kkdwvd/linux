@@ -2,12 +2,18 @@
 /* Copyright (c) 2026 Meta Platforms, Inc. and affiliates. */
 
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
+#include <linux/bpf_verifier.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/capability.h>
 #include <linux/netdevice.h>
+#include <linux/nsproxy.h>
 #include <linux/sched.h>
+#include <linux/static_call.h>
+#include <net/gro.h>
 #include <net/net_namespace.h>
+#include <trace/events/napi.h>
 
 #include "dev.h"
 
@@ -158,3 +164,598 @@ static int __init bpf_napi_kfunc_init(void)
 	return register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &bpf_napi_kfunc_set);
 }
 late_initcall(bpf_napi_kfunc_init);
+
+#ifdef CONFIG_BPF_JIT
+#include "napi_graph.h"
+
+/*
+ * The poll of a NAPI as a path that programs steer: the computation graph "napi".
+ *
+ * A NAPI that is scheduled has to be polled. The kernel decides where and when in
+ * ____napi_schedule(): softirq on the CPU that scheduled it, or the thread of the NAPI. An
+ * extension makes that decision for the NAPIs of one device. __napi_schedule() and
+ * __napi_schedule_irqoff() call it where they called ____napi_schedule(). So does
+ * __napi_poll() where a poll has used its budget and the NAPI wants its next one. The
+ * queues, the wake and the driver's poll stay the kernel's.
+ *
+ * net/core/napi_graph.h has the graph, and says what a program may do at each node. The
+ * verifier holds every program to it, see Documentation/bpf/computation_graph.rst. An
+ * invocation is one poll that the kernel owes the NAPI. A program that has work to do where
+ * the NAPI is polled is a coroutine:
+ *
+ *	frame = bpf_coro_frame_alloc_napi(size, napi);	the frame is in the NAPI
+ *	bpf_napi_enqueue_softirq(frame);		the poll waits in the queue "softirq"
+ *	...						softirq gets to the NAPI
+ *	bpf_napi_poll_run(napi);			the driver's poll, and the end
+ *
+ * A program that only chooses the place needs no frame. bpf_napi_poll_at() ends the
+ * invocation and names the queue, and the kernel polls natively there.
+ *
+ * The frame. The NAPI is the host of the frame, see "Hosts" in kernel/bpf/coro.c. It lends
+ * napi_struct::bpf_poll_frame. NAPI_STATE_SCHED gives the frame one owner at a time. The
+ * frame lives from the entry to the call of the driver's poll. bpf_napi_poll_run() ends the
+ * invocation before it calls the driver: the driver may complete the NAPI, and another CPU
+ * may then schedule it and write the next frame.
+ *
+ * The queue "softirq". bpf_napi_enqueue_softirq() keeps the frame where it is, marks the
+ * NAPI in napi_struct::bpf_poll_gen, and puts the NAPI on the poll list of this CPU, as the
+ * local half of ____napi_schedule() does. __napi_poll() resumes the continuation in place of
+ * its call of the driver's poll. It has bottom halves off and a network context there, and
+ * the graph gives the queue that context. So the entry, which may run with interrupts off,
+ * cannot poll, and the continuation can.
+ * - Capacity and fold. One poll is pending for a NAPI. A schedule of a NAPI that is
+ *   scheduled sets NAPI_STATE_MISSED and enters nothing, and napi_complete_done() schedules
+ *   the NAPI once for it.
+ * - Keeping the program. The frame in a NAPI is a frame of the program that is attached,
+ *   and the attachment holds the program. A detach waits for the code that runs, and
+ *   leaves the marks behind. A mark names its attachment, so the next attachment does not
+ *   resume a frame of the last one.
+ * - Taking back. The frame holds nothing but its NAPI. So the kernel ends a pending
+ *   invocation without the program: it forgets the mark and calls the driver. It does so
+ *   after a detach, and for a continuation that hands the poll back.
+ *
+ * The thread of a NAPI. A poll can be pending natively at the BPF kthread that the NAPI is
+ * bound to: bpf_napi_poll_at() with BPF_NAPI_THREAD. The thread runs it with
+ * bpf_napi_poll(). That kfunc is no edge of the graph. It takes no invocation and resumes
+ * no code of a program. A poll of a thread that uses its budget enters schedule() with
+ * BPF_NAPI_REPOLL, like a poll of softirq. A busy poll of a thread holds the NAPI itself
+ * and enters nothing, like busy polling by a socket.
+ *
+ * What stays as it is on the receive path:
+ * - A repoll that stays with softirq stays on the list of the round that polled it, under
+ *   that round's budget and time. The entry only says so.
+ * - __napi_poll() returns the work of the driver's poll that a continuation called.
+ * - The timers of GRO and of interrupt deferral schedule the NAPI like an interrupt, and
+ *   pass the entry.
+ * - Busy polling by a socket takes the NAPI without a schedule and polls it in the caller.
+ *   It does not pass the entry. Nor does a NAPI in the kernel's threaded mode.
+ * - Only one extension is attached at a time, to one device.
+ *
+ * Direct calls. One extension in one place lets the kernel call it directly. The attach
+ * patches a static call to the program of schedule() itself. The member of the struct_ops
+ * is a trampoline around that program, for a caller that may be anywhere: it enters a read
+ * section of RCU, disables migration and notes the program for the helpers that ask what
+ * runs. The entry has interrupts or bottom halves off, which covers the first two, and no
+ * helper of this program type asks. A frame whose first slot is the resume function that
+ * the verifier noted for that program is resumed by bpf_coro_run_bh() instead of
+ * bpf_coro_run(), which asks the frame nothing. BPF_NAPI_OPS_F_INDIRECT keeps the calls
+ * through the pointers of the extension and of the frame, to compare the two.
+ *
+ * Unwinding. Where the kernel stops an entry or a continuation, a landing pad in the text
+ * of the program ends the invocation with bpf_napi_poll_native(), and the program returns
+ * to its caller as from any return. The trampoline is not needed for that.
+ */
+
+/**
+ * struct bpf_napi_ops - the extension at the step where a NAPI is scheduled
+ * @schedule: The kernel owes @napi a poll. This is the entry of the path "napi", at the
+ *	node "owed". @reason is BPF_NAPI_SCHEDULE if the NAPI was scheduled: interrupts are
+ *	off, and the code runs in hard interrupt context as a rule. It is BPF_NAPI_REPOLL if
+ *	softirq or a thread polled the NAPI and the poll used its budget: bottom halves are
+ *	off.
+ * @ifindex: the device, in the network namespace of whoever attaches
+ * @flags: BPF_NAPI_OPS_F_INDIRECT, or 0
+ */
+struct bpf_napi_ops {
+	void (*schedule)(struct napi_struct *napi, u32 reason);
+	u32 ifindex;
+	u32 flags;
+};
+
+static_assert(sizeof_field(struct napi_struct, bpf_poll_frame) > BPF_CORO_FRAME_HDR);
+
+/* The largest frame of a poll */
+#define BPF_NAPI_POLL_FRAME	(sizeof_field(struct napi_struct, bpf_poll_frame) - BPF_CORO_FRAME_HDR)
+
+DEFINE_STATIC_KEY_FALSE(napi_ext_key);
+
+static unsigned int napi_ext_no_prog(const void *ctx, const struct bpf_insn *insn)
+{
+	return 0;
+}
+
+/* schedule() of the extension that is attached, and whether the kernel calls it directly */
+DEFINE_STATIC_CALL(napi_ext_schedule_call, napi_ext_no_prog);
+static DEFINE_STATIC_KEY_FALSE(napi_ext_direct_key);
+/* The program of schedule(), and the resume function of the frames that it suspends */
+static const struct bpf_prog *napi_ext_prog;
+static void *napi_ext_resume;
+
+static DEFINE_MUTEX(napi_ext_mutex);
+static const struct bpf_napi_ops __rcu *napi_ext_ops;
+static struct net_device *napi_ext_dev;
+static netdevice_tracker napi_ext_dev_tracker;
+
+/*
+ * What the kfuncs of the path need from the kernel code around a program, on this CPU.
+ *
+ * The verifier checks which kfunc a program may call at which node, and this is no record
+ * of that. It has what a kfunc cannot get from its arguments: why the entry was called, and
+ * the results that go back to the caller of the program.
+ *
+ * An entry with BPF_NAPI_SCHEDULE can interrupt the code of another invocation on this
+ * CPU. So every entry saves this and puts it back, see napi_ext_enter().
+ */
+struct napi_ext_cpu {
+	/*
+	 * The NAPI whose pending poll the kernel resumed here, until something runs the poll.
+	 * bpf_napi_poll_native() is an end from every node, and it hands the poll back at
+	 * the node "due". The kfunc does not get the node, so it asks this.
+	 */
+	struct napi_struct *due;
+	int work;	/* what the driver's poll did under bpf_napi_poll_run(), -1 for no poll */
+	u8 reason;	/* why schedule() was called */
+	bool repoll;	/* BPF_NAPI_REPOLL: the poller keeps the NAPI and polls it again */
+};
+
+static DEFINE_PER_CPU(struct napi_ext_cpu, napi_ext_cpu);
+
+/*
+ * The attachment, never 0. A NAPI with a pending frame has this in bpf_poll_gen, so that
+ * the next attachment does not resume a frame of an extension that is gone.
+ */
+static u32 napi_ext_gen;
+
+/**
+ * napi_ext_enter - start an invocation of the path "napi"
+ * @napi: the NAPI. The caller owns it: NAPI_STATE_SCHED is set, and it is on no list.
+ * @reason: BPF_NAPI_SCHEDULE with interrupts off, or BPF_NAPI_REPOLL with bottom halves
+ *	off, behind a poll that used its budget
+ *
+ * The program ends the invocation or suspends it before it returns. The verifier checked
+ * that, so nothing checks it here.
+ *
+ * Returns 0 if the NAPI has no extension: the kernel places the poll itself. Returns
+ * NAPI_EXT_REPOLLS if the poller keeps the NAPI and polls it again, and NAPI_EXT_ENTERED
+ * if the poll waits elsewhere.
+ */
+int napi_ext_enter(struct napi_struct *napi, u32 reason)
+{
+	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu), saved;
+	const struct bpf_napi_ops *ops;
+	bool repoll;
+
+	/* Interrupts or bottom halves are off. napi_ext_detach() waits for this read section. */
+	ops = rcu_dereference_sched(napi_ext_ops);
+	if (unlikely(!ops) || !napi_ext_on(napi))
+		return 0;
+	saved = *cur;
+	*cur = (struct napi_ext_cpu){ .work = -1, .reason = reason };
+	if (static_branch_likely(&napi_ext_direct_key)) {
+		/* The context of a struct_ops program is the arguments of its member. */
+		u64 args[] = { (unsigned long)napi, reason };
+
+		static_call(napi_ext_schedule_call)(args, napi_ext_prog->insnsi);
+	} else {
+		ops->schedule(napi, reason);
+	}
+	repoll = cur->repoll;
+	*cur = saved;
+	return repoll ? NAPI_EXT_REPOLLS : NAPI_EXT_ENTERED;
+}
+
+/**
+ * napi_ext_poll - resume the pending poll of a NAPI, in __napi_poll()
+ * @napi: the NAPI, scheduled and marked. Bottom halves are off, with a network context.
+ *
+ * The continuation is at the node "due". It runs the driver's poll with
+ * bpf_napi_poll_run(), or hands the poll back. Returns what the driver's poll did, or -1 if
+ * nothing called it: the caller does then. A frame of an attachment that is gone is not
+ * resumed, which takes the invocation back.
+ */
+int napi_ext_poll(struct napi_struct *napi)
+{
+	void *frame = (void *)napi->bpf_poll_frame + BPF_CORO_FRAME_HDR;
+	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu);
+	u32 gen = napi->bpf_poll_gen;
+
+	/* The caller owns the NAPI, so it takes the mark. */
+	napi->bpf_poll_gen = 0;
+	if (unlikely(!rcu_dereference_sched(napi_ext_ops) || gen != READ_ONCE(napi_ext_gen)))
+		return -1;
+	cur->due = napi;
+	cur->work = -1;
+	/* The attachment holds the program, and napi_ext_detach() waits for this. */
+	if (static_branch_likely(&napi_ext_direct_key) &&
+	    *(void **)frame == READ_ONCE(napi_ext_resume))
+		bpf_coro_run_bh(napi_ext_prog, frame);
+	else
+		bpf_coro_run(frame);
+	cur->due = NULL;
+	return cur->work;
+}
+
+/*
+ * A NAPI appears, with the lock of its device. It has the extension if the device has it.
+ * Its memory may have been a NAPI before, and the old contents say nothing.
+ */
+void napi_ext_add(struct napi_struct *napi)
+{
+	napi->bpf_poll_gen = 0;
+	if (napi->dev == READ_ONCE(napi_ext_dev))
+		set_bit(NAPI_STATE_EXT, &napi->state);
+	else
+		clear_bit(NAPI_STATE_EXT, &napi->state);
+}
+
+/* Where napi_ext_place() puts a poll */
+enum {
+	NAPI_EXT_AT_SOFTIRQ,
+	NAPI_EXT_AT_THREAD,
+	NAPI_EXT_AT_NATIVE,	/* the kernel's choice */
+};
+
+/*
+ * Put the poll that the kernel owes @napi where it waits. The queue "softirq", the queues
+ * that bpf_napi_poll_at() names and the kernel's own choice all go through this function,
+ * so a poll is placed in one way.
+ *
+ * For BPF_NAPI_SCHEDULE, interrupts are off and the NAPI is on no list. For BPF_NAPI_REPOLL,
+ * softirq or a thread has polled the NAPI and has it still. A NAPI that stays with its
+ * poller is not moved: the poller polls it again.
+ */
+static void napi_ext_place(struct napi_ext_cpu *cur, struct napi_struct *napi, u32 where)
+{
+	unsigned long flags;
+	bool thread;
+
+	if (cur->reason == BPF_NAPI_SCHEDULE) {
+		if (where == NAPI_EXT_AT_NATIVE)
+			napi_schedule_native(napi);
+		/* Softirq also where the NAPI has no thread, or the kernel keeps it from the thread. */
+		else if (where != NAPI_EXT_AT_THREAD || !napi_bpf_schedule(napi))
+			napi_schedule_local(napi);
+		return;
+	}
+
+	thread = this_cpu_read(softnet_data.in_napi_threaded_poll);
+	if (where == NAPI_EXT_AT_NATIVE ||
+	    where == (thread ? NAPI_EXT_AT_THREAD : NAPI_EXT_AT_SOFTIRQ)) {
+		cur->repoll = true;
+		return;
+	}
+	local_irq_save(flags);
+	if (thread) {
+		/* The thread lets the NAPI go, as a poll that completes it does. */
+		clear_bit(NAPI_STATE_SCHED_THREADED, &napi->state);
+		napi_schedule_local(napi);
+	} else if (!napi_bpf_schedule(napi)) {
+		cur->repoll = true;
+	}
+	local_irq_restore(flags);
+}
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_coro_frame_alloc_napi - the coroutine frame of a poll, in its NAPI
+ * @size__k: the size of the frame, which the verifier checked against BPF_NAPI_POLL_FRAME
+ * @napi__coro_host: the invocation, at the node "owed"
+ * @aux: the program
+ *
+ * The frame is there for as long as the program has the NAPI, and nothing frees it.
+ * Returns the frame. Returns NULL for a program whose last reference is gone. A NAPI lends
+ * its frame once to an entry: the verifier refuses a second call for the same NAPI.
+ */
+__bpf_kfunc void *bpf_coro_frame_alloc_napi(u64 size__k, struct napi_struct *napi__coro_host,
+					    struct bpf_prog_aux *aux)
+{
+	return bpf_coro_frame_in(napi__coro_host->bpf_poll_frame, aux);
+}
+
+/**
+ * bpf_napi_enqueue_softirq - suspend the poll of a NAPI into the queue "softirq"
+ * @frame__coro_defer: the frame of the poll, from bpf_coro_frame_alloc_napi(), with the
+ *	invocation in one of its slots
+ *
+ * The edge from "owed" to "due". The kernel keeps the frame in the NAPI. Softirq on this
+ * CPU resumes the continuation where it polls the NAPI next. A repoll of softirq stays in
+ * the round that polled it. The kfunc never resumes the frame itself.
+ */
+__bpf_kfunc void bpf_napi_enqueue_softirq(void *frame__coro_defer)
+{
+	struct napi_struct *napi = container_of(frame__coro_defer - BPF_CORO_FRAME_HDR,
+						struct napi_struct, bpf_poll_frame);
+
+	/* Mark the NAPI before another CPU can find it. */
+	napi->bpf_poll_gen = READ_ONCE(napi_ext_gen);
+	napi_ext_place(this_cpu_ptr(&napi_ext_cpu), napi, NAPI_EXT_AT_SOFTIRQ);
+}
+
+/**
+ * bpf_napi_poll_at - end the invocation: the kernel polls the NAPI natively at a queue
+ * @napi: the invocation, at the node "owed"
+ * @where: BPF_NAPI_SOFTIRQ, or BPF_NAPI_THREAD
+ *
+ * For a program that has nothing to do where the NAPI is polled. It needs no frame and no
+ * continuation. The poll waits for softirq on this CPU, or for the thread that the NAPI is
+ * bound to. Whoever gets to it calls the driver as the kernel does. BPF_NAPI_THREAD is
+ * softirq for a NAPI that is bound to no thread, and where the kernel keeps the NAPI from
+ * its thread, see napi_bpf_schedule().
+ */
+__bpf_kfunc void bpf_napi_poll_at(struct napi_struct *napi, u32 where)
+{
+	napi_ext_place(this_cpu_ptr(&napi_ext_cpu), napi,
+		       where == BPF_NAPI_THREAD ? NAPI_EXT_AT_THREAD : NAPI_EXT_AT_SOFTIRQ);
+}
+
+/**
+ * bpf_napi_poll_native - end the invocation: the kernel does the rest
+ * @napi: the invocation, at any node
+ *
+ * At "owed" the kernel chooses the queue: ____napi_schedule(), or for a repoll the poller
+ * that has the NAPI. At "due" the kernel calls the driver's poll in place of the program.
+ * The landing pads of the path call this.
+ */
+__bpf_kfunc void bpf_napi_poll_native(struct napi_struct *napi)
+{
+	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu);
+
+	/* At "due": __napi_poll() resumed the poll and calls the driver. */
+	if (cur->due == napi)
+		return;
+	napi_ext_place(cur, napi, NAPI_EXT_AT_NATIVE);
+}
+
+/**
+ * bpf_napi_poll_run - call the driver's poll of a NAPI, once, with its budget
+ * @napi: the invocation, at the node "due"
+ *
+ * This ends the invocation before the driver is entered, so the program has no NAPI and no
+ * frame afterwards. The kfunc does no lookup, takes no claim and does not sleep. The
+ * program runs in __napi_poll(), which gets the work as well.
+ *
+ * Returns the work that the driver's poll did.
+ */
+__bpf_kfunc int bpf_napi_poll_run(struct napi_struct *napi)
+{
+	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu);
+	int work;
+
+	cur->due = NULL;
+	work = napi->poll(napi, napi->weight);
+	trace_napi_poll(napi, work, napi->weight);
+	xdp_do_check_flushed(napi);
+	/* The same CPU. An entry that interrupted the driver's poll has put @cur back. */
+	cur->work = work;
+	return work;
+}
+
+__bpf_kfunc_end_defs();
+
+static int bpf_napi_ops__schedule(struct napi_struct *napi__ref, u32 reason)
+{
+	return 0;
+}
+
+static struct bpf_napi_ops __bpf_napi_ops_stubs = {
+	.schedule = (void *)bpf_napi_ops__schedule,
+};
+
+/*
+ * The kfuncs of the path "napi". The graph says which of them a program may call, and at
+ * which node. An entry is a struct_ops program, and a continuation is verified as code of
+ * an XDP program, see __coro_defer in kernel/bpf/verifier.c. So the set is registered for
+ * both types, with no filter.
+ */
+BTF_KFUNCS_START(napi_ext_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc_napi, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_napi_enqueue_softirq, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_napi_poll_at, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_napi_poll_native, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_napi_poll_run, KF_RELEASE)
+BTF_KFUNCS_END(napi_ext_kfunc_ids)
+
+BTF_ID_LIST_SINGLE(napi_ext_alloc_id, func, bpf_coro_frame_alloc_napi)
+
+static const struct btf_kfunc_id_set napi_ext_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &napi_ext_kfunc_ids,
+};
+
+static const struct bpf_verifier_ops bpf_napi_verifier_ops = {
+	.get_func_proto = bpf_base_func_proto,
+	.is_valid_access = bpf_tracing_btf_ctx_access,
+};
+
+static int bpf_napi_ops_init(struct btf *btf)
+{
+	return 0;
+}
+
+static int bpf_napi_ops_init_member(const struct btf_type *t, const struct btf_member *member,
+				    void *kdata, const void *udata)
+{
+	const struct bpf_napi_ops *uops = udata;
+	struct bpf_napi_ops *ops = kdata;
+
+	switch (__btf_member_bit_offset(t, member) / 8) {
+	case offsetof(struct bpf_napi_ops, ifindex):
+		ops->ifindex = uops->ifindex;
+		return 1;
+	case offsetof(struct bpf_napi_ops, flags):
+		if (uops->flags & ~BPF_NAPI_OPS_F_INDIRECT)
+			return -EINVAL;
+		ops->flags = uops->flags;
+		return 1;
+	}
+	return 0;
+}
+
+static int bpf_napi_ops_validate(void *kdata)
+{
+	struct bpf_napi_ops *ops = kdata;
+
+	return ops->schedule && ops->ifindex ? 0 : -EINVAL;
+}
+
+/* The kernel calls schedule() through the pointer of the extension again. */
+static void napi_ext_direct_off(void)
+{
+	if (!static_key_enabled(&napi_ext_direct_key))
+		return;
+	static_branch_disable(&napi_ext_direct_key);
+	static_call_update(napi_ext_schedule_call, napi_ext_no_prog);
+	WRITE_ONCE(napi_ext_resume, NULL);
+}
+
+/* Take the extension off its device. With napi_ext_mutex. */
+static void napi_ext_detach(void)
+{
+	struct net_device *dev = napi_ext_dev;
+	struct napi_struct *napi;
+
+	if (!dev)
+		return;
+	netdev_lock(dev);
+	WRITE_ONCE(napi_ext_dev, NULL);
+	list_for_each_entry(napi, &dev->napi_list, dev_list)
+		clear_bit(NAPI_STATE_EXT, &napi->state);
+	netdev_unlock(dev);
+	rcu_assign_pointer(napi_ext_ops, NULL);
+	/*
+	 * No entry and no continuation runs any more, and none begins. The kernel takes the
+	 * pending invocations back where they wait: a mark that is left names this
+	 * attachment, which is gone, and napi_ext_poll() calls the driver for it.
+	 */
+	synchronize_rcu();
+	napi_ext_direct_off();
+	static_branch_dec(&napi_ext_key);
+	static_branch_dec(&napi_poll_hook_key);
+	netdev_put(dev, &napi_ext_dev_tracker);
+}
+
+/* The program of the first member of a struct_ops */
+static int napi_ext_first_prog(struct bpf_prog *prog, void *data)
+{
+	*(const struct bpf_prog **)data = prog;
+	return 1;
+}
+
+static int bpf_napi_ops_reg(void *kdata, struct bpf_link *link)
+{
+	struct bpf_napi_ops *ops = kdata;
+	struct napi_struct *napi;
+	struct net_device *dev;
+	int err = 0;
+
+	mutex_lock(&napi_ext_mutex);
+	if (rcu_access_pointer(napi_ext_ops)) {
+		err = -EBUSY;
+		goto out;
+	}
+	dev = netdev_get_by_index(current->nsproxy->net_ns, ops->ifindex, &napi_ext_dev_tracker,
+				  GFP_KERNEL);
+	if (!dev) {
+		err = -ENODEV;
+		goto out;
+	}
+	if (!(ops->flags & BPF_NAPI_OPS_F_INDIRECT)) {
+		/* Before a NAPI can enter. */
+		bpf_struct_ops_for_each_prog(kdata, napi_ext_first_prog, &napi_ext_prog);
+		WRITE_ONCE(napi_ext_resume, bpf_coro_defer_resume(napi_ext_prog));
+		static_call_update(napi_ext_schedule_call, napi_ext_prog->bpf_func);
+		static_branch_enable(&napi_ext_direct_key);
+	}
+	/* Another attachment than any before it, and never 0. */
+	WRITE_ONCE(napi_ext_gen, napi_ext_gen + 1 ?: 1);
+	static_branch_inc(&napi_ext_key);
+	static_branch_inc(&napi_poll_hook_key);
+	rcu_assign_pointer(napi_ext_ops, ops);
+	netdev_lock(dev);
+	if (dev->reg_state != NETREG_REGISTERED) {
+		err = -ENODEV;
+	} else {
+		WRITE_ONCE(napi_ext_dev, dev);
+		list_for_each_entry(napi, &dev->napi_list, dev_list)
+			if (!test_bit(NAPI_STATE_PERCPU, &napi->state))
+				set_bit(NAPI_STATE_EXT, &napi->state);
+	}
+	netdev_unlock(dev);
+	if (err) {
+		rcu_assign_pointer(napi_ext_ops, NULL);
+		synchronize_rcu();
+		napi_ext_direct_off();
+		static_branch_dec(&napi_ext_key);
+		static_branch_dec(&napi_poll_hook_key);
+		netdev_put(dev, &napi_ext_dev_tracker);
+	}
+out:
+	mutex_unlock(&napi_ext_mutex);
+	return err;
+}
+
+static void bpf_napi_ops_unreg(void *kdata, struct bpf_link *link)
+{
+	mutex_lock(&napi_ext_mutex);
+	if (rcu_access_pointer(napi_ext_ops) == kdata) {
+		napi_ext_detach();
+		rcu_assign_pointer(napi_ext_ops, NULL);
+	}
+	mutex_unlock(&napi_ext_mutex);
+}
+
+/* The device goes away with an extension on it. The extension stays registered, on nothing. */
+static int napi_ext_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	if (event != NETDEV_UNREGISTER || dev != READ_ONCE(napi_ext_dev))
+		return NOTIFY_DONE;
+	mutex_lock(&napi_ext_mutex);
+	if (dev == napi_ext_dev)
+		napi_ext_detach();
+	mutex_unlock(&napi_ext_mutex);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block napi_ext_netdev_notifier = {
+	.notifier_call = napi_ext_netdev_event,
+};
+
+static struct bpf_struct_ops bpf_bpf_napi_ops = {
+	.verifier_ops = &bpf_napi_verifier_ops,
+	.reg = bpf_napi_ops_reg,
+	.unreg = bpf_napi_ops_unreg,
+	.validate = bpf_napi_ops_validate,
+	.init_member = bpf_napi_ops_init_member,
+	.init = bpf_napi_ops_init,
+	.name = "bpf_napi_ops",
+	.cfi_stubs = &__bpf_napi_ops_stubs,
+	.owner = THIS_MODULE,
+};
+
+/* The graph comes first: no program must get a NAPI before the verifier knows the graph. */
+static int __init napi_ext_init(void)
+{
+	int ret;
+
+	ret = bpf_computation_graph_register(&napi_graph);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &napi_ext_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &napi_ext_kfunc_set);
+	ret = ret ?: bpf_coro_register_host(napi_ext_alloc_id[0], BPF_NAPI_POLL_FRAME);
+	ret = ret ?: register_netdevice_notifier(&napi_ext_netdev_notifier);
+	return ret ?: register_bpf_struct_ops(&bpf_bpf_napi_ops, bpf_napi_ops);
+}
+late_initcall(napi_ext_init);
+#endif /* CONFIG_BPF_JIT */
