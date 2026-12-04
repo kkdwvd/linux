@@ -1210,7 +1210,8 @@ static int bpf_coro_run_level(void)
  * that happens the same task is in here twice at the same context level of the CPU. The
  * warning catches that much, see bpf_coro_runners: not a kfunc that resumes a frame in the
  * call of a program that no bpf_coro_run() entered, nor one that nests while another task's
- * call of this CPU, which was preempted, holds the task level.
+ * call of this CPU, which was preempted, holds the task level. A kfunc of a computation
+ * graph may run frames of another path, see "Frames in the queues of a computation graph".
  *
  * The continuation owns the frame and may free it. The caller puts its reference on the
  * program after the call, which may be the last one: a program is freed after a grace period
@@ -1553,6 +1554,28 @@ static void bpf_coro_drop(void *frame, struct bpf_coro_drops *drops)
  * the program by where it is attached. It hands the frame out only if
  * bpf_coro_prog_resumed_by() allows the program that asks, and it puts nothing: the
  * attachment holds the program, not the frame.
+ *
+ * "Outside any program" protects two things:
+ * - The context. A continuation is verified for the context of its queue. It must not run
+ *   inside the locks and sections of code that calls a kfunc.
+ * - The depth. The kernel never resumes or destroys a frame inside a kfunc that a program
+ *   of the same path called on the same invocation. A continuation that suspends the
+ *   invocation into such a kfunc again would nest without bound.
+ *
+ * A kfunc may still run frames of another path if it keeps both. It provides the context
+ * of their queue, or requires it from its caller. And the code that it runs cannot come
+ * back to it. There are two such cases:
+ * - An operation of an opener may enter and serve its child path, see struct
+ *   bpf_compute_spawn. Code of a child holds no invocation of the opener, so it cannot call
+ *   the operation. If such code can open an invocation of the opener, the operation does
+ *   not serve children while it runs inside code of a child.
+ * - A kfunc that a thread calls to poll a driver may resume the packets that the receive
+ *   path held back during the poll, with bpf_coro_run_bh(). Code of the receive path cannot
+ *   call the poll.
+ *
+ * bpf_coro_run(), bpf_coro_run_task() and bpf_coro_destroy() cannot tell these cases from
+ * the one that the rule forbids. They warn when one task is inside them twice at one
+ * context level, in these cases as well.
  */
 
 /**

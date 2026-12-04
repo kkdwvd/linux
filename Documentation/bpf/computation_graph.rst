@@ -546,6 +546,27 @@ The rules for the code of a queue are:
   with the program that the keeper knows from its attachment. It puts no
   program: the attachment holds it, not the frame.
 
+"Outside any program" protects two things:
+
+- The context. A continuation is verified for the context of its queue. It
+  must not run inside the locks and sections of code that calls a kfunc.
+- The depth. The kernel never resumes or destroys a frame inside a kfunc
+  that a program of the same path called on the same invocation. A
+  continuation that suspends the invocation into such a kfunc again would
+  nest without bound.
+
+A kfunc may still run frames of another path if it keeps both. It provides
+the context of their queue, or requires it from its caller. And the code
+that it runs cannot come back to it. There are two such cases:
+
+- An operation of an opener may enter and serve its child path, see 2.6.
+  Code of a child holds no invocation of the opener, so it cannot call the
+  operation. If such code can open an invocation of the opener, the
+  operation does not serve children while it runs inside code of a child.
+- A kfunc that a thread calls to poll a driver may resume the packets that
+  the receive path held back during the poll. Code of the receive path
+  cannot call the poll.
+
 The test module shows all of this except a host, see
 ``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.
 

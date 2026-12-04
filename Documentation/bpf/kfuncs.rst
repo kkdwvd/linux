@@ -799,6 +799,10 @@ KF_CORO_ENQ kfunc has neither KF_ACQUIRE nor KF_RELEASE: the invocation goes
 to the queue with the frame. If the queue makes the caller wait when it is
 full, the kfunc also has KF_SLEEPABLE.
 
+The kfunc never resumes or destroys the frame that it takes: the kernel does
+that outside any program. Documentation/bpf/computation_graph.rst says what
+this protects, and when a kfunc may run frames of another path.
+
 2.5.13 KF_CORO_DEQ flag
 -----------------------
 
