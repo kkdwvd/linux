@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * A path with a computation graph, for the tests of the verifier and of the run time. A part
+ * of bpf_testmod.c. The graph is in bpf_testmod_graph.h.
+ *
+ * A syscall program starts a job with bpf_testmod_job_run(). The module calls the
+ * struct_ops member start() with the job. The job is an invocation of the path
+ * "testmod_job", and the program has to follow the graph with it. When the job ends, the
+ * module records how it ended, and a test reads that with bpf_testmod_job_result().
+ *
+ * The module keeps three queues of the graph. This file shows what the kernel side of a
+ * queue has to do, see "Frames in the queues of a computation graph" in kernel/bpf/coro.c.
+ */
+#include <linux/bpf_computation_graph.h>
+#include <linux/llist.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+
+#include "bpf_testmod_graph.h"
+
+#define BPF_TESTMOD_JOB_IDS	32
+
+/* How the last job of each id ended, and what it went through: BPF_TESTMOD_JOB_* bits. */
+static atomic_t bpf_testmod_job_results[BPF_TESTMOD_JOB_IDS];
+/* The jobs that have not ended. A test checks that none is left. */
+static atomic_t bpf_testmod_job_live;
+
+static DEFINE_MUTEX(bpf_testmod_job_mutex);
+static struct bpf_testmod_job_ops *bpf_testmod_job_ops;
+/* A test keeps the jobs waiting in their queues, see bpf_testmod_job_hold(). */
+static bool bpf_testmod_job_held;
+
+/* A queue of suspended frames. */
+struct bpf_testmod_job_queue {
+	raw_spinlock_t lock;
+	/* The frames that wait to be resumed, first in, first out. */
+	u32 nr;
+	void *frame[JOB_Q_CAP];
+	/*
+	 * The frames that the kernel is about to destroy: bpf_coro_keep() found that their
+	 * program is going away, the queue was full, a program dropped them, or the kernel
+	 * takes them back.
+	 */
+	struct llist_head doomed;
+	/* The queue hands out its head or nothing, see BPF_COMPUTE_Q_ORDERED. */
+	bool ordered;
+	struct work_struct work;
+	struct workqueue_struct **wq;
+};
+
+static void bpf_testmod_job_later_fn(struct work_struct *work);
+static void bpf_testmod_job_served_fn(struct work_struct *work);
+static void bpf_testmod_job_sys_fn(struct work_struct *work);
+
+/* Softirq context serves this queue: the graph says BPF_COMPUTE_CTX_BH_OFF. */
+static struct bpf_testmod_job_queue bpf_testmod_job_later = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_later.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_job_later.work, bpf_testmod_job_later_fn),
+	.wq = &system_bh_wq,
+};
+
+/* A kernel thread serves this queue: the graph says BPF_COMPUTE_CTX_TASK. */
+static struct bpf_testmod_job_queue bpf_testmod_job_served = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_served.lock),
+	.ordered = true,
+	.work = __WORK_INITIALIZER(bpf_testmod_job_served.work, bpf_testmod_job_served_fn),
+	.wq = &system_percpu_wq,
+};
+
+/*
+ * Syscall programs resume the frames of this queue. The work only destroys frames, in a
+ * kernel thread: the graph says BPF_COMPUTE_CTX_TASK.
+ */
+static struct bpf_testmod_job_queue bpf_testmod_job_sys = {
+	.lock = __RAW_SPIN_LOCK_UNLOCKED(bpf_testmod_job_sys.lock),
+	.work = __WORK_INITIALIZER(bpf_testmod_job_sys.work, bpf_testmod_job_sys_fn),
+	.wq = &system_percpu_wq,
+};
+
+/*
+ * The kernel takes @frame from a program. It waits in @q to be resumed. The kernel destroys
+ * it instead if @destroy is set, if its program is going away, or if the queue is full. A
+ * kfunc calls this, inside a program, so the frame is destroyed later by the work of the
+ * queue.
+ */
+static void bpf_testmod_job_queue_add(struct bpf_testmod_job_queue *q, void *frame, bool destroy)
+{
+	unsigned long flags;
+
+	destroy |= !bpf_coro_keep(frame);
+	if (!destroy) {
+		raw_spin_lock_irqsave(&q->lock, flags);
+		/* The graph says BPF_COMPUTE_DROP_NEW for a full queue. */
+		if (q->nr < JOB_Q_CAP)
+			q->frame[q->nr++] = frame;
+		else
+			destroy = true;
+		raw_spin_unlock_irqrestore(&q->lock, flags);
+	}
+	if (destroy)
+		bpf_coro_destroy_later(frame, &q->doomed);
+	queue_work(*q->wq, &q->work);
+}
+
+/*
+ * Take the first frame out of @q that the program @aux may call. NULL as @aux is the
+ * kernel, which resumes every frame. An ordered queue hands out its head or nothing.
+ */
+static void *bpf_testmod_job_queue_take(struct bpf_testmod_job_queue *q,
+					const struct bpf_prog_aux *aux)
+{
+	void *frame = NULL;
+	unsigned long flags;
+	u32 i;
+
+	raw_spin_lock_irqsave(&q->lock, flags);
+	for (i = 0; i < q->nr; i++) {
+		if (!aux || bpf_coro_resumed_by(q->frame[i], aux)) {
+			frame = q->frame[i];
+			memmove(&q->frame[i], &q->frame[i + 1], (--q->nr - i) * sizeof(q->frame[0]));
+			break;
+		}
+		if (q->ordered)
+			break;
+	}
+	raw_spin_unlock_irqrestore(&q->lock, flags);
+	return frame;
+}
+
+/* Take back every invocation that waits in @q: the kernel destroys its frame. */
+static void bpf_testmod_job_queue_flush(struct bpf_testmod_job_queue *q)
+{
+	unsigned long flags;
+	u32 i;
+
+	raw_spin_lock_irqsave(&q->lock, flags);
+	for (i = 0; i < q->nr; i++)
+		bpf_coro_destroy_later(q->frame[i], &q->doomed);
+	q->nr = 0;
+	raw_spin_unlock_irqrestore(&q->lock, flags);
+	queue_work(*q->wq, &q->work);
+	flush_work(&q->work);
+}
+
+static void bpf_testmod_job_later_fn(struct work_struct *work)
+{
+	struct bpf_prog *prog;
+	void *frame;
+
+	/* The work runs in the context of the queue, so it can destroy frames. */
+	bpf_coro_destroy_list(&bpf_testmod_job_later.doomed);
+	while (!READ_ONCE(bpf_testmod_job_held) &&
+	       (frame = bpf_testmod_job_queue_take(&bpf_testmod_job_later, NULL))) {
+		/* The continuation frees the frame, or suspends it again. */
+		prog = bpf_coro_frame_prog(frame);
+		bpf_coro_run(frame);
+		bpf_prog_put(prog);
+	}
+}
+
+/*
+ * Programs resume the frames of this queue. The work calls the member serve(), which takes
+ * continuations out with bpf_testmod_job_next() and calls them. The mutex lets one member
+ * run at a time, so one server at a time holds a continuation of this ordered queue, and
+ * the next server only runs after the previous one has returned.
+ *
+ * A member that takes nothing out leaves the frames where they are, so the work calls it
+ * a limited number of times.
+ */
+static void bpf_testmod_job_served_fn(struct work_struct *work)
+{
+	u32 i;
+
+	bpf_coro_destroy_list(&bpf_testmod_job_served.doomed);
+	mutex_lock(&bpf_testmod_job_mutex);
+	for (i = 0; i < JOB_Q_CAP; i++) {
+		if (READ_ONCE(bpf_testmod_job_held) || !READ_ONCE(bpf_testmod_job_served.nr) ||
+		    !bpf_testmod_job_ops || !bpf_testmod_job_ops->serve)
+			break;
+		bpf_testmod_job_ops->serve();
+	}
+	mutex_unlock(&bpf_testmod_job_mutex);
+	/* A member may have dropped a continuation. */
+	bpf_coro_destroy_list(&bpf_testmod_job_served.doomed);
+}
+
+static void bpf_testmod_job_sys_fn(struct work_struct *work)
+{
+	bpf_coro_destroy_list(&bpf_testmod_job_sys.doomed);
+}
+
+static void bpf_testmod_job_end(struct bpf_testmod_job *job, u32 how)
+{
+	if (job->id < BPF_TESTMOD_JOB_IDS)
+		atomic_set(&bpf_testmod_job_results[job->id], job->steps | how);
+	atomic_dec(&bpf_testmod_job_live);
+	kfree(job);
+}
+
+__bpf_kfunc_start_defs();
+
+/* An operation: the job gets its buffer. */
+__bpf_kfunc void bpf_testmod_job_prepare(struct bpf_testmod_job *job)
+{
+	job->steps |= BPF_TESTMOD_JOB_PREPARED;
+}
+
+/* An operation that may decline: it declines for a job with an odd id. */
+__bpf_kfunc bool bpf_testmod_job_try_prepare(struct bpf_testmod_job *job)
+{
+	if (job->id & 1)
+		return false;
+	job->steps |= BPF_TESTMOD_JOB_PREPARED;
+	return true;
+}
+
+/* Operations that need bottom halves disabled. */
+__bpf_kfunc void bpf_testmod_job_pin(struct bpf_testmod_job *job)
+{
+	WARN_ON_ONCE(!in_softirq());
+	job->steps |= BPF_TESTMOD_JOB_WAS_PINNED;
+}
+
+__bpf_kfunc void bpf_testmod_job_unpin(struct bpf_testmod_job *job)
+{
+	WARN_ON_ONCE(!in_softirq());
+}
+
+/* It only reads the job: any node will do. */
+__bpf_kfunc u32 bpf_testmod_job_id(struct bpf_testmod_job *job)
+{
+	return job->id;
+}
+
+/* It reads the task that runs the job, so it needs one. */
+__bpf_kfunc u32 bpf_testmod_job_tid(struct bpf_testmod_job *job)
+{
+	WARN_ON_ONCE(!in_task());
+	return task_pid_nr(current);
+}
+
+/* Suspend into the queue "later". The frame holds the job. */
+__bpf_kfunc void bpf_testmod_job_defer(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_later, frame__coro_suspend, false);
+}
+
+/* Suspend into the queue "served". */
+__bpf_kfunc void bpf_testmod_job_hand(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_served, frame__coro_suspend, false);
+}
+
+/*
+ * Take a continuation out of the queue "served". The caller is a member of the struct_ops,
+ * and gets a frame of its own program, or of another member of its map.
+ */
+__bpf_kfunc struct bpf_testmod_job_cont *bpf_testmod_job_next(struct bpf_prog_aux *aux)
+{
+	void *frame = bpf_testmod_job_queue_take(&bpf_testmod_job_served, aux);
+
+	/* The caller keeps the code of the frame alive from here on. */
+	if (frame)
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+	return frame;
+}
+
+/* Give a continuation back unresumed. The kernel destroys the frame. */
+__bpf_kfunc void bpf_testmod_job_cont_drop(struct bpf_testmod_job_cont *cont)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_served, cont, true);
+}
+
+/* Suspend into the queue "sys". */
+__bpf_kfunc void bpf_testmod_job_send(void *frame__coro_suspend)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_sys, frame__coro_suspend, false);
+}
+
+/*
+ * Take a continuation out of the queue "sys". The caller is a syscall program, and gets a
+ * frame of the program that it is bound to, see bpf_coro_resumed_by().
+ */
+__bpf_kfunc struct bpf_testmod_job_sys *bpf_testmod_job_sys_next(struct bpf_prog_aux *aux)
+{
+	void *frame = bpf_testmod_job_queue_take(&bpf_testmod_job_sys, aux);
+
+	if (frame)
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+	return frame;
+}
+
+__bpf_kfunc void bpf_testmod_job_sys_drop(struct bpf_testmod_job_sys *cont)
+{
+	bpf_testmod_job_queue_add(&bpf_testmod_job_sys, cont, true);
+}
+
+__bpf_kfunc void bpf_testmod_job_done(struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_end(job, BPF_TESTMOD_JOB_DONE);
+}
+
+__bpf_kfunc void bpf_testmod_job_abandon(struct bpf_testmod_job *job)
+{
+	bpf_testmod_job_end(job, BPF_TESTMOD_JOB_ABANDONED);
+}
+
+/*
+ * Start a job with @id: call the member start() with it. Returns what the member returns,
+ * or -ENOENT if no struct_ops is registered. A syscall program calls this.
+ */
+__bpf_kfunc int bpf_testmod_job_run(u32 id)
+{
+	struct bpf_testmod_job *job;
+	int ret = -ENOENT;
+
+	if (id >= BPF_TESTMOD_JOB_IDS)
+		return -EINVAL;
+	job = kzalloc(sizeof(*job), GFP_KERNEL);
+	if (!job)
+		return -ENOMEM;
+	job->id = id;
+	atomic_set(&bpf_testmod_job_results[id], 0);
+	mutex_lock(&bpf_testmod_job_mutex);
+	if (bpf_testmod_job_ops && bpf_testmod_job_ops->start) {
+		atomic_inc(&bpf_testmod_job_live);
+		/* The member owns the job now: it ends it, or suspends it. */
+		ret = bpf_testmod_job_ops->start(job);
+		job = NULL;
+	}
+	mutex_unlock(&bpf_testmod_job_mutex);
+	kfree(job);
+	return ret;
+}
+
+/* Keep the jobs waiting in their queues if @hold, or serve the queues again. */
+__bpf_kfunc void bpf_testmod_job_hold(bool hold)
+{
+	WRITE_ONCE(bpf_testmod_job_held, hold);
+	if (hold)
+		return;
+	queue_work(*bpf_testmod_job_later.wq, &bpf_testmod_job_later.work);
+	queue_work(*bpf_testmod_job_served.wq, &bpf_testmod_job_served.work);
+}
+
+/* Wait until the work of every queue has run. */
+__bpf_kfunc void bpf_testmod_job_sync(void)
+{
+	flush_work(&bpf_testmod_job_later.work);
+	flush_work(&bpf_testmod_job_served.work);
+	flush_work(&bpf_testmod_job_later.work);
+	flush_work(&bpf_testmod_job_sys.work);
+}
+
+/* Take back every job that waits in a queue. */
+__bpf_kfunc void bpf_testmod_job_flush(void)
+{
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_later);
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_served);
+	bpf_testmod_job_queue_flush(&bpf_testmod_job_sys);
+}
+
+/* How the last job with @id ended, 0 if it has not ended. */
+__bpf_kfunc int bpf_testmod_job_result(u32 id)
+{
+	if (id >= BPF_TESTMOD_JOB_IDS)
+		return -EINVAL;
+	return atomic_read(&bpf_testmod_job_results[id]);
+}
+
+/* The number of jobs that have not ended. */
+__bpf_kfunc int bpf_testmod_job_pending(void)
+{
+	return atomic_read(&bpf_testmod_job_live);
+}
+
+__bpf_kfunc_end_defs();
+
+static int bpf_testmod_job_ops__start(struct bpf_testmod_job *job__ref)
+{
+	return 0;
+}
+
+static void bpf_testmod_job_ops__serve(void)
+{
+}
+
+static struct bpf_testmod_job_ops bpf_testmod_job_cfi_stubs = {
+	.start = bpf_testmod_job_ops__start,
+	.serve = bpf_testmod_job_ops__serve,
+};
+
+static int bpf_testmod_job_ops_reg(void *kdata, struct bpf_link *link)
+{
+	int err = 0;
+
+	mutex_lock(&bpf_testmod_job_mutex);
+	if (bpf_testmod_job_ops)
+		err = -EEXIST;
+	else
+		bpf_testmod_job_ops = kdata;
+	mutex_unlock(&bpf_testmod_job_mutex);
+	return err;
+}
+
+/*
+ * The programs go away. Take back every job that still waits, while the destroy functions
+ * of the frames are there, and let no member run after that.
+ */
+static void bpf_testmod_job_ops_unreg(void *kdata, struct bpf_link *link)
+{
+	bpf_testmod_job_flush();
+	mutex_lock(&bpf_testmod_job_mutex);
+	bpf_testmod_job_ops = NULL;
+	mutex_unlock(&bpf_testmod_job_mutex);
+	bpf_testmod_job_flush();
+}
+
+static int bpf_testmod_job_ops_init(struct btf *btf)
+{
+	return 0;
+}
+
+static int bpf_testmod_job_ops_init_member(const struct btf_type *t,
+					   const struct btf_member *member,
+					   void *kdata, const void *udata)
+{
+	return 0;
+}
+
+static const struct bpf_verifier_ops bpf_testmod_job_verifier_ops = {
+	.get_func_proto = bpf_base_func_proto,
+	.is_valid_access = bpf_testmod_ops_is_valid_access,
+};
+
+static struct bpf_struct_ops bpf_testmod_job_struct_ops = {
+	.verifier_ops = &bpf_testmod_job_verifier_ops,
+	.init = bpf_testmod_job_ops_init,
+	.init_member = bpf_testmod_job_ops_init_member,
+	.reg = bpf_testmod_job_ops_reg,
+	.unreg = bpf_testmod_job_ops_unreg,
+	.cfi_stubs = &bpf_testmod_job_cfi_stubs,
+	.name = "bpf_testmod_job_ops",
+	.owner = THIS_MODULE,
+};
+
+/* The graph comes first: no program must get a job before the verifier knows the graph. */
+static int bpf_testmod_job_init(void)
+{
+	int ret;
+
+	bpf_testmod_job_graph.owner = THIS_MODULE;
+	ret = bpf_computation_graph_register(&bpf_testmod_job_graph);
+	if (ret)
+		return ret;
+	ret = register_bpf_struct_ops(&bpf_testmod_job_struct_ops, bpf_testmod_job_ops);
+	if (ret)
+		bpf_computation_graph_unregister(&bpf_testmod_job_graph);
+	return ret;
+}
+
+static void bpf_testmod_job_exit(void)
+{
+	bpf_testmod_job_hold(false);
+	bpf_testmod_job_flush();
+	bpf_computation_graph_unregister(&bpf_testmod_job_graph);
+}
