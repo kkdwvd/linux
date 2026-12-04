@@ -381,6 +381,34 @@ extern int bpf_kfunc_coro_keep(__u32 id, void *frame) __weak __ksym;
 extern int bpf_kfunc_coro_resume_kept(__u32 id) __weak __ksym;
 extern int bpf_kfunc_coro_free_kept(__u32 id) __weak __ksym;
 extern int bpf_kfunc_coro_result(__u32 id) __weak __ksym;
+
+/*
+ * The path "testmod_job" and its computation graph, see bpf_testmod_graph.c. A program that
+ * calls these kfuncs includes bpf_testmod.h, which has the types.
+ */
+struct bpf_testmod_job;
+
+extern void bpf_testmod_job_prepare(struct bpf_testmod_job *job) __weak __ksym;
+extern bool bpf_testmod_job_try_prepare(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_pin(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_unpin(struct bpf_testmod_job *job) __weak __ksym;
+extern __u32 bpf_testmod_job_id(struct bpf_testmod_job *job) __weak __ksym;
+extern __u32 bpf_testmod_job_tid(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_defer(void *frame) __weak __ksym;
+extern void bpf_testmod_job_hand(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_cont *bpf_testmod_job_next(void) __weak __ksym;
+extern void bpf_testmod_job_cont_drop(struct bpf_testmod_job_cont *cont) __weak __ksym;
+extern void bpf_testmod_job_send(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_sys *bpf_testmod_job_sys_next(void) __weak __ksym;
+extern void bpf_testmod_job_sys_drop(struct bpf_testmod_job_sys *cont) __weak __ksym;
+extern void bpf_testmod_job_done(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_abandon(struct bpf_testmod_job *job) __weak __ksym;
+extern int bpf_testmod_job_run(__u32 id) __weak __ksym;
+extern void bpf_testmod_job_hold(bool hold) __weak __ksym;
+extern void bpf_testmod_job_sync(void) __weak __ksym;
+extern void bpf_testmod_job_flush(void) __weak __ksym;
+extern int bpf_testmod_job_result(__u32 id) __weak __ksym;
+extern int bpf_testmod_job_pending(void) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;

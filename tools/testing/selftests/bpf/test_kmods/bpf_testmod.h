@@ -216,6 +216,33 @@ struct bpf_testmod_st_ops {
 	struct module *owner;
 };
 
+/* A job: the object of an invocation of the path "testmod_job", see bpf_testmod_graph.c */
+struct bpf_testmod_job {
+	u32 id;
+	/* BPF_TESTMOD_JOB_* bits: what the job went through */
+	u32 steps;
+};
+
+#define BPF_TESTMOD_JOB_PREPARED	0x1
+#define BPF_TESTMOD_JOB_WAS_PINNED	0x2
+#define BPF_TESTMOD_JOB_DONE		0x100
+#define BPF_TESTMOD_JOB_ABANDONED	0x200
+
+/* The handle of a continuation that bpf_testmod_job_next() took out of the queue "served". */
+struct bpf_testmod_job_cont {
+};
+
+/* The handle of a continuation that bpf_testmod_job_sys_next() took out of the queue "sys". */
+struct bpf_testmod_job_sys {
+};
+
+struct bpf_testmod_job_ops {
+	/* The kernel starts a job. The member owns it: it ends it, or suspends it. */
+	int (*start)(struct bpf_testmod_job *job);
+	/* The kernel asks for the queue "served" to be served. */
+	void (*serve)(void);
+};
+
 struct bpf_testmod_multi_st_ops {
 	int (*test_1)(struct st_ops_args *args);
 	struct hlist_node node;
