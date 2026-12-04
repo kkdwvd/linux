@@ -16491,6 +16491,13 @@ static bool is_coro_frame_alloc_kfunc(const struct bpf_call_arg_meta *meta)
  * is the program context, *@id 0, or a reference that the program holds, whose id goes to
  * *@id: the frame is there for as long as the program has that, see REF_TYPE_HOSTED. The
  * arguments in front of it take a register each.
+ *
+ * A host lends its memory once. A second frame would be the same memory as the first one, and
+ * the verifier would track the slots of each apart from the other's. The frame of a host stays
+ * in the state for as long as the program has the host, in a continuation of the frame too,
+ * so the state tells. A global function and an extension program are verified on their own
+ * and do not see a frame that their caller has in the program context. The kfunc of such a
+ * host refuses at run time then, as bpf_coro_frame_alloc_xdp() does.
  */
 static int coro_frame_host(struct bpf_verifier_env *env, const struct bpf_call_arg_meta *meta,
 			   int *id)
@@ -16504,14 +16511,20 @@ static int coro_frame_host(struct bpf_verifier_env *env, const struct bpf_call_a
 			continue;
 		reg = &cur_regs(env)[BPF_REG_1 + i];
 		*id = 0;
-		if (reg->type == PTR_TO_CTX)
-			return 0;
-		*id = reg->id;
-		if (reg_is_referenced(env, reg))
-			return 0;
-		verbose(env, "R%d is to host a coro_frame of %s() and is neither the program context nor a reference of the program\n",
-			BPF_REG_1 + i, meta->func_name);
-		return -EINVAL;
+		if (reg->type != PTR_TO_CTX) {
+			*id = reg->id;
+			if (!reg_is_referenced(env, reg)) {
+				verbose(env, "R%d is to host a coro_frame of %s() and is neither the program context nor a reference of the program\n",
+					BPF_REG_1 + i, meta->func_name);
+				return -EINVAL;
+			}
+		}
+		if (hosts_frames(env->cur_state, *id)) {
+			verbose(env, "R%d has a coro_frame in its memory already: a host lends its memory once\n",
+				BPF_REG_1 + i);
+			return -EINVAL;
+		}
+		return 0;
 	}
 	verifier_bug(env, "kfunc %s gives a coro_frame and names no host", meta->func_name);
 	return -EFAULT;
