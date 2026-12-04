@@ -241,6 +241,8 @@ struct bpf_testmod_job_ops {
 	int (*start)(struct bpf_testmod_job *job);
 	/* The kernel asks for the queue "served" to be served. */
 	void (*serve)(void);
+	/* A second member that starts a job: another program, with frames of its own. */
+	int (*start_other)(struct bpf_testmod_job *job);
 };
 
 struct bpf_testmod_multi_st_ops {
