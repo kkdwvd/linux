@@ -25,7 +25,11 @@
 #include <linux/namei.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/wait.h>
+#include <net/ip.h>
 #include "bpf_testmod.h"
 #include "bpf_testmod_kfunc.h"
 
@@ -1317,8 +1321,32 @@ enum {
 	NAPI_TEST_TAIL,
 	/* returns how often a poll began while another one was in the driver */
 	NAPI_TEST_OVERLAPS,
+	/*
+	 * Every poll receives packets from here on, and the flows start anew. The second byte
+	 * says which packets, NAPI_TEST_RX_*. The next 12 bits say how many a poll, and 0
+	 * means none. The top bit says which half of the flows.
+	 */
+	NAPI_TEST_RX,
 };
 
+/* What a poll receives */
+enum {
+	NAPI_TEST_RX_UDP,	/* datagrams, which GRO has no use for */
+	NAPI_TEST_RX_FLOW,	/* segments of one TCP flow in order: one is held, the others merged */
+	NAPI_TEST_RX_FLOWS,	/* one segment each of as many flows: each is held */
+	NAPI_TEST_RX_PUSH,	/* as FLOW, and the last segment ends the run: GRO flushes the flow */
+	NAPI_TEST_RX_SMALL,	/* datagrams in heads with almost no headroom */
+	NAPI_TEST_RX_CLONE,	/* datagrams whose head is shared with a clone */
+	NAPI_TEST_RX_FEW,	/* segments of four flows in turn: four are held, the others merged */
+};
+
+#define NAPI_TEST_RX_PAYLOAD	1000
+#define NAPI_TEST_RX_HLEN	(ETH_HLEN + sizeof(struct iphdr) + sizeof(struct tcphdr))
+
+static u32 napi_test_rx_kind, napi_test_rx_n, napi_test_rx_half;
+/* The next segment of the one flow, and of each of the other flows. Only the poll writes them. */
+static u32 napi_test_rx_seq, napi_test_rx_seqs[256];
+static u16 napi_test_rx_id;
 /* How many polls of a schedule use their budget, and how many of them are still to come */
 static u32 napi_test_more, napi_test_more_left;
 /* How long a poll stays in the driver after a completion that failed, in microseconds */
@@ -1327,12 +1355,99 @@ static u32 napi_test_tail_us;
 static atomic_t napi_test_in_poll;
 static atomic64_t napi_test_overlaps;
 
+/*
+ * Receive one packet as a driver does for its NAPI: headers and payload in the head, the
+ * checksum verified by the device, and a hash. The packet is for another host, so the stack
+ * drops it at the end of the receive path.
+ */
+static void napi_test_rx_one(struct napi_struct *napi, u32 kind, u32 i, bool last)
+{
+	u32 flow = kind == NAPI_TEST_RX_FLOWS ? 1 + napi_test_rx_half * 128 + i % 128 :
+		   kind == NAPI_TEST_RX_FEW ? 1 + i % 4 : 0;
+	bool tcp = kind == NAPI_TEST_RX_FLOW || kind == NAPI_TEST_RX_FLOWS ||
+		   kind == NAPI_TEST_RX_PUSH || kind == NAPI_TEST_RX_FEW;
+	u32 *seq = flow ? &napi_test_rx_seqs[flow - 1] : &napi_test_rx_seq;
+	struct sk_buff *skb, *clone;
+	struct ethhdr *eth;
+	struct udphdr *uh;
+	struct tcphdr *th;
+	struct iphdr *iph;
+
+	if (kind == NAPI_TEST_RX_SMALL) {
+		skb = alloc_skb(NAPI_TEST_RX_HLEN + NAPI_TEST_RX_PAYLOAD + 8, GFP_ATOMIC);
+		if (skb)
+			skb_reserve(skb, 8);
+	} else {
+		skb = napi_alloc_skb(napi, NAPI_TEST_RX_HLEN + NAPI_TEST_RX_PAYLOAD);
+	}
+	if (!skb)
+		return;
+	eth = skb_put_zero(skb, NAPI_TEST_RX_HLEN + NAPI_TEST_RX_PAYLOAD);
+	eth->h_dest[0] = 0x02;
+	eth->h_dest[5] = 0x02;
+	eth->h_source[0] = 0x02;
+	eth->h_source[5] = 0x01;
+	eth->h_proto = htons(ETH_P_IP);
+	iph = (void *)(eth + 1);
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->ttl = 64;
+	iph->frag_off = htons(IP_DF);
+	/* GRO merges the segments of a flow whose IP IDs count up. */
+	iph->id = htons(tcp ? *seq / NAPI_TEST_RX_PAYLOAD : napi_test_rx_id++);
+	iph->saddr = htonl(0x0a630001);
+	iph->daddr = htonl(0x0a630002);
+	if (tcp) {
+		iph->protocol = IPPROTO_TCP;
+		iph->tot_len = htons(sizeof(*iph) + sizeof(*th) + NAPI_TEST_RX_PAYLOAD);
+		th = (void *)(iph + 1);
+		th->source = htons(10000 + flow);
+		th->dest = htons(80);
+		th->seq = htonl(*seq);
+		th->ack_seq = htonl(1);
+		th->doff = 5;
+		th->ack = 1;
+		th->psh = kind == NAPI_TEST_RX_PUSH && last;
+		th->window = htons(1000);
+		*seq += NAPI_TEST_RX_PAYLOAD;
+	} else {
+		iph->protocol = IPPROTO_UDP;
+		iph->tot_len = htons(sizeof(*iph) + sizeof(*th) + NAPI_TEST_RX_PAYLOAD);
+		uh = (void *)(iph + 1);
+		uh->source = htons(10000);
+		uh->dest = htons(9);
+		uh->len = htons(sizeof(*th) + NAPI_TEST_RX_PAYLOAD);
+	}
+	iph->check = ip_fast_csum(iph, iph->ihl);
+	skb->protocol = eth_type_trans(skb, napi->dev);
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
+	skb_set_hash(skb, 0x1000 + flow, PKT_HASH_TYPE_L4);
+	if (kind == NAPI_TEST_RX_CLONE) {
+		clone = skb_clone(skb, GFP_ATOMIC);
+		napi_gro_receive(napi, skb);
+		consume_skb(clone);
+		return;
+	}
+	napi_gro_receive(napi, skb);
+}
+
+static u32 napi_test_rx(struct napi_struct *napi)
+{
+	u32 kind = READ_ONCE(napi_test_rx_kind), n = READ_ONCE(napi_test_rx_n), i;
+
+	for (i = 0; i < n; i++)
+		napi_test_rx_one(napi, kind, i, i == n - 1);
+	return n;
+}
+
 static int napi_test_poll(struct napi_struct *napi, int budget)
 {
-	int work = 0;
+	/* The work that was done, for the timers of GRO. It is less than the budget, to complete. */
+	int work;
 
 	if (atomic_xchg(&napi_test_in_poll, 1))
 		atomic64_inc(&napi_test_overlaps);
+	work = min_t(u32, napi_test_rx(napi), budget - 1);
 	if (napi_test_more_left) {
 		napi_test_more_left--;
 		atomic_set(&napi_test_in_poll, 0);
@@ -1461,6 +1576,16 @@ __bpf_kfunc s64 bpf_kfunc_napi_test_ctl(u32 op)
 		/* No poll is on its way: a task schedules the NAPI and waits for the poll. */
 		napi_test_more_left = op >> 16;
 		WRITE_ONCE(napi_test_more, op >> 16);
+		break;
+	case NAPI_TEST_RX:
+		/* No poll is on its way, as above. */
+		napi_test_rx_n = 0;
+		napi_test_rx_seq = 1;
+		memset(napi_test_rx_seqs, 0, sizeof(napi_test_rx_seqs));
+		napi_test_rx_id = 1;
+		napi_test_rx_kind = op >> 8 & 0xff;
+		napi_test_rx_half = op >> 31;
+		WRITE_ONCE(napi_test_rx_n, op >> 16 & 0xfff);
 		break;
 	case NAPI_TEST_TAIL:
 		WRITE_ONCE(napi_test_tail_us, op >> 16);
