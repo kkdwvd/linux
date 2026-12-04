@@ -19390,7 +19390,7 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 		 * Every frame that such a program takes out of a map is one of the program that
 		 * it holds. Its own would be called by that one, which does not hold it.
 		 */
-		if (env->prog->aux->coro_prog) {
+		if (env->prog->aux->coro_prog_cnt) {
 			verbose(env, "a program that is bound to the coroutines of another program cannot park a coro_frame\n");
 			return -EINVAL;
 		}
@@ -27477,14 +27477,21 @@ next_insn:
  * the one whose frames they are: it parks them, and so does none of the programs that are bound
  * to it and hold it, which use the map too. No other program does. Whatever calls a frame is
  * the frame's program then, or holds it.
+ *
+ * A program that is bound to several programs uses such maps of one of them only. The type of
+ * a parked frame names no program, so with the maps of two it could move a frame of the first
+ * into a map of the second. The first one would not find the frame there when it goes, see
+ * bpf_coro_prog_release(), and the frame would outlive its code. The frames of the other
+ * programs come to it out of the queues of a computation graph, see bpf_coro_resumed_by().
  */
 static int claim_coro_maps(struct bpf_verifier_env *env)
 {
-	struct bpf_prog_aux *aux = env->prog->aux, *owner, *old;
+	struct bpf_prog_aux *aux = env->prog->aux, *owner = NULL, *old;
+	const char *first = NULL;
 	struct bpf_map *map;
 	int i, err;
+	u32 j;
 
-	owner = aux->coro_prog ? aux->coro_prog->aux : aux;
 	for (i = 0; i < env->used_map_cnt; i++) {
 		map = env->used_maps[i];
 		err = bpf_record_holds_parked(map->record);
@@ -27493,17 +27500,34 @@ static int claim_coro_maps(struct bpf_verifier_env *env)
 		if (!err)
 			continue;
 		old = READ_ONCE(map->coro_owner);
-		if (!old && owner == aux)
-			old = cmpxchg(&map->coro_owner, NULL, aux) ?: aux;
-		if (old == owner)
-			continue;
-		if (aux->coro_prog)
-			verbose(env, "map '%s' can hold parked coro_frames and is not a map of the program that this one is bound to\n",
-				map->name);
-		else
+		if (!aux->coro_prog_cnt) {
+			if (!old)
+				old = cmpxchg(&map->coro_owner, NULL, aux) ?: aux;
+			if (old == aux)
+				continue;
 			verbose(env, "map '%s' holds the parked coro_frames of another program, which this one is not bound to\n",
 				map->name);
-		return -EACCES;
+			return -EACCES;
+		}
+		for (j = 0; j < aux->coro_prog_cnt; j++) {
+			if (aux->coro_progs[j]->aux == old)
+				break;
+		}
+		if (j == aux->coro_prog_cnt) {
+			verbose(env, "map '%s' can hold parked coro_frames and is not a map of a program that this one is bound to\n",
+				map->name);
+			return -EACCES;
+		}
+		/* The first such map names the program whose maps this one uses. */
+		if (owner && old != owner) {
+			verbose(env, "map '%s' holds the parked coro_frames of another program than map '%s': a bound program uses such maps of one program\n",
+				map->name, first);
+			return -EACCES;
+		}
+		if (!owner) {
+			owner = old;
+			first = map->name;
+		}
 	}
 	return 0;
 }

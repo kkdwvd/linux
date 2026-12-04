@@ -3645,16 +3645,19 @@ static void bpf_prog_free_deferred(struct work_struct *work)
 void bpf_prog_free(struct bpf_prog *fp)
 {
 	struct bpf_prog_aux *aux = fp->aux;
+	u32 i;
 
 	if (aux->dst_prog)
 		bpf_prog_put(aux->dst_prog);
 	/*
 	 * Code of this program that may sleep has ended. Where the grace period for that was
 	 * the only one, the rest of it may still be in a read section of RCU, and the release
-	 * of that program waits for those before anything else, see bpf_coro_prog_release().
+	 * of a program that it is bound to waits for those before anything else, see
+	 * bpf_coro_prog_release().
 	 */
-	if (aux->coro_prog)
-		bpf_prog_put(aux->coro_prog);
+	for (i = 0; i < aux->coro_prog_cnt; i++)
+		bpf_prog_put(aux->coro_progs[i]);
+	kfree(aux->coro_progs);
 	bpf_token_put(aux->token);
 	INIT_WORK(&aux->work, bpf_prog_free_deferred);
 	/*

@@ -1314,6 +1314,14 @@ program is freed, which is later than the day its last reference goes: code of
 it may run until then. Such a map is no inner map, and a list or an rbtree whose
 nodes can hold a frame is guarded by a ``bpf_spin_lock``.
 
+A program can be bound to up to 8 programs. ``coro_prog_fds`` of
+``BPF_PROG_LOAD`` points to ``coro_prog_cnt`` file descriptors then, and
+``coro_prog_fd`` is 0. The program holds each of them, and calls the frames of
+each of them that it takes out of a queue of a computation graph. The maps that
+it uses and that can hold a parked frame all belong to one of them. With the
+maps of two it could move a frame of one program into a map of the other, where
+the kernel does not look when the first program goes.
+
 No frame keeps its program loaded. When the last reference of the program that
 parks is gone, the kernel calls the destroy function of every frame that is
 still parked, before anything of the program is freed. For that a map which

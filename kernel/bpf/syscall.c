@@ -2987,8 +2987,57 @@ int __init __used bpf_multi_func(void) { return 0; }
 
 BTF_ID_LIST_GLOBAL_SINGLE(bpf_multi_func_btf_id, func, bpf_multi_func)
 
+/*
+ * Bind @prog to the programs whose coroutine frames it calls. It holds each of them until it
+ * is freed itself, see bpf_prog_free(), also when its load fails. attr->coro_prog_fd names one
+ * program, and attr->coro_prog_fds names up to BPF_CORO_PROGS_MAX: one form or the other.
+ */
+static int bpf_prog_bind_coro_progs(struct bpf_prog *prog, const union bpf_attr *attr,
+				    bpfptr_t uattr)
+{
+	u32 fds[BPF_CORO_PROGS_MAX], cnt = attr->coro_prog_cnt, i, j;
+	struct bpf_prog_aux *aux = prog->aux;
+	struct bpf_prog *coro_prog;
+
+	if (attr->coro_prog_fd) {
+		if (cnt || attr->coro_prog_fds)
+			return -EINVAL;
+		fds[0] = attr->coro_prog_fd;
+		cnt = 1;
+	} else if (cnt) {
+		if (!attr->coro_prog_fds)
+			return -EINVAL;
+		if (cnt > BPF_CORO_PROGS_MAX)
+			return -E2BIG;
+		if (copy_from_bpfptr(fds, make_bpfptr(attr->coro_prog_fds, uattr.is_kernel),
+				     cnt * sizeof(fds[0])))
+			return -EFAULT;
+	} else {
+		return attr->coro_prog_fds ? -EINVAL : 0;
+	}
+
+	aux->coro_progs = kmalloc_array(cnt, sizeof(*aux->coro_progs), GFP_USER);
+	if (!aux->coro_progs)
+		return -ENOMEM;
+	for (i = 0; i < cnt; i++) {
+		coro_prog = bpf_prog_get(fds[i]);
+		if (IS_ERR(coro_prog))
+			return PTR_ERR(coro_prog);
+		aux->coro_progs[aux->coro_prog_cnt++] = coro_prog;
+		/* The frames are those of the programs that park them. */
+		if (coro_prog->aux->coro_prog_cnt)
+			return -EINVAL;
+		/* Each program is named once. */
+		for (j = 0; j < i; j++) {
+			if (aux->coro_progs[j] == coro_prog)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 /* last field in 'union bpf_attr' used by this command */
-#define BPF_PROG_LOAD_LAST_FIELD coro_prog_fd
+#define BPF_PROG_LOAD_LAST_FIELD coro_prog_fds
 
 static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_attr *attr_log)
 {
@@ -3148,20 +3197,9 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_at
 	prog->aux->user = get_current_user();
 	prog->len = attr->insn_cnt;
 
-	if (attr->coro_prog_fd) {
-		struct bpf_prog *coro_prog = bpf_prog_get(attr->coro_prog_fd);
-
-		if (IS_ERR(coro_prog)) {
-			err = PTR_ERR(coro_prog);
-			goto free_prog;
-		}
-		prog->aux->coro_prog = coro_prog;
-		/* The frames are those of the one program that parks them. */
-		if (coro_prog->aux->coro_prog) {
-			err = -EINVAL;
-			goto free_prog;
-		}
-	}
+	err = bpf_prog_bind_coro_progs(prog, attr, uattr);
+	if (err)
+		goto free_prog;
 
 	err = bpf_prog_stream_init(prog, GFP_USER | BPF_GFP_MAYFAIL);
 	if (err)
