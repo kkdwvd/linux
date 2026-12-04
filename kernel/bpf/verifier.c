@@ -14697,6 +14697,17 @@ static int set_kthread_callback_state(struct bpf_verifier_env *env,
 	callee->in_async_callback_fn = true;
 	callee->in_kthread_fn = true;
 	/*
+	 * The kernel calls the body from bpf_kthread_fn(), in the thread, and
+	 * from nowhere else. That is the process context of a task, before and
+	 * after every bpf_task_park(). So the body can serve a program queue
+	 * of a computation graph whose context is a task: it takes a
+	 * continuation out and calls it, see check_coro_callx(). Only a
+	 * syscall program creates a thread, so the body is code of that type,
+	 * see state_prog_type(), and the queue is one that syscall programs
+	 * resume. Every other async callback starts with no context.
+	 */
+	callee->compute_ctx = BPF_COMPUTE_CTX_TASK;
+	/*
 	 * The callback returns an int, which comes back in the low 32 bits of
 	 * R0: compare those, as for a global function.
 	 */
@@ -18808,7 +18819,8 @@ static u32 compute_prog_ctx(enum bpf_prog_type type)
  *
  * A function that is verified on its own gets its context from the state that calls it. A
  * global function and an async callback start with no context: they can be called from
- * anywhere.
+ * anywhere. The body of a BPF kthread is called from its thread only, and starts in the
+ * context of a task, see set_kthread_callback_state().
  */
 static int compute_enter(struct bpf_verifier_env *env, struct bpf_verifier_state *st)
 {

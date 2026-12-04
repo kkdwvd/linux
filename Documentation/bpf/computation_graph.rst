@@ -268,6 +268,31 @@ runs the code, and a task cannot sleep everywhere. A kernel queue and a
 program queue can have the flag. A custom queue cannot. The destroy function
 of a frame never sleeps, in any queue.
 
+A BPF kthread can be the executor of a program queue. The body of the thread
+is code of the program that created the thread. Only a syscall program
+creates a BPF kthread, so the body counts as a syscall program. It serves
+the program queues of type ``BPF_PROG_TYPE_SYSCALL``. It does not serve a
+queue of struct_ops type, and so it serves no ordered queue. The thread is a
+task, so the body starts in a context with ``BPF_COMPUTE_CTX_TASK`` and no
+other property.
+
+The body takes a continuation out with the dequeue kfunc of the queue and
+calls it or drops it. It calls a continuation of a queue with
+``BPF_COMPUTE_Q_SLEEPS`` where it may sleep itself, and a continuation of
+any other queue inside ``bpf_rcu_read_lock()``. It waits for work in
+``bpf_task_park()`` with no continuation in its hands. Whoever suspends an
+invocation into the queue wakes the thread, for example the program that
+suspends, with ``bpf_task_wake()``. The program of the thread is bound to
+the programs whose continuations it serves. A thread runs only while its
+program is loaded, so the code of a continuation stays loaded for as long as
+the thread holds it.
+
+If a continuation is cancelled, for example because it throws, the body that
+called it is cancelled too, and the thread ends. The invocation has ended by
+then: the landing pad of the continuation ended it. ``bpf_kthread_stop()``
+returns ``-ECANCELED`` for such a thread. The thread serves nothing after
+that, so a program creates a new one.
+
 2.4 Edges
 ---------
 
@@ -475,6 +500,9 @@ the code started in. It checks that:
   on top of whoever resumes it, the kernel or a program, and that caller
   would change its CPU too. The same holds for the functions that a
   continuation calls.
+- The body of a BPF kthread starts in a context with
+  ``BPF_COMPUTE_CTX_TASK``, and it is code of a syscall program. Every other
+  async callback starts with no context, like a global function.
 
 The verifier log shows the role behind the id of a reference, and the
 context that the code started in::
