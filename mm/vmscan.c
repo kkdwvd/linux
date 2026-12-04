@@ -1327,7 +1327,7 @@ static bool reclaim_folio_activate(struct folio *folio, unsigned int nr_pages)
 
 /*
  * Maximum number of staged folios that shrink_folio_list() collects before
- * it flushes the TLB.
+ * it flushes the TLB. A batch can ask for fewer, see struct staged_folios.
  */
 #define MAX_STAGED_FOLIOS	64
 
@@ -1338,6 +1338,10 @@ struct staged_folios {
 	struct list_head flushed;
 	/* Number of folios in the current batch. */
 	unsigned int nr_folios;
+	/* Number of folios in the current batch that wait for the TLB flush. */
+	unsigned int nr_unflushed;
+	/* The batch is complete once it has this many folios. */
+	unsigned int max_folios;
 };
 
 static bool staged_folios_empty(struct staged_folios *staged)
@@ -1352,6 +1356,7 @@ static void staged_folios_add(struct staged_folios *staged,
 	if (unmapped && try_to_unmap_flush_pending()) {
 		/* Keep the folio locked until we flushed the TLB. */
 		list_add_tail(&folio->lru, &staged->unflushed);
+		staged->nr_unflushed++;
 	} else {
 		folio_unlock(folio);
 		list_add_tail(&folio->lru, &staged->flushed);
@@ -1359,14 +1364,21 @@ static void staged_folios_add(struct staged_folios *staged,
 	staged->nr_folios++;
 }
 
-static void staged_folios_flush(struct staged_folios *staged)
+/*
+ * Flush the TLB and unlock the folios that waited for the flush. Returns the
+ * number of folios that waited.
+ */
+static unsigned int staged_folios_flush(struct staged_folios *staged)
 {
+	unsigned int nr_unflushed = staged->nr_unflushed;
 	struct folio *folio;
 
 	try_to_unmap_flush();
 	list_for_each_entry(folio, &staged->unflushed, lru)
 		folio_unlock(folio);
 	list_splice_tail_init(&staged->unflushed, &staged->flushed);
+	staged->nr_unflushed = 0;
+	return nr_unflushed;
 }
 
 static struct folio *staged_folios_next(struct staged_folios *staged,
@@ -1377,7 +1389,7 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 	if (staged_folios_empty(staged))
 		return NULL;
 	/* Collect more folios until we have enough or there are no more. */
-	if (staged->nr_folios < MAX_STAGED_FOLIOS && !list_empty(folio_list))
+	if (staged->nr_folios < staged->max_folios && !list_empty(folio_list))
 		return NULL;
 
 	/* Flush the TLB and unlock the folios that waited for the flush. */
@@ -1386,8 +1398,10 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 	folio = list_first_entry(&staged->flushed, struct folio, lru);
 	list_del(&folio->lru);
 	/* We handed out all folios: start collecting again. */
-	if (list_empty(&staged->flushed))
+	if (list_empty(&staged->flushed)) {
 		staged->nr_folios = 0;
+		staged->max_folios = MAX_STAGED_FOLIOS;
+	}
 	return folio;
 }
 
@@ -1424,6 +1438,7 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	struct staged_folios staged = {
 		.unflushed = LIST_HEAD_INIT(staged.unflushed),
 		.flushed = LIST_HEAD_INIT(staged.flushed),
+		.max_folios = MAX_STAGED_FOLIOS,
 	};
 	unsigned int nr_reclaimed = 0, nr_demoted = 0;
 	unsigned int pgactivate = 0;
