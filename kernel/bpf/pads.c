@@ -684,8 +684,14 @@ static int caller_sections(const struct bpf_verifier_state *st, enum bpf_pad_cla
  *
  * It cannot sleep either if the code of the state started in a context that a computation graph
  * calls atomic, see BPF_COMPUTE_CTX_ATOMIC.
+ *
+ * The same holds while the program has a continuation that it took out of a queue, or an
+ * invocation with a resource that must not wait. Code does not sleep with one, see
+ * check_compute_sleep() in verifier.c, and the pad may give it back after it has released another
+ * pointer.
  */
-static bool pad_can_sleep(const struct bpf_verifier_state *st, bool leaves)
+static bool pad_can_sleep(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st,
+			  bool leaves)
 {
 	const struct bpf_func_state *frame = st->frame[st->curframe];
 	int i;
@@ -693,6 +699,8 @@ static bool pad_can_sleep(const struct bpf_verifier_state *st, bool leaves)
 	if (!st->in_sleepable || frame->entry_rcu_locks || frame->entry_preempt_locks)
 		return false;
 	if (st->frame[0]->compute_ctx & BPF_COMPUTE_CTX_ATOMIC)
+		return false;
+	if (bpf_state_no_sleep(env, st))
 		return false;
 	for (i = 0; i <= st->curframe; i++)
 		if (st->frame[i]->in_rcu_callback_fn)
@@ -1794,7 +1802,7 @@ static int visit_refs(struct bpf_verifier_env *env, struct bpf_pad_plan *plan,
 			    (err == BPF_CONFLICT_NO_PLACE || err == BPF_CONFLICT_CALLER_SAVED)) {
 				plan->no_place = err;
 				/* nothing here says what releases it: see settle_plan() */
-				plan->no_place_atomic |= !pad_can_sleep(st, false);
+				plan->no_place_atomic |= !pad_can_sleep(env, st, false);
 				continue;
 			}
 			/* the same for irq flags that a caller has, see irq_in_caller() */
@@ -1958,7 +1966,7 @@ struct bpf_pad_plan *bpf_pad_visit(struct bpf_verifier_env *env,
 			continue;
 		sleeps = true;
 		/* an iterator that RCU protects is destroyed first, where the pad cannot sleep */
-		if (ent->rcu || !pad_can_sleep(st, true))
+		if (ent->rcu || !pad_can_sleep(env, st, true))
 			plan->conflict = BPF_CONFLICT_NO_RELEASE;
 	}
 	for (class = 0; class < BPF_PAD_NR_SECTIONS; class++) {

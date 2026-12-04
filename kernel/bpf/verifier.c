@@ -1856,6 +1856,108 @@ static const char *compute_ref_str(const struct bpf_reference_state *ref)
 	return ref->compute.kind == BPF_COMPUTE_REF_INVOCATION ? "an invocation" : "a continuation";
 }
 
+/*
+ * Return the queue of a continuation that @st holds, or NULL if it holds none. A program holds
+ * a continuation from the BPF_COMPUTE_DEQ kfunc that took it out of its queue until it calls
+ * or drops it.
+ */
+static const struct bpf_compute_queue *compute_held_handle(const struct bpf_verifier_state *st)
+{
+	const struct bpf_computation_graph *g;
+	int i;
+
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (st->refs[i].type != REF_TYPE_PTR ||
+		    st->refs[i].compute.kind != BPF_COMPUTE_REF_HANDLE)
+			continue;
+		g = bpf_compute_path(st->refs[i].compute.path);
+		if (g)
+			return &g->queues[st->refs[i].compute.queue];
+	}
+	return NULL;
+}
+
+/*
+ * Return an invocation that @st holds at a node where it must not wait, or NULL if it holds
+ * none. The lease of such a node is 0: a resource that the invocation holds there has a keep
+ * time of 0, see struct bpf_compute_resource.
+ */
+static const struct bpf_reference_state *compute_held_no_wait(const struct bpf_verifier_state *st)
+{
+	const struct bpf_compute_derived *d;
+	int i;
+
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (st->refs[i].type != REF_TYPE_PTR ||
+		    st->refs[i].compute.kind != BPF_COMPUTE_REF_INVOCATION)
+			continue;
+		d = bpf_compute_derived(st->refs[i].compute.path);
+		if (d && !d->lease[st->refs[i].compute.node])
+			return &st->refs[i];
+	}
+	return NULL;
+}
+
+/* Return the name of a resource among @res of @g that must not wait: its keep time is 0. */
+static const char *compute_no_wait_res(const struct bpf_computation_graph *g, u32 res)
+{
+	u32 i;
+
+	for (i = 0; i < g->nr_res; i++)
+		if ((res & BIT(i)) && !g->res[i].keep_ns)
+			return g->res[i].name;
+	return "(none)";
+}
+
+/*
+ * Does the code of @st run while a program holds what must not wait: a continuation that it
+ * took out of a queue, or an invocation with a resource whose keep time is 0? @st holds it
+ * itself, or @st is a global function that is verified for a caller that holds one, see
+ * BPF_FUNC_CTX_NO_SLEEP. An async callback that the function sets up is an invocation of its
+ * own.
+ */
+bool bpf_state_no_sleep(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st)
+{
+	return compute_held_handle(st) || compute_held_no_wait(st) ||
+	       (env->no_sleep && !st->frame[0]->in_async_callback_fn);
+}
+
+/*
+ * Code does not sleep while it holds a continuation that it took out of a queue. The
+ * invocation is not in the queue any more, so the kernel cannot take it back, and what waits
+ * for the invocation waits for the program. The program calls or drops the continuation
+ * first. The call of the continuation itself may sleep if its queue says so, see
+ * check_coro_callx(): that is the work of the path.
+ *
+ * Code does not sleep either while it holds an invocation with a resource whose keep time is
+ * 0. The graph says that such an invocation must not wait in a queue, and it waits as long
+ * in a program that sleeps. The program releases the resource first.
+ *
+ * in_sleepable_context() is false in such a state too. This check comes first where a call
+ * may sleep, because it names the reason.
+ */
+static int check_compute_sleep(struct bpf_verifier_env *env)
+{
+	const struct bpf_compute_queue *q = compute_held_handle(env->cur_state);
+	const struct bpf_reference_state *inv = compute_held_no_wait(env->cur_state);
+	const struct bpf_computation_graph *g;
+	u32 held;
+
+	if (q) {
+		verbose(env, "cannot sleep with a continuation of queue %s\n", q->name);
+	} else if (inv) {
+		g = bpf_compute_path(inv->compute.path);
+		held = bpf_compute_derived(inv->compute.path)->held[inv->compute.node];
+		verbose(env, "cannot sleep while the invocation of path %s holds resource %s, which must not wait\n",
+			g->name, compute_no_wait_res(g, held));
+	} else if (bpf_state_no_sleep(env, env->cur_state)) {
+		verbose(env, "cannot sleep in a global function that is called with a continuation of a queue or with a resource that must not wait\n");
+	} else {
+		return 0;
+	}
+	return -EACCES;
+}
+
 /* Is a coroutine frame in memory of @id, where 0 is the program context? */
 static bool hosts_frames(const struct bpf_verifier_state *state, int id)
 {
@@ -13800,6 +13902,9 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return -EINVAL;
 		}
 
+		if (env->subprog_info[subprog].might_sleep && check_compute_sleep(env))
+			return -EACCES;
+
 		if (env->subprog_info[subprog].might_sleep && !in_sleepable_context(env)) {
 			const char *suggestion;
 
@@ -13850,6 +13955,9 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			sub_aux->called[BPF_FUNC_CTX_SLEEPABLE] = true;
 		else if (has_rcu_read_lock(env))
 			sub_aux->called[BPF_FUNC_CTX_NON_SLEEPABLE] = true;
+		else if (!in_rcu_cs(env) && !(bpf_state_compute_ctx(state) & BPF_COMPUTE_CTX_ATOMIC))
+			/* only what must not wait keeps the caller from sleeping */
+			sub_aux->called[BPF_FUNC_CTX_NO_SLEEP] = true;
 		else
 			sub_aux->called[BPF_FUNC_CTX_NO_RCU_LOCK] = true;
 		returns_void = subprog_returns_void(env, subprog);
@@ -14136,7 +14244,12 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	err = release_reference(env, frame->id);
 	if (err)
 		return err;
-	/* The callee may sleep. The caller is where it may sleep itself. */
+	/*
+	 * The callee may sleep. The caller is where it may sleep itself, and it holds no other
+	 * continuation: the one that it calls is the callee's by now.
+	 */
+	if (sleeps && check_compute_sleep(env))
+		return -EACCES;
 	if (sleeps && !in_sleepable_context(env)) {
 		verbose(env, "a continuation of queue %s may sleep, and it is called in %s\n",
 			queue_name, non_sleepable_context_description(env));
@@ -15084,12 +15197,15 @@ static bool in_rcu_callback(struct bpf_verifier_env *env)
 
 /*
  * Check if we're in a sleepable context. Code cannot sleep where its computation graph says that
- * bottom halves are disabled: in an entry or a continuation with that context.
+ * bottom halves are disabled: in an entry or a continuation with that context. It cannot sleep
+ * either while it holds a continuation that it took out of a queue, or an invocation with a
+ * resource that must not wait, see check_compute_sleep().
  */
 static inline bool in_sleepable_context(struct bpf_verifier_env *env)
 {
 	return !in_rcu_cs(env) && !in_rcu_callback(env) &&
-	       !(bpf_state_compute_ctx(env->cur_state) & BPF_COMPUTE_CTX_ATOMIC);
+	       !(bpf_state_compute_ctx(env->cur_state) & BPF_COMPUTE_CTX_ATOMIC) &&
+	       !bpf_state_no_sleep(env, env->cur_state);
 }
 
 static const char *non_sleepable_context_description(struct bpf_verifier_env *env)
@@ -15201,6 +15317,9 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 		verifier_bug(env, "incorrect func proto %s#%d", func_id_name(func_id), func_id);
 		return err;
 	}
+
+	if (fn->might_sleep && check_compute_sleep(env))
+		return -EACCES;
 
 	if (fn->might_sleep && !in_sleepable_context(env)) {
 		const char *suggestion;
@@ -18447,6 +18566,10 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  * - The resume function of a queue that is served where code may sleep is verified as code
  *   that may sleep, see coro_park_sleeps(). A program calls such a continuation only where
  *   it may sleep itself, see check_coro_callx(). The destroy function does not sleep.
+ * - Code does not sleep while it holds a continuation that it took out of a queue, or an
+ *   invocation with a resource whose keep time is 0, see check_compute_sleep(). Neither does
+ *   its landing pad, see pad_can_sleep() in pads.c, nor a global function that it calls, see
+ *   BPF_FUNC_CTX_NO_SLEEP.
  *
  * Two states that differ in any of this are never joined. The references are compared in
  * same_refs(), and the context of the first frame is part of the join_key.
@@ -19645,6 +19768,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	}
 
 	sleepable = bpf_is_kfunc_sleepable(&meta);
+	if (sleepable && check_compute_sleep(env))
+		return -EACCES;
+
 	if (sleepable && !in_sleepable_context(env)) {
 		const char *suggestion;
 
@@ -27814,8 +27940,9 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 		return -ENOMEM;
 	state->curframe = 0;
 	state->speculative = false;
-	state->in_sleepable = context == BPF_FUNC_CTX_SLEEPABLE;
+	state->in_sleepable = context == BPF_FUNC_CTX_SLEEPABLE || context == BPF_FUNC_CTX_NO_SLEEP;
 	env->no_rcu_read_lock = context == BPF_FUNC_CTX_NO_RCU_LOCK;
+	env->no_sleep = context == BPF_FUNC_CTX_NO_SLEEP;
 	state->frame[0] = kzalloc_obj(struct bpf_func_state, BPF_VERIFIER_GFP);
 	if (!state->frame[0]) {
 		kfree(state);
@@ -29228,7 +29355,8 @@ static bool func_has_rcu_read_lock(const struct bpf_prog *prog, int subprog)
 		return !prog->sleepable;
 
 	return !sub_aux->called[BPF_FUNC_CTX_SLEEPABLE] &&
-	       !sub_aux->called[BPF_FUNC_CTX_NO_RCU_LOCK];
+	       !sub_aux->called[BPF_FUNC_CTX_NO_RCU_LOCK] &&
+	       !sub_aux->called[BPF_FUNC_CTX_NO_SLEEP];
 }
 
 /*

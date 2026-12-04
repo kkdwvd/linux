@@ -1816,6 +1816,12 @@ enum bpf_func_context {
 	BPF_FUNC_CTX_SLEEPABLE,
 	/* Sleepable code has disabled preemption or interrupts: no RCU read lock. */
 	BPF_FUNC_CTX_NO_RCU_LOCK,
+	/*
+	 * Sleepable code holds a continuation that it took out of a queue of a computation
+	 * graph, or an invocation with a resource that must not wait: no RCU read lock, and
+	 * the function does not sleep.
+	 */
+	BPF_FUNC_CTX_NO_SLEEP,
 	BPF_FUNC_CTX_CNT,
 };
 
