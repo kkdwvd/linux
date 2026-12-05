@@ -617,6 +617,13 @@ The test module shows all of this except a host, see
   end kfunc can be called with the context that the code started in.
 - A global function gets no invocation: it is verified alone, and its
   argument has no role.
+- A program of a computation graph makes no tail call, and no program array
+  takes it. That is a program which has a coroutine or calls a continuation,
+  is an entry of a path or calls a kfunc of one, has a region of
+  ``bpf_local_bh_disable()``, or is bound to a program whose frames it calls.
+  An extension of such a program makes no tail call either. The target of a
+  tail call is verified with the context of its own entry: it does not see
+  the region or the invocation of its caller.
 
 5. Design choices
 =================
