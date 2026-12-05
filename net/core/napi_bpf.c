@@ -273,11 +273,12 @@ late_initcall(bpf_napi_kfunc_init);
  *   NAPI is bound to. An unbind closes the queue, takes back what waits, and waits for a
  *   continuation that a thread has in hand, up to the return of the kfunc that ends it: no
  *   thread is in the driver's poll under bpf_napi_poll_run() when the unbind returns. The
- *   keeper sees to that, see bpf_coro_instance_close(). A detach takes back what waits. A
- *   thread hands a poll back with bpf_napi_drop(), and its continuation does with
- *   bpf_napi_poll_native(). bpf_napi_poll() takes nothing back: a poll that waits is for the
- *   program that takes it out of the queue, so the code of the extension runs for every poll
- *   that it suspended.
+ *   keeper sees to that in two steps, bpf_coro_instance_shut() for each NAPI and one
+ *   bpf_coro_queue_synchronize() where many NAPIs of a device are unbound. A detach takes
+ *   back what waits. A thread hands a poll back with bpf_napi_drop(), and its continuation
+ *   does with bpf_napi_poll_native(). bpf_napi_poll() takes nothing back: a poll that waits
+ *   is for the program that takes it out of the queue, so the code of the extension runs
+ *   for every poll that it suspended.
  * - A thread does not sleep with a continuation in hand, and the verifier sees to that. So
  *   a poll that a thread took out waits for as long as that thread runs before it calls
  *   or drops the continuation.
@@ -555,13 +556,25 @@ void napi_ext_bind(struct napi_struct *napi)
 /*
  * A NAPI loses its thread, with the lock of its device. The keeper hands a poll that waits
  * to softirq, and this waits for it, and for a continuation that a thread has in hand. That
- * thread does not sleep before it calls or drops the continuation. The wait lasts until the
- * kfunc that ends the invocation has returned, so no thread is in the driver's poll under
- * bpf_napi_poll_run() after this.
+ * thread does not sleep before it calls or drops the continuation.
+ *
+ * This is the first step of two, see bpf_coro_instance_shut(). The kfunc that ended the
+ * poll of a continuation may still run when this returns: a thread may be in the driver's
+ * poll under bpf_napi_poll_run(). Returns true if that can be. The caller then calls
+ * napi_ext_unbound(), once for all the NAPIs that it unbinds, and still with the lock.
  */
-void napi_ext_unbind(struct napi_struct *napi)
+bool napi_ext_unbind(struct napi_struct *napi)
 {
-	bpf_coro_instance_close(&napi->bpf_thread->inst);
+	return bpf_coro_instance_shut(&napi->bpf_thread->inst);
+}
+
+/*
+ * The second step: wait for the kfuncs that ended polls of the NAPIs that were unbound
+ * before this. No thread is in the driver's poll of one of them afterwards.
+ */
+void napi_ext_unbound(void)
+{
+	bpf_coro_queue_synchronize(&napi_thread_queue);
 }
 
 /*
@@ -614,11 +627,12 @@ void napi_ext_add(struct napi_struct *napi)
  * A NAPI goes away, with the lock of its device. It was disabled, which unbinds it first:
  * the unbind closed the queue "thread" and waited for the kfuncs that had a poll of it. No
  * schedule of the NAPI runs after the disable, so no kfunc puts a poll into the queue. The
- * close here finds nothing, and leaves the timer and the work of the instance idle.
+ * shut here finds nothing, and leaves the timer and the work of the instance idle.
  *
  * bpf_napi_dequeue() and bpf_napi_poll() find the NAPI by its ID in a read section of RCU,
  * and may still look at the queue. So the memory is freed behind a grace period, as the
- * memory of the NAPI is.
+ * memory of the NAPI is. That grace period is also the wait that the shut may ask for: the
+ * queue does not sleep, see bpf_coro_queue_synchronize().
  */
 void napi_ext_del(struct napi_struct *napi)
 {
@@ -627,7 +641,7 @@ void napi_ext_del(struct napi_struct *napi)
 	if (!t)
 		return;
 	WRITE_ONCE(napi->bpf_thread, NULL);
-	bpf_coro_instance_close(&t->inst);
+	bpf_coro_instance_shut(&t->inst);
 	kfree_rcu(t, rcu);
 }
 
