@@ -101,14 +101,10 @@ static void xrp_bio_put(struct bpf_xrp_req *req)
 	 * A frame still waits for a read that did not complete through the driver: a reset
 	 * or a removal ended the request. Nothing resumes the frame now, so the kernel takes
 	 * the invocation back. This task is outside any program, and the queue "cq" promises
-	 * no context. The destroy function ends the request, which is still there. The bio
-	 * holds the program of the frame, and bpf_coro_destroy() gives up what
-	 * bpf_coro_keep() takes.
+	 * no context. The destroy function ends the request, which is still there.
 	 */
-	if (req->frame) {
-		bpf_coro_keep(req->frame);
+	if (req->frame)
 		bpf_coro_destroy(req->frame);
-	}
 	bpf_prog_put(req->xrp.bpf_prog);
 	put_page(req->xrp.scratch_page);
 }

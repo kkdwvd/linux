@@ -1823,10 +1823,11 @@ static const struct nvme_ctrl_ops nvme_pci_ctrl_ops;
  * in a completion only notes what the program wants. The driver acts when the program has
  * returned, see nvme_xrp_go_on().
  *
- * What the driver does with the frame of a chain:
+ * The driver follows the rules for frames in the queues of a computation graph, see
+ * kernel/bpf/coro.c:
  *
- * - The request holds the program of the frame from bpf_xrp_submit() to the end of the
- *   chain. The bio of a read_xrp() holds the program of its chain.
+ * - Each kfunc that suspends calls bpf_coro_keep(), and the driver puts the program after
+ *   each run.
  * - The driver resumes a frame that waits for a read once: with the block, or with none if
  *   the read failed or the request ended with no completion.
  * - The driver destroys a frame that suspends into a chain which cannot go on. The destroy
@@ -1861,9 +1862,6 @@ static DEFINE_PER_CPU(struct nvme_xrp_bh, nvme_xrp_bh);
 /* Free the request of a chain that a program started. Its struct request has ended. */
 static void nvme_xrp_req_put(struct bpf_xrp_req *req)
 {
-	/* bpf_xrp_submit() took the program of the frame for the chain. */
-	if (req->xrp.bpf_prog)
-		bpf_prog_put(req->xrp.bpf_prog);
 	kfree(req->buf);
 	kfree(req);
 }
@@ -1874,10 +1872,14 @@ static void nvme_xrp_req_put(struct bpf_xrp_req *req)
  */
 static void nvme_xrp_run(struct bpf_xrp_req *req, void *frame, const void *block)
 {
+	struct bpf_prog *prog = bpf_coro_frame_prog(frame);
+
 	req->block = block;
 	req->state = XRP_REQ_RUNS;
 	bpf_coro_run(frame);
 	req->block = NULL;
+	/* bpf_coro_keep() took this reference when the frame was suspended. */
+	bpf_prog_put(prog);
 }
 
 /*
@@ -1887,8 +1889,6 @@ static void nvme_xrp_run(struct bpf_xrp_req *req, void *frame, const void *block
  */
 static void nvme_xrp_take_back(struct bpf_xrp_req *req, void *frame)
 {
-	/* The chain holds the program. bpf_coro_destroy() gives up what bpf_coro_keep() takes. */
-	bpf_coro_keep(frame);
 	bpf_coro_destroy(frame);
 	/* The verifier lets no destroy function return with the invocation. */
 	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
@@ -1919,7 +1919,10 @@ static void nvme_xrp_bh_serve(struct bpf_xrp_req *req)
 	}
 	if (req->state == XRP_REQ_BH) {
 		/* The frame waits in "bh". Its continuation is code of an XDP program. */
-		nvme_xrp_run(req, frame, NULL);
+		if (req->doomed)
+			nvme_xrp_take_back(req, frame);
+		else
+			nvme_xrp_run(req, frame, NULL);
 	}
 	/* The verifier lets no code return with the invocation. */
 	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
@@ -1983,6 +1986,7 @@ static void nvme_xrp_dev_free(struct work_struct *work)
  */
 static void nvme_xrp_suspend(struct bpf_xrp_req *req, void *frame, u8 state)
 {
+	req->doomed = !bpf_coro_keep(frame);
 	req->frame = frame;
 	req->state = state;
 }
@@ -2154,28 +2158,18 @@ __bpf_kfunc void bpf_xrp_req_free(struct bpf_xrp_req *req)
  * the frame where the read completes, never in this call.
  *
  * The queue takes the invocation back if the read cannot start: @addr is not the offset of
- * a block, or the command cannot be issued. The destroy function of the frame runs then,
- * soon after this call. If the last reference of the program is gone, the frame is freed
- * and the request goes back unread.
+ * a block, the command cannot be issued, or the program is going away. The destroy function
+ * of the frame runs then, soon after this call.
  */
 __bpf_kfunc void bpf_xrp_submit(struct bpf_xrp_req *req, u64 addr, void *frame__coro_suspend)
 {
 	struct request *rq = req->rq;
 	struct nvme_queue *nvmeq = rq->mq_hctx->driver_data;
 	struct nvme_iod *iod = blk_mq_rq_to_pdu(rq);
-	struct bpf_prog *prog = bpf_coro_frame_prog(frame__coro_suspend);
 	struct nvme_xrp_bh *bh;
 	unsigned long flags;
 
-	/* The last reference of the program is gone. Nothing may resume the frame later. */
-	if (IS_ERR(bpf_prog_inc_not_zero(prog))) {
-		bpf_coro_frame_free(frame__coro_suspend);
-		blk_mq_end_request(rq, BLK_STS_IOERR);
-		return;
-	}
-	/* The request holds the program until the chain ends, see nvme_xrp_req_put(). */
-	req->xrp.bpf_prog = prog;
-	if ((addr & (NVME_XRP_BLOCK - 1)) ||
+	if (!bpf_coro_keep(frame__coro_suspend) || (addr & (NVME_XRP_BLOCK - 1)) ||
 	    unlikely(!test_bit(NVMEQ_ENABLED, &nvmeq->flags)) ||
 	    unlikely(!nvme_check_ready(&nvmeq->dev->ctrl, rq, true)))
 		goto take_back;
@@ -2200,7 +2194,6 @@ take_back:
 	 * The request is still at "taken", and the destroy function gives it back.
 	 */
 	bh = get_cpu_ptr(&nvme_xrp_bh);
-	bpf_coro_keep(frame__coro_suspend);
 	bpf_coro_destroy_later(frame__coro_suspend, &bh->doomed);
 	queue_work_on(smp_processor_id(), system_bh_wq, &bh->work);
 	put_cpu_ptr(&nvme_xrp_bh);
@@ -2217,8 +2210,9 @@ take_back:
  * has returned, the driver reads the block with the same command, as XRP does.
  *
  * The queue takes the invocation back if the chain cannot go on: the read before failed,
- * @addr is not the offset of a block, or the chain has made NVME_XRP_MAX_HOPS reads. The
- * destroy function of the frame runs then, and the request completes.
+ * @addr is not the offset of a block, the chain has made NVME_XRP_MAX_HOPS reads, or the
+ * program is going away. The destroy function of the frame runs then, and the request
+ * completes.
  */
 __bpf_kfunc void bpf_xrp_resubmit(struct bpf_xrp_req *req, u64 addr, void *frame__coro_suspend)
 {
@@ -2236,6 +2230,9 @@ __bpf_kfunc void bpf_xrp_resubmit(struct bpf_xrp_req *req, u64 addr, void *frame
  * free. Softirq then resumes the frame on the CPU where the request ended. The
  * continuation is code of an XDP program: it can send a packet that the frame holds. It
  * ends the invocation with bpf_xrp_req_free().
+ *
+ * The queue takes the invocation back if the program is going away. Softirq runs the destroy
+ * function of the frame then.
  */
 __bpf_kfunc void bpf_xrp_bh(struct bpf_xrp_req *req, void *frame__coro_suspend)
 {
@@ -2396,7 +2393,7 @@ static bool nvme_xrp_go_on(struct bpf_xrp_req *req, struct nvme_ns *ns, bool fai
 
 	switch (req->state) {
 	case XRP_REQ_NEXT:
-		if (!failed && req->xrp.count < NVME_XRP_MAX_HOPS &&
+		if (!req->doomed && !failed && req->xrp.count < NVME_XRP_MAX_HOPS &&
 		    !(req->next & ((1ULL << ns->head->lba_shift) - 1))) {
 			req->state = XRP_REQ_WAITS;
 			return true;

@@ -40,10 +40,8 @@ enum xrp_req_state {
 
 /**
  * struct bpf_xrp_req - a chain of reads that one request of an NVMe queue makes
- * @xrp: the XRP state of the bio of the request. @xrp.scratch_page is that of read_xrp(),
- *	and NULL in a chain that a program started. @xrp.bpf_prog is the program of
- *	read_xrp(). In a chain that a program started it is the program of @frame, which
- *	the request holds from bpf_xrp_submit() to its end.
+ * @xrp: the XRP state of the bio of the request. @xrp.bpf_prog and @xrp.scratch_page are
+ *	those of read_xrp(), and NULL in a chain that a program started.
  * @rq: the request of a chain that a program started, until it ends. NULL in read_xrp()'s
  *	chain, whose request is the block layer's.
  * @buf: the block that a chain of a program reads into, NULL in read_xrp()'s chain
@@ -51,6 +49,7 @@ enum xrp_req_state {
  * @block: what the read brought in, while code runs with it. NULL if the read failed.
  * @next: the byte offset of the block that the chain reads next
  * @state: an enum xrp_req_state
+ * @doomed: the program of @frame is going away, see bpf_coro_keep(). The frame is destroyed.
  * @bh: links the requests that softirq serves
  *
  * This is the object of an invocation of the path "xrp", see drivers/nvme/host/xrp_graph.h.
@@ -69,6 +68,7 @@ struct bpf_xrp_req {
 	const void *block;
 	u64 next;
 	u8 state;
+	bool doomed;
 	struct llist_node bh;
 };
 
