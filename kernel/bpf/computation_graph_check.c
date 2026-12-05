@@ -65,6 +65,10 @@
  *    call what sleeps, so the queue has to promise a place where that is allowed. A queue
  *    of the program cannot have the flag, because a parked frame is also called where code
  *    cannot sleep.
+ *
+ * 10. The capability. A graph that states a capability names one that the kernel has. The
+ *     verifier asks it of whoever loads a program that takes part in the path, and it keeps
+ *     the capabilities of a program as one bit each.
  */
 #ifdef __KERNEL__
 #include <linux/bpf_computation_graph.h>
@@ -174,6 +178,10 @@ static void compute_check_tables(struct compute_check *c)
 			if (g->queues[j].name && !strcmp(g->queues[i].name, g->queues[j].name))
 				compute_bad(c, "two queues are named %s", g->queues[i].name);
 	}
+	/* Rule 10 */
+	if (g->capability > CAP_LAST_CAP)
+		compute_bad(c, "the graph states capability %u, and the last one is %u",
+			    g->capability, CAP_LAST_CAP);
 }
 
 static void compute_check_queues(struct compute_check *c)

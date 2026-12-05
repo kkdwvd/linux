@@ -18780,6 +18780,9 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
  * whose continuations are resumed in another place than the member that suspended them must
  * not allow kfuncs by struct_ops member. It states what an operation needs as the context of
  * its edge instead.
+ *
+ * A path can state a capability. Whoever loads a program that takes part in the path has it,
+ * see check_compute_capability().
  */
 
 /* What a kfunc call does on a computation graph. check_compute_call() fills this in. */
@@ -18811,6 +18814,53 @@ static u32 compute_prog_ctx(enum bpf_prog_type type)
 }
 
 /*
+ * Whoever loads the program has each capability in @caps. A capability is asked once for a
+ * program: it is noted in the program, where a program that is bound to this one finds it.
+ * Returns 0, or -EPERM with the missing capability in *@missing.
+ */
+static int check_compute_caps(struct bpf_verifier_env *env, u64 caps, u32 *missing)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	u32 cap;
+
+	for (caps &= ~aux->compute_caps; caps; caps &= ~BIT_ULL(cap)) {
+		cap = __ffs64(caps);
+		if (!capable(cap)) {
+			*missing = cap;
+			return -EPERM;
+		}
+		aux->compute_caps |= BIT_ULL(cap);
+	}
+	return 0;
+}
+
+/*
+ * A path can state the capability of whoever loads a program that takes part in it, see
+ * @capability of struct bpf_computation_graph. The paths act on objects that no namespace
+ * owns, and the kernel serves their queues with its own credentials. So the loader has the
+ * capability in the initial user namespace. A BPF token speaks for its own user namespace
+ * and does not stand for it, as for the kfuncs of BPF kthreads, see check_kfunc_call().
+ *
+ * A program takes part in a path if it does what @why says: it is an entry or a server of the
+ * path, or it calls a kfunc that is an edge of it. A program that is bound to such a program
+ * calls its frames, and an extension is code of the program that it extends. Both need what
+ * that program needed, see compute_enter() and bpf_check_attach_target().
+ *
+ * The check is made here, when the program is loaded, and the path has none of its own. At
+ * run time the caller of a kfunc may be a thread of the kernel.
+ */
+static int check_compute_capability(struct bpf_verifier_env *env, u8 path, const char *why)
+{
+	const struct bpf_computation_graph *g = bpf_compute_path(path);
+	u32 cap;
+
+	if (!g || !g->capability || !check_compute_caps(env, BIT_ULL(g->capability), &cap))
+		return 0;
+	verbose(env, "the program %s path %s, which needs capability %u\n", why, g->name, cap);
+	return -EPERM;
+}
+
+/*
  * Set up the computation graph state at the start of the main program.
  *
  * If a path lists the struct_ops member that the program implements, the entry declares
@@ -18829,10 +18879,19 @@ static int compute_enter(struct bpf_verifier_env *env, struct bpf_verifier_state
 	struct bpf_reference_state *inv = NULL;
 	const struct bpf_ctx_arg_aux *info;
 	u8 path = env->compute_entry_path;
-	int i;
+	int i, err;
+	u32 cap;
 
 	if (aux->coro_prog_cnt)
 		mark_compute_prog(env, "is bound to a program whose frames it calls");
+	/* see check_compute_capability() */
+	for (i = 0; i < aux->coro_prog_cnt; i++) {
+		if (check_compute_caps(env, aux->coro_progs[i]->aux->compute_caps, &cap)) {
+			verbose(env, "the program is bound to a program of a path that needs capability %u\n",
+				cap);
+			return -EPERM;
+		}
+	}
 	if (env->prog->type == BPF_PROG_TYPE_EXT)
 		return 0;
 	if (!path) {
@@ -18840,6 +18899,9 @@ static int compute_enter(struct bpf_verifier_env *env, struct bpf_verifier_state
 		return 0;
 	}
 	mark_compute_prog(env, "is an entry of a path");
+	err = check_compute_capability(env, path, "is an entry of");
+	if (err)
+		return err;
 	st->frame[0]->compute_ctx = entry->ctx;
 	if (entry->node == BPF_COMPUTE_NONE)
 		return 0;
@@ -20299,8 +20361,12 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (err)
 		return err;
 	declines = compute_call_declines(&cc);
-	if (cc.g)
+	if (cc.g) {
 		mark_compute_prog(env, "calls a kfunc of a path");
+		err = check_compute_capability(env, cc.path, "calls a kfunc of");
+		if (err)
+			return err;
+	}
 	if (meta.coro_frames.cnt || is_coro_frame_alloc_kfunc(&meta) ||
 	    bpf_is_coro_frame_kfunc(&meta))
 		mark_compute_prog(env, "has a coroutine");
@@ -29726,6 +29792,7 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 	struct btf *btf;
 	long addr = 0;
 	struct module *mod = NULL;
+	u64 caps;
 
 	if (!btf_id) {
 		bpf_log(log, "Tracing programs must provide btf_id\n");
@@ -29857,6 +29924,19 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 				bpf_log(log,
 					"Extension program makes tail calls, while original is a program of a computation graph\n");
 				return -EINVAL;
+			}
+			/*
+			 * An extension is code of the program that it extends: whoever loads it
+			 * or attaches it has what the paths of that program state, see
+			 * check_compute_capability().
+			 */
+			for (caps = aux->compute_caps; caps; caps &= caps - 1) {
+				if (capable(__ffs64(caps)))
+					continue;
+				bpf_log(log,
+					"Extension program needs capability %u, as a path of the original does\n",
+					__ffs64(caps));
+				return -EPERM;
 			}
 			tgt_might_sleep = aux->func
 					  ? aux->func[subprog]->aux->might_sleep

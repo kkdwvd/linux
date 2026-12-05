@@ -51,6 +51,7 @@
 #include <linux/kernel.h>
 #include <linux/types.h>
 #include <uapi/linux/bpf.h>
+#include <uapi/linux/capability.h>
 
 struct btf;
 struct module;
@@ -437,6 +438,16 @@ struct bpf_compute_spawn {
  * @obj: the name of the struct that an invocation is a reference to
  * @held: the resources an invocation holds at node 0, where the path starts, one bit each
  * @nodes: the names of the nodes
+ * @capability: the capability that the path asks of whoever loads a program that takes part
+ *	in it, like CAP_NET_ADMIN. The loader has it in the initial user namespace, and a BPF
+ *	token does not stand for it. 0 if the path asks for nothing beyond what the load of
+ *	the program needs: CAP_CHOWN, which is 0, is no capability of a path.
+ *
+ *	A program takes part in the path if it is an entry or a server of the path, or calls
+ *	a kfunc that is an edge of it. So does a program that is bound to such a program, and
+ *	an extension of one. The verifier refuses the load of each without the capability,
+ *	so the path has no check of its own: no filter on its kfuncs, and no capable() where
+ *	its struct_ops is registered.
  * @info: data derived at registration, see kernel/bpf/computation_graph.c
  */
 struct bpf_computation_graph {
@@ -456,6 +467,7 @@ struct bpf_computation_graph {
 	u8 nr_edges;
 	u8 nr_entries;
 	u8 nr_spawns;
+	u8 capability;
 	struct bpf_computation_graph_info *info;
 };
 
