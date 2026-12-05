@@ -469,7 +469,6 @@ int napi_ext_poll(struct napi_struct *napi);
 void napi_ext_add(struct napi_struct *napi);
 void napi_ext_bind(struct napi_struct *napi);
 void napi_ext_unbind(struct napi_struct *napi);
-bool napi_ext_take_back(struct napi_struct *napi);
 
 /* Is an extension attached, to some device? */
 static inline bool napi_ext_attached(void)
@@ -531,11 +530,6 @@ static inline void napi_ext_bind(struct napi_struct *napi)
 
 static inline void napi_ext_unbind(struct napi_struct *napi)
 {
-}
-
-static inline bool napi_ext_take_back(struct napi_struct *napi)
-{
-	return false;
 }
 
 static inline bool napi_ext_waits(const struct napi_struct *napi)

@@ -49,7 +49,8 @@
  * the NAPI is bound to is woken for each poll, and any thread of the program may serve.
  *
  * A thread polls the NAPIs that are pending natively at it with bpf_napi_poll(), which is
- * no edge: it takes no invocation and resumes no code of a program.
+ * no edge: it takes no invocation and resumes no code of a program. It leaves a poll that
+ * waits in the queue "thread" to the next bpf_napi_dequeue(), and says BPF_NAPI_POLL_MORE.
  */
 
 /* nodes */

@@ -209,8 +209,16 @@ The queue declines where no thread takes the poll:
 - The program of the frame is going away.
 
 The kernel takes back the poll that waits when the NAPI is unbound, which a
-disable of the NAPI does first, when the extension is detached, and when a
-thread polls the NAPI natively with ``bpf_napi_poll()``.
+disable of the NAPI does first, and when the extension is detached.
+
+``bpf_napi_poll()`` takes no poll back. A poll that waits in the queue is for
+the program that takes it out with ``bpf_napi_dequeue()``, so the code of the
+extension runs for every poll that the extension suspended. A thread may look
+at the queue, find it empty, and call ``bpf_napi_poll()`` after the extension
+suspended a poll in between. The call polls nothing then and returns
+``BPF_NAPI_POLL_MORE`` with no work. The thread comes again, and its next
+look at the queue finds the poll. A thread that calls ``bpf_napi_poll()`` and
+never serves the queue hears "more" until the lease takes the poll back.
 
 A program that serves the queue is a syscall program, or the body of a BPF
 kthread, which is code of the syscall program that created the thread. It is
@@ -273,7 +281,8 @@ result of that poll: the work, ORed with ``BPF_NAPI_POLL_MORE`` if the NAPI
 is scheduled for its thread by now, natively or with a frame in the queue
 ``thread``. Otherwise the call polls what is pending natively. So the thread
 reads the work of each poll that it runs in one place, and decides by it
-when to come again.
+when to come again. A return of ``BPF_NAPI_POLL_MORE`` with no work may be
+no poll at all: a poll waits in the queue, see 1.5.
 
 - The result is of one driver's poll, and never a sum. If the thread serves
   the NAPI again before it calls ``bpf_napi_poll()``, the later turn replaces
@@ -285,8 +294,8 @@ when to come again.
   for a caller that left none.
 - The kernel forgets the result where it takes the NAPI, or a poll of it,
   from the thread: at a bind and an unbind, when the lease of the queue
-  ``thread`` runs out, where a detach or a native poll takes back a poll that
-  waits in the queue, and when the kernel takes the scheduling of a NAPI from
+  ``thread`` runs out, where a detach takes back a poll that waits in the
+  queue, and when the kernel takes the scheduling of a NAPI from
   a thread that does not poll it.
 
 1.7 Example
