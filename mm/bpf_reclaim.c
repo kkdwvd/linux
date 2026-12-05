@@ -154,10 +154,11 @@ enum reclaim_ext_end {
 #define RECLAIM_EXT_SLOT	320
 static_assert(sizeof(struct reclaim_ext_slot) <= RECLAIM_EXT_SLOT);
 /*
- * The slots that are in use at once: the folios that wait for a flush in every scan, and
- * what each CPU keeps in its cache.
+ * The slots that are in use at once: the folios that wait for a flush in every scan or in
+ * the queue "exec", and what each CPU keeps in its cache. The first number is the capacity
+ * that the graph gives a key of the queue "exec", see RECLAIM_EXEC_CAP.
  */
-#define RECLAIM_EXT_NR_SLOTS	(4096 + 16 * num_possible_cpus())
+#define RECLAIM_EXT_NR_SLOTS	(RECLAIM_EXEC_CAP + 16 * num_possible_cpus())
 
 /* The slots of the extension that is attached, if its programs take frames. */
 static struct bpf_coro_reserve *reclaim_ext_slots;
@@ -1045,9 +1046,9 @@ __bpf_kfunc void bpf_reclaim_gather(void *frame__coro_suspend, u32 k)
  * Only the scanning task calls this, in folio() or in a continuation of the staged batch.
  *
  * Returns true if the frame waits. Returns false if no folio hosts the frame, if @key is
- * out of range, or if the queue of @key does not take the folio: it has 4096 folios, or its
- * executors did not serve it in time. The folio is at "ready" as before then, and the code
- * goes on with it.
+ * out of range, or if the queue of @key does not take the folio: it has RECLAIM_EXEC_CAP
+ * folios, which is every slot of the reserve, or its executors did not serve it in time.
+ * The folio is at "ready" as before then, and the code goes on with it.
  */
 __bpf_kfunc bool bpf_reclaim_enqueue(void *frame__coro_offer, u32 key, struct bpf_prog_aux *aux)
 {

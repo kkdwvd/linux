@@ -184,6 +184,18 @@ enum {
 /* The task that scans, inside the shrink_folio_list() call that has the folio. */
 #define RECLAIM_SCANNER	(RECLAIM_TASK | BPF_COMPUTE_CTX_SELF)
 #define RECLAIM_MS	(1000ULL * 1000)
+/*
+ * The folios that wait in one key of the queue "exec" at most. A folio that waits has its
+ * frame in a slot of the reserve that the attach allocates, see RECLAIM_EXT_NR_SLOTS in
+ * mm/bpf_reclaim.c, and this is the number of slots that the reserve has for all scans. So
+ * one key can take every folio that has a frame, and no key declines while the reserve has
+ * a slot. The number does not bound how long a folio waits. The lease does: after 20 ms the
+ * keeper gives the folio back, and the key declines until an executor serves it again. An
+ * extension cannot give a key a smaller size, because the keeper reads the capacity of a
+ * queue from its graph. An extension that wants its scans to write sooner declines in its
+ * own code.
+ */
+#define RECLAIM_EXEC_CAP	4096
 
 static const char *const reclaim_folio_nodes[] = {
 	[F_UNMAPPED] = "unmapped",
@@ -218,12 +230,12 @@ static const struct bpf_compute_queue reclaim_folio_queues[] = {
 			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1024,
 			.full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_COMPLETE),
 	/*
-	 * The executors: one instance for each key. An instance takes 4096 folios, which is
-	 * the reserve of slots. Syscall programs serve it, in a task.
+	 * The executors: one instance for each key. An instance takes RECLAIM_EXEC_CAP
+	 * folios, which is the reserve of slots. Syscall programs serve it, in a task.
 	 */
 	[F_Q_EXEC] = BPF_COMPUTE_PROG_QUEUE("exec", RECLAIM_TASK, BPF_PROG_TYPE_SYSCALL,
 			"bpf_reclaim_cont",
-			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 4096,
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = RECLAIM_EXEC_CAP,
 			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
 };
 
