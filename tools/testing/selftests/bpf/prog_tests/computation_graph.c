@@ -841,6 +841,40 @@ static void test_kfunc_lists(struct computation_graph *skel)
 	}
 }
 
+/*
+ * The rules for a spawn, which the build checks too. A spawn names the operation that opens
+ * the children: its kfunc, or its nodes if only the kernel runs it. An invocation holds
+ * what it lends before that operation or after it. Nothing else opens the child path: it
+ * has no open kfunc, and no other spawn names it. The module tries to register a graph for
+ * each case, see enum bpf_testmod_graph_spawn. The graphs that break a rule differ from one
+ * that registers in their spawns alone.
+ */
+static void test_spawns(struct computation_graph *skel)
+{
+	static const struct {
+		enum bpf_testmod_graph_spawn how;
+		int ret;
+		const char *what;
+	} spawns[] = {
+		{ BPF_TESTMOD_SPAWN_KFUNC, 1, "the kfunc of an operation" },
+		{ BPF_TESTMOD_SPAWN_KERNEL, 1, "an operation of the kernel" },
+		{ BPF_TESTMOD_SPAWN_JOIN, 1, "an operation that is the join too" },
+		{ BPF_TESTMOD_SPAWN_NONE, -EINVAL, "nothing" },
+		{ BPF_TESTMOD_SPAWN_MISSING, -EINVAL, "a kfunc that is no edge" },
+		{ BPF_TESTMOD_SPAWN_END, -EINVAL, "an end" },
+		{ BPF_TESTMOD_SPAWN_UNHELD, -EINVAL, "an operation without what it lends" },
+		{ BPF_TESTMOD_SPAWN_OPEN, -EINVAL, "a child path with an open kfunc" },
+		{ BPF_TESTMOD_SPAWN_TWICE, -EINVAL, "a child path twice" },
+		{ BPF_TESTMOD_SPAWN_OTHER, -EINVAL, "a child path of another path" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(spawns); i++) {
+		skel->bss->spawn_how = spawns[i].how;
+		ASSERT_EQ(run(skel->progs.graph_spawns), spawns[i].ret, spawns[i].what);
+	}
+}
+
 void test_computation_graph(void)
 {
 	struct bpf_link *link = NULL;
@@ -899,6 +933,8 @@ void test_computation_graph(void)
 		test_listed_kfunc();
 	if (test__start_subtest("kfunc_lists"))
 		test_kfunc_lists(skel);
+	if (test__start_subtest("spawns"))
+		test_spawns(skel);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
