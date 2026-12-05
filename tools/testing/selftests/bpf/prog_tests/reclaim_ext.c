@@ -1521,6 +1521,80 @@ static void test_exec_drop(void)
 	exec_one(1, EXEC_DROP, 2, "an executor that drops");
 }
 
+static void *exec_detach_scan(void *arg)
+{
+	pin(1);
+	reclaim("64M");
+	return NULL;
+}
+
+/*
+ * A detach while a scan has folios in the queue "exec". The scanning task is held up in
+ * folio() for 10 ms after it gave its first folio away, no executor comes, and the test
+ * detaches then. The detach waits for the scan. Its join takes the folios back and runs
+ * their destroy functions, so the close finds the queue empty: every folio that went in
+ * came out, and ran its destroy function. The scan goes the kernel's way from there on.
+ */
+static void test_exec_detach(void)
+{
+	__u64 half = CHILD_SIZE / page_size / 2, lost, entries = 0, enqueued = 0;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link;
+	pthread_t thread;
+	struct child c;
+	int i, try;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	/* A test that was held up itself detaches after the scan, and tries again. */
+	for (try = 0; try < 4; try++) {
+		counts_reset(MODE_NATIVE);
+		skel->bss->gather_k = 64;
+		skel->bss->exec_key = 5;
+		skel->bss->exec_stall_ns = 10 * 1000 * 1000;
+		if (!child_start(&c, CHILD_SIZE, false))
+			break;
+		link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_exec);
+		if (!ASSERT_OK_PTR(link, "attach")) {
+			child_stop(&c);
+			break;
+		}
+		if (!ASSERT_OK(pthread_create(&thread, NULL, exec_detach_scan, NULL),
+			       "pthread_create")) {
+			bpf_link__destroy(link);
+			child_stop(&c);
+			break;
+		}
+		for (i = 0; i < 50000 && !skel->bss->exec_enqueued; i++)
+			usleep(100);
+		bpf_link__destroy(link);
+		/* The detach has returned, so the counters of the extension are final. */
+		st = ext_stats();
+		entries = skel->bss->entries;
+		enqueued = skel->bss->exec_enqueued;
+		lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+		ASSERT_EQ(st->enqueued, enqueued, "enqueued");
+		ASSERT_EQ(st->dequeued, 0, "no executor");
+		ASSERT_EQ(st->taken_back + st->expired, enqueued, "every folio came out");
+		ASSERT_EQ(skel->bss->exec_destroyed, lost + st->taken_back + st->expired,
+			  "destroyed");
+		ASSERT_EQ(st->destroyed, skel->bss->exec_destroyed, "destroy functions");
+		pthread_join(thread, NULL);
+		child_stop(&c);
+		if (env.verbosity > VERBOSE_NONE)
+			fprintf(stderr, "exec_detach: %llu entries, %llu enqueued, %llu taken "
+				"back, %llu expired, %llu destroyed\n", entries, enqueued,
+				st->taken_back, st->expired, skel->bss->exec_destroyed);
+		if (enqueued && entries < half)
+			break;
+	}
+	ASSERT_GT(enqueued, 0, "folios in the queue at the detach");
+	ASSERT_LT(entries, half, "detached in the scan");
+	skel->bss->exec_stall_ns = 0;
+}
+
 /* A task has one round, and no request to scan runs in it. */
 static void test_round(void)
 {
@@ -3070,6 +3144,8 @@ void serial_test_reclaim_ext(void)
 		test_high_lease();
 	if (test__start_subtest("kthreads"))
 		test_kthreads();
+	if (test__start_subtest("exec_detach"))
+		test_exec_detach();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
