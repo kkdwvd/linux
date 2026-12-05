@@ -216,6 +216,49 @@ static __u64 taken(struct coro_frames_count *counts)
 	return counts->bss->made + counts->bss->refilled;
 }
 
+/* How often the kernel did not run @prog where it is attached, or -1 */
+static long long unseen(const struct bpf_program *prog)
+{
+	struct bpf_prog_info info = {};
+	__u32 len = sizeof(info);
+
+	if (!ASSERT_OK(bpf_prog_get_info_by_fd(bpf_program__fd(prog), &info, &len), "get_info"))
+		return -1;
+	return info.recursion_misses;
+}
+
+/*
+ * The program is gone: every frame that it took from the allocator has gone back.
+ *
+ * Tracing programs count the frames, and the kernel does not run a tracing program on top
+ * of itself. An interrupt or an NMI can take a frame from the allocator while frame_new
+ * counts the one before on that CPU, and that frame is not counted. The kernel says how
+ * often it left a program out. Each time of frame_new is one frame at most that went back
+ * and that nobody counted. The other three programs add what a call passes, and a call that
+ * they did not see leaves nothing to compare.
+ */
+static void freed_all(struct coro_frames_count *counts)
+{
+	__u64 freed = counts->bss->freed, took = taken(counts);
+	long long more = unseen(counts->progs.frame_new);
+
+	if (more < 0)
+		return;
+	if (unseen(counts->progs.refill) || unseen(counts->progs.kfree_frames) ||
+	    unseen(counts->progs.kfree_list)) {
+		printf("%s:SKIP:a count of the frames is incomplete\n", __func__);
+		return;
+	}
+	if (!more) {
+		ASSERT_EQ(freed, took, "freed");
+		return;
+	}
+	printf("%s:frame_new did not run %lld times: %llu frames counted, %llu freed\n",
+	       __func__, more, took, freed);
+	ASSERT_GE(freed, took, "freed");
+	ASSERT_LE(freed, took + more, "freed, with the frames that were not counted");
+}
+
 /*
  * The program goes: every frame that it took from the allocator has gone back by then, or
  * goes back with its cache. Destroys both objects.
@@ -224,7 +267,7 @@ static void all_freed(struct coro_frames *skel, struct coro_frames_count *counts
 {
 	coro_frames__destroy(skel);
 	if (counts && wait_for(&counts->bss->gone, 1))
-		ASSERT_EQ(counts->bss->freed, taken(counts), "freed");
+		freed_all(counts);
 	coro_frames_count__destroy(counts);
 }
 
@@ -446,7 +489,7 @@ out:
 		close(clock);
 	coro_frames_ctx__destroy(skel);
 	if (counts && counts->bss->load_time && wait_for(&counts->bss->gone, 1))
-		ASSERT_EQ(counts->bss->freed, taken(counts), "freed");
+		freed_all(counts);
 	coro_frames_count__destroy(counts);
 }
 
