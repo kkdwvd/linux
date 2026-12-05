@@ -26,15 +26,6 @@ static int run(struct bpf_program *prog)
 	return opts.retval;
 }
 
-/* Load @prog bound to @owner, whose coroutine frames it calls. */
-static int load_bound(struct bpf_program *prog, struct bpf_program *owner)
-{
-	int err;
-
-	err = bpf_program__set_coro_prog_fd(prog, bpf_program__fd(owner));
-	return err ?: bpf_program__load(prog);
-}
-
 /* Start a job with @id. Returns what the member start() returned. */
 static int run_job(struct computation_graph *skel, __u32 id)
 {
@@ -790,41 +781,22 @@ out:
 
 void test_computation_graph(void)
 {
-	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
-	struct bpf_program *bound[ARRAY_SIZE(bound_names)];
 	struct bpf_link *link = NULL;
 	struct computation_graph *skel;
-	int i;
 
 	skel = computation_graph__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
 	/*
-	 * The programs that call the frames of start(), or take them out of its map, are
-	 * bound to it, so they are loaded after it.
+	 * The programs that call the frames of start() and of start_other(), or take them out
+	 * of the map of start(), name the members in their source: libbpf loads the members
+	 * first and binds. This one does not load, and the test binds it by hand.
 	 */
-	for (i = 0; i < ARRAY_SIZE(bound); i++) {
-		bound[i] = bpf_object__find_program_by_name(skel->obj, bound_names[i]);
-		if (!ASSERT_OK_PTR(bound[i], bound_names[i]) ||
-		    !ASSERT_OK(bpf_program__set_load_strategy(bound[i],
-							      BPF_PROG_LOAD_STRATEGY_MANUAL),
-			       "set_load_strategy"))
-			goto out;
-	}
-	/* These two are bound to both members that start jobs. The second one does not load. */
-	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.take_jobs,
-						      BPF_PROG_LOAD_STRATEGY_MANUAL),
-		       "set_load_strategy") ||
-	    !ASSERT_OK(bpf_program__set_load_strategy(skel->progs.take_job_tc,
+	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.take_job_tc,
 						      BPF_PROG_LOAD_STRATEGY_MANUAL),
 		       "set_load_strategy"))
 		goto out;
 	if (!ASSERT_OK(computation_graph__load(skel), "load"))
-		goto out;
-	for (i = 0; i < ARRAY_SIZE(bound); i++)
-		if (!ASSERT_OK(load_bound(bound[i], skel->progs.job_start), bound_names[i]))
-			goto out;
-	if (!ASSERT_OK(load_bound_both(skel, skel->progs.take_jobs), "take_jobs"))
 		goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.job_ops);
 	if (!ASSERT_OK_PTR(link, "attach"))

@@ -162,11 +162,12 @@ struct bpf_testmod_job_ops job_ops = {
 };
 
 /*
- * Take a job out of the queue "sys_slow" and resume it where it may sleep. The test binds
- * this program to the member start(), whose frames it calls. Returns 1 if the queue has
- * nothing for it.
+ * Take a job out of the queue "sys_slow" and resume it where it may sleep. The program is
+ * bound to the member start(), whose frames it calls. Returns 1 if the queue has nothing for
+ * it.
  */
 SEC("syscall")
+__coro_prog(job_start)
 int take_slow_job(void *ctx)
 {
 	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
@@ -191,6 +192,7 @@ int take_slow_job_unbound(void *ctx)
 
 /* Drop a job of the queue "sys_slow": the kernel destroys its frame. Bound as well. */
 SEC("syscall")
+__coro_prog(job_start)
 int drop_slow_job(void *ctx)
 {
 	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
