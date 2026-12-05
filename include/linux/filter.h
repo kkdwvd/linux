@@ -2272,12 +2272,16 @@ static __always_inline u32 bpf_xdp_consume_fixup(const struct bpf_prog *prog, u3
 	return act == XDP_CONSUME ? XDP_ABORTED : act;
 }
 
+struct bpf_xrp_req;
+
 struct bpf_xrp_kern {
 	s32 done;
 	u64 next_addr[16];
 	u64 size[16];
 	char *data;
 	char *scratch;
+	/* Not for the program, which reads up to struct bpf_xrp: see bpf_xrp_req_from_ctx(). */
+	struct bpf_xrp_req *req;
 };
 
 #endif /* __LINUX_FILTER_H__ */

@@ -17,6 +17,7 @@
 #include <linux/suspend.h>
 #include <linux/fs.h>
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
 #include <linux/xrp.h>
 #include <linux/iomap.h>
 #include <linux/module.h>
@@ -70,11 +71,17 @@ static inline int blkdev_iov_iter_get_pages(struct bio *bio,
 
 #define DIO_INLINE_BIO_VECS 4
 
-/* Takes what an XRP read needs for as long as its bio is out: the scratch page and the program. */
-static int xrp_bio_get(struct xrp_bio *xrp, const struct xrp_args *args)
+/*
+ * Takes what an XRP read needs for as long as its bio is out: the scratch page and the program.
+ * @req is the request of the chain, which the program can follow with a coroutine, see
+ * bpf_xrp_req_from_ctx(). It is there from here on, so the completion allocates nothing.
+ */
+static int xrp_bio_get(struct bpf_xrp_req *req, const struct xrp_args *args)
 {
+	struct xrp_bio *xrp = &req->xrp;
 	struct bpf_prog *prog;
 
+	memset(req, 0, sizeof(*req));
 	if (get_user_pages_fast((unsigned long)args->scratch_buf, 1, FOLL_WRITE,
 				&xrp->scratch_page) != 1)
 		return -EFAULT;
@@ -84,15 +91,26 @@ static int xrp_bio_get(struct xrp_bio *xrp, const struct xrp_args *args)
 		return PTR_ERR(prog);
 	}
 	xrp->bpf_prog = prog;
-	xrp->partition_start_sector = 0;
 	xrp->count = 1;
 	return 0;
 }
 
-static void xrp_bio_put(struct xrp_bio *xrp)
+static void xrp_bio_put(struct bpf_xrp_req *req)
 {
-	bpf_prog_put(xrp->bpf_prog);
-	put_page(xrp->scratch_page);
+	/*
+	 * A frame still waits for a read that did not complete through the driver: a reset
+	 * or a removal ended the request. Nothing resumes the frame now, so the kernel takes
+	 * the invocation back. This task is outside any program, and the queue "cq" promises
+	 * no context. The destroy function ends the request, which is still there. The bio
+	 * holds the program of the frame, and bpf_coro_destroy() gives up what
+	 * bpf_coro_keep() takes.
+	 */
+	if (req->frame) {
+		bpf_coro_keep(req->frame);
+		bpf_coro_destroy(req->frame);
+	}
+	bpf_prog_put(req->xrp.bpf_prog);
+	put_page(req->xrp.scratch_page);
 }
 
 static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
@@ -102,7 +120,7 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 	struct bio_vec inline_vecs[DIO_INLINE_BIO_VECS], *vecs;
 	loff_t pos = iocb->ki_pos;
 	bool should_dirty = false;
-	struct xrp_bio xrp;
+	struct bpf_xrp_req xrp;
 	struct bio bio;
 	ssize_t ret;
 
@@ -146,7 +164,7 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 			bio_release_pages(&bio, false);
 			goto out;
 		}
-		bio.bi_xrp = &xrp;
+		bio.bi_xrp = &xrp.xrp;
 		bio_set_flag(&bio, BIO_XRP);
 		ret = bio.bi_iter.bi_size;
 	}
