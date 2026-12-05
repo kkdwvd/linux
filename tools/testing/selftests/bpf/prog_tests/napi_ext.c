@@ -872,7 +872,13 @@ static void test_crossing(void)
 		      "the entry alone, softirq, direct call", rounds) ||
 	    /* and the entry that says where, with no frame and nothing to resume */
 	    !null_row(drv, ifindex, 0, NULL_AT, BPF_NAPI_SOFTIRQ,
-		      "no frame, softirq, direct call", rounds))
+		      "no frame, softirq, direct call", rounds) ||
+	    /*
+	     * a NAPI that is bound to no thread, as a transmit NAPI is: the entry takes a
+	     * frame, the queue "thread" declines it, and the entry ends natively
+	     */
+	    !null_row(drv, ifindex, 0, NULL_THREAD, 0,
+		      "queue thread declines, softirq, direct", rounds))
 		goto out;
 
 	SYS(out, "echo 1 > /sys/class/net/napitest0/threaded");
