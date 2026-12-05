@@ -530,10 +530,55 @@ static __always_inline void ask_once(void)
 	bpf_local_bh_enable();
 }
 
+/*
+ * A thread that a count drives. It takes as many continuations out as bpf_nvme_tcp_held() says
+ * wait, and none when that is 0, as the executor of blk-switch does. So no dequeue of it finds
+ * the queue empty, and the keeper does not make it the server by that rule: it is the server
+ * only if it bound the queue to itself. While the test says so, it takes nothing out.
+ */
+int count_take;
+/* Dequeues of that thread which found nothing. The count was too high: a request left since. */
+__u64 empty_dequeues;
+
+static __always_inline int resume_counted(void)
+{
+	struct bpf_nvme_tcp_cont *cont;
+	int want, n = 0;
+
+	want = bpf_nvme_tcp_held(ctrl, qid);
+	if (want <= 0 || !count_take)
+		return 0;
+	bpf_local_bh_disable();
+	bpf_repeat(BATCH) {
+		if (n >= want)
+			break;
+		cont = bpf_nvme_tcp_dequeue(ctrl, qid);
+		if (!cont) {
+			__sync_fetch_and_add(&empty_dequeues, 1);
+			break;
+		}
+		coro_resume(cont);
+		n++;
+	}
+	bpf_local_bh_enable();
+	return n;
+}
+
+/*
+ * The test asks the thread to bind the queue to itself. Only a bind by the thread, in its
+ * body, names it the server of the queue "held", see bpf_nvme_tcp_bind().
+ */
+int self_bind;
+int self_bind_ret;
+
+static __always_inline void bind_own_queue(void)
+{
+	self_bind_ret = bpf_nvme_tcp_bind(ctrl, qid, bpf_get_current_task_btf());
+	self_bind = 0;
+}
+
 /* The executor threw with a continuation in its hands. */
 int thrown;
-/* It asked the queue before and found none: it is the server of the queue for the keeper. */
-int found_empty;
 
 /*
  * The kernel unwinds the executor while it has a continuation in its hands, here because the
@@ -557,8 +602,6 @@ static __always_inline void throw_in_hand(void)
 			bpf_throw(-ECANCELED);
 		}
 		coro_resume(cont);
-	} else {
-		found_empty = 1;
 	}
 	bpf_local_bh_enable();
 }
@@ -601,12 +644,16 @@ static int executor(__u64 arg)
 		bpf_repeat(LOOP_BOUND) {
 			if (bpf_kthread_should_stop())
 				return 0;
+			if (self_bind)
+				bind_own_queue();
 			m = exec_mode;
 			n = serve();
 			if (m == EXEC_THROW) {
 				throw_in_hand();
 			} else if (m == EXEC_ASK) {
 				ask_once();
+			} else if (m == EXEC_COUNT) {
+				n += resume_counted();
 			} else if (m == EXEC_OWED || m == EXEC_LATE) {
 				if (m == EXEC_LATE && !n)
 					bpf_task_park(0, 0);
@@ -706,8 +753,34 @@ int bind_queue(struct held_args *args)
 	return ret;
 }
 
+/*
+ * Have the executor bind the queue to itself. It parks for a long time with nothing to do, so
+ * wake it. The test waits until self_bind is 0 again, and reads self_bind_ret.
+ */
+SEC("syscall")
+int bind_queue_self(struct held_args *args)
+{
+	struct task_struct *task;
+
+	task = take();
+	if (!task)
+		return -ESRCH;
+	self_bind_ret = -EINPROGRESS;
+	self_bind = 1;
+	bpf_task_wake(task, 0);
+	publish(task);
+	return 0;
+}
+
 SEC("syscall")
 int unbind_queue(struct held_args *args)
 {
 	return bpf_nvme_tcp_unbind(args->ctrl, args->qid);
+}
+
+/* Whether the queue is owed a turn, or -ENOENT if it is not bound. It runs no turn. */
+SEC("syscall")
+int owed_queue(struct held_args *args)
+{
+	return bpf_nvme_tcp_owed(args->ctrl, args->qid);
 }
