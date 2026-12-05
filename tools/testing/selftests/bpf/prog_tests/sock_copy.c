@@ -9,8 +9,9 @@
  * The test checks what arrives, byte by byte, and who copied it: for every fan-out, for
  * pieces that the extension leaves to the sender, that a queue declines, that a thread
  * drops, that a thread ends with the destroy function and that nobody takes, for a send
- * that faults halfway, and for an instance that is full. A plain TCP connection cannot ask.
- * A task without CAP_NET_ADMIN loads no program of the extension.
+ * that faults halfway, for an instance that is full, and for threads that end with pieces in
+ * their queues. A plain TCP connection cannot ask. A task without CAP_NET_ADMIN loads no
+ * program of the extension.
  *
  * The programs of progs/sock_copy_fail.c leave the graphs of the split copy, and the verifier
  * does not load them.
@@ -499,6 +500,148 @@ out:
 	}
 }
 
+/*
+ * Tell the workers whether to look at their queues, and wait until each has seen it: until
+ * it has parked without a look, or looked.
+ */
+static bool set_idle(struct copy_test *t, bool idle)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 *seen = idle ? bss->idles : bss->looks;
+	__u64 before[2] = { seen[0], seen[1] };
+	int i;
+
+	bss->idle = idle;
+	run_prog(t->skel->progs.wake_worker, 0);
+	run_prog(t->skel->progs.wake_worker, 1);
+	for (i = 0; i < 300; i++) {
+		if (seen[0] > before[0] && seen[1] > before[1])
+			return true;
+		usleep(10000);
+	}
+	return false;
+}
+
+static __u64 now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+/* Start the two workers again, and wait until each has asked its instance. */
+static bool new_workers(struct copy_test *t)
+{
+	int i;
+
+	t->skel->bss->idle = false;
+	for (i = 0; i < 2; i++)
+		if (!ASSERT_OK(run_prog(t->skel->progs.create_worker, i), "create_worker"))
+			return false;
+	return ASSERT_TRUE(set_idle(t, false), "asked_again");
+}
+
+/*
+ * The threads end with pieces pending in their queues. Each thread found its instance empty
+ * last and is its server, so the keeper gives the pieces back where the body of the thread
+ * ends, and the kernel copies them. Their sender is behind its cut all the while: it is not
+ * the join that takes the pieces back, after the keep of the batch. From then on the
+ * instances decline, and the senders copy without a wait at the join. New threads ask, and
+ * the instances take pieces again.
+ *
+ * run() cannot keep a sender behind its cut for long. A test that is slow to stop the threads
+ * finds the sender gone on to its join. It checks nothing then, and the caller tries again.
+ *
+ * Returns 1 if the threads ended with the sender behind its cut, 0 if the test was too slow,
+ * and -1 if it cannot go on.
+ */
+static int server_once(struct copy_test *t)
+{
+	struct sender s = { .fd = t->client, .buf = t->buf, .len = WRITE };
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 offered, declined, holding, hold_over, server, other, pending, stop_ns, back_ns;
+	pthread_t thread;
+	bool held;
+	long taken;
+	int i;
+
+	/* Each worker has asked its instance, in which nothing waits yet, and asks no more. */
+	if (!ASSERT_TRUE(set_idle(t, false), "asked") || !ASSERT_TRUE(set_idle(t, true), "idle"))
+		return -1;
+	offered = bss->offered;
+	holding = bss->holding;
+	hold_over = bss->hold_over;
+	server = bss->back_server;
+	other = bss->back_other;
+	taken = mptcp_mib("CopyTaken");
+	bss->hold = true;
+	if (!ASSERT_OK(pthread_create(&thread, NULL, send_all, &s), "pthread_create"))
+		return -1;
+	for (i = 0; i < 3000 && bss->holding == holding; i++)
+		usleep(1000);
+	pending = bss->offered - offered;
+
+	stop_ns = now_ns();
+	ASSERT_OK(run_prog(t->skel->progs.stop_worker, 0), "stop_worker");
+	ASSERT_OK(run_prog(t->skel->progs.stop_worker, 1), "stop_worker");
+	for (i = 0; i < 3000 && bss->back_server - server < pending && bss->hold_over == hold_over;
+	     i++)
+		usleep(1000);
+	back_ns = now_ns();
+	/* The pieces are back, and their sender is where it was. */
+	held = bss->holding == holding + 1 && bss->hold_over == hold_over &&
+	       bss->back_server - server == pending;
+	bss->hold = false;
+	ASSERT_TRUE(recv_check(t->server, WRITE), "recv_check");
+	pthread_join(thread, NULL);
+	ASSERT_EQ(s.sent, WRITE, "sent");
+	if (!held) {
+		printf("%s: too slow: %llu of %llu pieces back, %llu senders went on\n", __func__,
+		       bss->back_server - server, pending, bss->hold_over - hold_over);
+		return new_workers(t) ? 0 : -1;
+	}
+	ASSERT_GT(pending, 0, "pieces_pending");
+	ASSERT_EQ(mptcp_mib("CopyTaken"), taken, "sender_took_none_back");
+	printf("%s: %llu pieces back %llu us after the stop of their threads\n", __func__,
+	       pending, (back_ns - stop_ns) / 1000);
+
+	/* Nobody asks the instances: they decline, and the senders do not wait for a piece. */
+	offered = bss->offered;
+	declined = bss->declined;
+	transfer(t);
+	ASSERT_EQ(bss->offered, offered, "took_nothing");
+	ASSERT_GT(bss->declined, declined, "declined");
+	ASSERT_EQ(mptcp_mib("CopyTaken"), taken, "no_wait_for_a_piece");
+	ASSERT_EQ(bss->back_other, other, "no_other_cause");
+
+	if (!new_workers(t))
+		return -1;
+	transfer(t);
+	ASSERT_GT(bss->offered, offered, "takes_pieces_again");
+	return 1;
+}
+
+/* A kernel that gives nothing back at the end of a thread is too slow at every try. */
+static void test_server(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	struct bpf_link *link;
+	int i, ret = 0;
+
+	link = bpf_program__attach(t->skel->progs.piece_back);
+	if (!ASSERT_OK_PTR(link, "attach_back"))
+		return;
+	t->skel->data->fan = SOCK_COPY_MAX;
+	for (i = 0; i < 5 && !ret; i++)
+		ret = server_once(t);
+	ASSERT_EQ(ret, 1, "threads_ended_with_pieces_pending");
+	bss->hold = false;
+	bss->idle = false;
+	t->skel->data->fan = -1;
+	bpf_link__destroy(link);
+}
+
 static char cap_log[16 * 1024];
 
 /*
@@ -666,6 +809,8 @@ void serial_test_sock_copy(void)
 		test_fault(&t);
 	if (test__start_subtest("full"))
 		test_full(&t);
+	if (test__start_subtest("server"))
+		test_server(&t);
 out:
 	if (t.buf != MAP_FAILED)
 		munmap(t.buf, TOTAL);
