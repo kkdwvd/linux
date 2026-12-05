@@ -804,6 +804,15 @@ The server.
   program end with one, and the landing pad of a body that is unwound
   drops it.
 
+The tracepoint.
+  The tracepoint ``bpf_coro_queue:bpf_coro_queue_back`` fires for each
+  object that the keeper gives back to the subsystem, before it calls
+  ``drop``. It has the name of the graph, the name of the queue and the
+  cause: ``lease``, ``close``, ``drop``, ``refused`` or ``server``. A
+  program on the tracepoint gets the queue, the instance, the link and the
+  cause. So a lease that ran out can be counted for every path in one
+  place.
+
 All functions except ``bpf_coro_instance_close()`` and
 ``bpf_coro_queue_synchronize()`` can be called from process context, from
 softirq context and with interrupts off: the lock of an instance is a raw
