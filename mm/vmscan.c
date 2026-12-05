@@ -1664,7 +1664,12 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	bool do_demote_pass;
 	struct swap_io_ctx ctx = {};
 	unsigned long nr_scanned = sc->nr_scanned;
-	struct reclaim_ext_call ext;
+	/*
+	 * Only @open is set here, also where the compiler would clear the stack:
+	 * the extension sets the rest when it opens the call, and nothing reads
+	 * it before. A list with no extension pays one store for the call.
+	 */
+	struct reclaim_ext_call ext __uninitialized;
 
 	ext.open = false;
 	folio_batch_init(&free_folios);
