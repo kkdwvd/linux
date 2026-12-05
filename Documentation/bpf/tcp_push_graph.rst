@@ -156,6 +156,15 @@ give a meaning: a CPU, or a thread.
 - The lease. A push waits one second at most. Then the kernel takes it
   back. The instance takes no push until a program asks it for a
   continuation again, and the callers push meanwhile.
+- The server: the BPF kthread whose body last found an instance empty, with
+  a ``bpf_tcp_tx_dequeue()`` that returned ``NULL``. The queue has no bind
+  that names one. When that body ends, the kernel takes back the pushes that
+  wait in the instance at once, and pushes. The instance takes no push then,
+  as after a lease. An executor that a count drives never finds its instance
+  empty, so it owes one ask that finds nothing before it parks. Nothing
+  unbinds an instance when a thread ends: without a server, only the lease
+  brings back the pushes that wait there. See "The server" in
+  Documentation/bpf/computation_graph.rst.
 - The reference. A push that waits holds the socket.
 - The order. The graph states none. An instance gives out the push that has
   waited longest, and sockets have no order among each other beyond that.

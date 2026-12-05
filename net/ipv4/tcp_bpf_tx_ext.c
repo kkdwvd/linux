@@ -77,11 +77,19 @@
  *   the push back and pushes from a kworker, and the instance takes no push until a
  *   program asks it for a continuation again: the callers push meanwhile, as they do
  *   where bpf_tcp_tx_enqueue() names no queue.
+ * - The server. The server of an instance is the BPF kthread whose body last found it
+ *   empty: its bpf_tcp_tx_dequeue() returned NULL. The queue has no bind that names one.
+ *   Where the server ends, the kernel takes back what waits there at once and pushes, and
+ *   the instance takes no push, as after a lease. See "The server" in
+ *   kernel/bpf/coro_queue.c. An executor that a count drives never finds its instance
+ *   empty, so it owes one ask that finds nothing before it parks. Nothing unbinds an
+ *   instance where a thread ends: without a server, only the lease brings back the pushes
+ *   that wait there.
  * - Taking back. The frame holds nothing but its socket. So the kernel ends a pending
  *   invocation without the program: it forgets the frame and pushes. It does so for a
- *   lease that ran out, for a continuation that an executor drops, and for every pending
- *   push when the extension is detached. A detach also waits for the continuations that
- *   executors have in their hands.
+ *   lease that ran out, for an executor that ended, for a continuation that an executor
+ *   drops, and for every pending push when the extension is detached. A detach also waits
+ *   for the continuations that executors have in their hands.
  *
  * Unwinding. Where the kernel stops push() or a continuation, a landing pad in the text of
  * the program ends the invocation with bpf_tcp_tx_push(): the caller pushes at "owed", and
@@ -220,9 +228,10 @@ void tcp_bpf_tx_ext_free(struct sock *sk)
 }
 
 /*
- * The keeper gives a push back: its lease ran out, an executor dropped its continuation,
- * or the extension is detached. The drop path of the queue hands the push back, so the
- * kernel pushes here, in a kworker, as the owner of the push would have.
+ * The keeper gives a push back: its lease ran out, the thread that served the instance
+ * ended, an executor dropped its continuation, or the extension is detached. The drop path
+ * of the queue hands the push back, so the kernel pushes here, in a kworker, as the owner of
+ * the push would have.
  */
 static void tcp_tx_ext_handback(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				enum bpf_coro_queue_cause cause)
