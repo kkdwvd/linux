@@ -131,6 +131,18 @@ static const struct bpf_computation_graph *compute_find(void *arg, const char *n
 	return NULL;
 }
 
+static const struct bpf_computation_graph *compute_next(void *arg,
+							const struct bpf_computation_graph *prev)
+{
+	/* The number of a path is its slot plus one, so it is the slot to go on from. */
+	u32 i = prev ? prev->info->path : 0;
+
+	for (; i < BPF_COMPUTE_MAX_PATHS; i++)
+		if (bpf_compute_paths[i])
+			return bpf_compute_paths[i];
+	return NULL;
+}
+
 /* Return the struct that @type points to, as an id of @btf. 0 if it is not such a pointer. */
 static u32 compute_ptr_struct(const struct btf *btf, u32 type)
 {
@@ -507,7 +519,11 @@ static int compute_resolve_entries(struct bpf_computation_graph *g,
  */
 int bpf_computation_graph_register(struct bpf_computation_graph *g)
 {
-	const struct bpf_compute_check_ops ops = { .find = compute_find, .report = compute_report };
+	const struct bpf_compute_check_ops ops = {
+		.find = compute_find,
+		.report = compute_report,
+		.next = compute_next,
+	};
 	struct bpf_computation_graph_info *info;
 	struct btf *btf;
 	u32 i, j, path;

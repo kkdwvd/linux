@@ -54,7 +54,9 @@
  *    where the kernel waits for the children. Without it nothing says when the children
  *    have to be done. A spawn names the operation of the opener inside which the kernel
  *    opens the children, and the opener holds what it lends before that operation or after
- *    it: a child starts with what it borrows.
+ *    it: a child starts with what it borrows. Nothing else opens the child path. It has no
+ *    open, and one spawn names it. So the graph of the opener says where every child comes
+ *    from, and whose join waits for it.
  *
  * 8. Order. An invocation cannot pass an ordered queue in line. At a node that suspends
  *    into an ordered queue, the only edges that a program can take are suspensions into
@@ -712,6 +714,28 @@ static void compute_check_spawn_edge(struct compute_check *c, const struct bpf_c
 			    compute_node_str(g, s->from), compute_node_str(g, s->to), s->child);
 }
 
+/* Rule 7: nothing but @s opens the path @child. */
+static void compute_check_sole_spawn(struct compute_check *c, const struct bpf_compute_spawn *s,
+				     const struct bpf_computation_graph *child)
+{
+	const struct bpf_computation_graph *g = c->g, *o = NULL;
+	const struct bpf_compute_edge *e;
+	u32 i;
+
+	for (i = 0, e = child->edges; i < child->nr_edges; i++, e++)
+		if (e->kind == BPF_COMPUTE_OPEN)
+			compute_bad(c, "the child path %s has an open kfunc, %s", s->child,
+				    e->kfunc);
+	for (i = 0; &g->spawns[i] < s; i++)
+		if (g->spawns[i].child && !strcmp(g->spawns[i].child, s->child))
+			compute_bad(c, "two spawns name the child path %s", s->child);
+	while (c->ops->next && (o = c->ops->next(c->ops->arg, o)))
+		for (i = 0; i < o->nr_spawns; i++)
+			if (!strcmp(o->spawns[i].child, s->child))
+				compute_bad(c, "path %s opens the child path %s already", o->name,
+					    s->child);
+}
+
 /* Rule 7 */
 static void compute_check_spawns(struct compute_check *c)
 {
@@ -731,6 +755,7 @@ static void compute_check_spawns(struct compute_check *c)
 			compute_bad(c, "the child path %s is not registered yet", s->child);
 			continue;
 		}
+		compute_check_sole_spawn(c, s, child);
 		for (j = 0, r = g->res; j < g->nr_res; j++, r++) {
 			if (!(s->borrows & BIT(j)))
 				continue;
