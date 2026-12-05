@@ -592,12 +592,31 @@ __u32 server_key[NR_SERVERS];
 __u32 server_ask[NR_SERVERS];
 /* The same for the many instances of the module: the thread asks each of them once. */
 __u32 server_ask_many[NR_SERVERS];
+/*
+ * The test sets this, and the thread binds its batch once, as the thread of a path that has a
+ * bind does. It stores what the bind returned, and clears this.
+ */
+__u32 server_bind[NR_SERVERS];
+int server_bound[NR_SERVERS];
+/*
+ * The test sets this for a thread that a count drives. The thread reads how many items wait in
+ * its batch, takes that many out and clears it. It does not ask once more, so it does not see
+ * the batch empty.
+ */
+__u32 server_take[NR_SERVERS];
+/* How many items the thread took by the count, and how often the batch had nothing for it. */
+__u32 server_taken[NR_SERVERS];
+__u32 server_empty[NR_SERVERS];
 __u32 server_end[NR_SERVERS];
+
+/* A thread takes at most this many items for one count. */
+#define SERVER_TAKE_MAX	4
 
 static int serve_batch(__u64 arg)
 {
 	struct bpf_testmod_item_in_batch *cont;
 	__u32 idx = arg;
+	int i, nr;
 
 	if (idx >= NR_SERVERS)
 		return -EINVAL;
@@ -625,6 +644,25 @@ static int serve_batch(__u64 arg)
 		if (server_ask_many[idx]) {
 			bpf_testmod_item_many_ask(BPF_TESTMOD_ITEM_MANY);
 			server_ask_many[idx] = 0;
+		}
+		if (server_bind[idx]) {
+			server_bound[idx] = bpf_testmod_item_batch_bind(server_key[idx]);
+			server_bind[idx] = 0;
+		}
+		if (server_take[idx]) {
+			nr = bpf_testmod_item_waiting(BPF_TESTMOD_ITEM_BATCH, server_key[idx]);
+			for (i = 0; i < nr && i < SERVER_TAKE_MAX; i++) {
+				cont = bpf_testmod_item_batch_next(server_key[idx]);
+				if (!cont) {
+					server_empty[idx]++;
+					break;
+				}
+				bpf_rcu_read_lock();
+				coro_resume(cont);
+				bpf_rcu_read_unlock();
+				server_taken[idx]++;
+			}
+			server_take[idx] = 0;
 		}
 		bpf_task_park(SERVER_PARK_NS, 0);
 	}
@@ -767,6 +805,13 @@ SEC("syscall")
 int queue_look(void *ctx)
 {
 	return bpf_testmod_item_look(queue, key);
+}
+
+/* Bind the batch of @key to the caller, which is a task of the test and no BPF kthread. */
+SEC("syscall")
+int bind_batch(void *ctx)
+{
+	return bpf_testmod_item_batch_bind(key);
 }
 
 /*

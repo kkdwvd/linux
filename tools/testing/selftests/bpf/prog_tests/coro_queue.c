@@ -919,12 +919,51 @@ static bool server_asks(struct coro_queue *skel, __u32 idx)
 	return !skel->bss->server_ask[idx];
 }
 
+/*
+ * Have the thread @idx bind its batch, as the thread of a path that has a bind does. Returns
+ * what the bind returned: 0 if the thread is the server of the batch now.
+ */
+static int server_binds(struct coro_queue *skel, __u32 idx)
+{
+	int i;
+
+	skel->bss->server_bind[idx] = 1;
+	for (i = 0; i < 5000 && skel->bss->server_bind[idx]; i++)
+		usleep(1000);
+	return skel->bss->server_bind[idx] ? -ETIME : skel->bss->server_bound[idx];
+}
+
+/*
+ * Have the thread @idx take out of its batch what a count says: as many items as wait there.
+ * It resumes them, and does not ask the batch once more. Returns how many it took.
+ */
+static int server_takes(struct coro_queue *skel, __u32 idx)
+{
+	int i;
+
+	skel->bss->server_taken[idx] = 0;
+	skel->bss->server_take[idx] = 1;
+	for (i = 0; i < 5000 && skel->bss->server_take[idx]; i++)
+		usleep(1000);
+	return skel->bss->server_take[idx] ? -ETIME : skel->bss->server_taken[idx];
+}
+
+/* Bind the batch of @key to the test, which is no BPF kthread. Returns what the bind returned. */
+static int bind_batch(struct coro_queue *skel, __u32 key)
+{
+	skel->bss->key = key;
+	return run(skel->progs.bind_batch);
+}
+
 /* Start the thread @idx for the batch of @key. It has not asked the batch yet. */
 static bool create_server(struct coro_queue *skel, __u32 idx, __u32 key)
 {
 	skel->bss->server_key[idx] = key;
 	skel->bss->server_end[idx] = 0;
 	skel->bss->server_ask[idx] = 0;
+	skel->bss->server_bind[idx] = 0;
+	skel->bss->server_take[idx] = 0;
+	skel->bss->server_empty[idx] = 0;
 	return ASSERT_OK(run_server(skel->progs.start_server, idx), "start_server");
 }
 
@@ -1154,6 +1193,132 @@ out:
 		ASSERT_EQ(stop_server(skel, 1), SERVER_RET, "stop_server second");
 	}
 	take(skel, skel->progs.take_batch, 0);
+	take(skel, skel->progs.take_batch, 0);
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
+/*
+ * A path that has a bind names the server. The thread that binds a batch serves it, though a
+ * count drives the thread: it takes exactly as many items out as wait, and never finds the
+ * batch empty. When its body ends, what waits comes back at once, with the cause of the
+ * server and not at the lease, and the batch is stalled.
+ *
+ * The bind of the next thread ends the stall, as a program that asks does. That thread takes
+ * the place of the server that ended, and its end gives back what waits too.
+ */
+static void test_server_named(struct coro_queue *skel)
+{
+	bool first = false, second = false;
+	__u64 start;
+
+	/* Two items wait. The thread binds the batch, and takes what the count says: both. */
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 0), "run_item") ||
+	    !ASSERT_OK(run_item(skel, WAY_BATCH, 1), "run_item second"))
+		goto out;
+	first = create_server(skel, 0, 0);
+	if (!first || !ASSERT_OK(server_binds(skel, 0), "server_binds") ||
+	    !ASSERT_EQ(server_takes(skel, 0), 2, "server_takes"))
+		goto out;
+	ASSERT_EQ(item_result(skel, 0), DONE, "result taken");
+	ASSERT_EQ(item_result(skel, 1), DONE, "result taken second");
+	/* Nothing waits, and the count says so: the thread does not ask. */
+	ASSERT_EQ(server_takes(skel, 0), 0, "server_takes nothing");
+	/* Two more wait when its body ends. */
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 2), "run_item for the server") ||
+	    !ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 3), "run_item hosted for the server"))
+		goto out;
+	start = now_ms();
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(wait_result(skel, 2), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER, "result");
+	ASSERT_EQ(wait_result(skel, 3), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER, "result hosted");
+	ASSERT_LT(now_ms() - start, ITEM_LOAN_MS, "before the lease ran out");
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	first = false;
+	ASSERT_EQ(skel->bss->server_empty[0], 0, "never found the batch empty");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 1, "stalled");
+
+	/* The next thread binds the batch. The stall is over, and the thread is the server. */
+	second = create_server(skel, 1, 0);
+	if (!second || !ASSERT_OK(server_binds(skel, 1), "server_binds next"))
+		goto out;
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled after the bind");
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 4), "run_item next") ||
+	    !ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 5), "run_item next hosted"))
+		goto out;
+	ASSERT_EQ(server_takes(skel, 1), 2, "server_takes next");
+	ASSERT_EQ(item_result(skel, 4), DONE, "result taken next");
+	ASSERT_EQ(item_result(skel, 5), DONE, "result taken next hosted");
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 6), "run_item for the next server"))
+		goto out;
+	skel->bss->server_end[1] = END_RETURN;
+	ASSERT_EQ(wait_result(skel, 6), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER,
+		  "result of the next server");
+	ASSERT_EQ(skel->bss->server_empty[1], 0, "next never found the batch empty");
+out:
+	if (first) {
+		skel->bss->server_end[0] = END_RETURN;
+		ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server first");
+	}
+	if (second) {
+		skel->bss->server_end[1] = END_RETURN;
+		ASSERT_EQ(stop_server(skel, 1), SERVER_RET, "stop_server second");
+	}
+	take(skel, skel->progs.take_batch, 0);
+	take(skel, skel->progs.take_batch, 0);
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
+/*
+ * What a bind does for a caller that cannot be the server. A task that is not a BPF kthread
+ * gets an error, like this test: the server stays what it was, and a stall ends all the same.
+ * A closed batch gets no server, from no caller. The close forgets the server, and the thread
+ * binds again when the batch is open.
+ */
+static void test_server_not_named(struct coro_queue *skel)
+{
+	bool server;
+
+	/* A thread binds the batch and ends. Nothing waits, and the batch is stalled. */
+	if (!create_server(skel, 0, 0))
+		return;
+	ASSERT_OK(server_binds(skel, 0), "server_binds");
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 1, "stalled");
+	/* The test binds the batch. It is refused, and the stall is over. */
+	ASSERT_EQ(bind_batch(skel, 0), -EINVAL, "bind_batch");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled after the bind");
+	/* The module has batches for the keys 0 and 1. */
+	ASSERT_EQ(bind_batch(skel, 2), -ERANGE, "bind_batch no key");
+
+	/* The next thread binds it, and the test does once more. The thread is still the server. */
+	server = create_server(skel, 1, 0);
+	if (!server || !ASSERT_OK(server_binds(skel, 1), "server_binds next"))
+		goto out;
+	ASSERT_EQ(bind_batch(skel, 0), -EINVAL, "bind_batch with a server");
+	ASSERT_OK(server_binds(skel, 1), "server_binds twice");
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 0), "run_item"))
+		goto out;
+
+	/* The queues close. The item comes back, and nobody can bind the batch. */
+	close_queues(skel);
+	ASSERT_EQ(item_result(skel, 0), HANDED_BACK | BPF_TESTMOD_ITEM_CLOSE, "result closed");
+	ASSERT_EQ(server_binds(skel, 1), -ESHUTDOWN, "server_binds closed");
+	ASSERT_EQ(bind_batch(skel, 0), -ESHUTDOWN, "bind_batch closed");
+	run(skel->progs.open_queues);
+
+	/* The thread binds the open batch again, and what waits at its end comes back. */
+	ASSERT_OK(server_binds(skel, 1), "server_binds open");
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 1), "run_item open"))
+		goto out;
+	skel->bss->server_end[1] = END_RETURN;
+	ASSERT_EQ(wait_result(skel, 1), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER, "result open");
+out:
+	run(skel->progs.open_queues);
+	if (server) {
+		skel->bss->server_end[1] = END_RETURN;
+		ASSERT_EQ(stop_server(skel, 1), SERVER_RET, "stop_server next");
+	}
 	take(skel, skel->progs.take_batch, 0);
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
@@ -1495,6 +1660,10 @@ void test_coro_queue(void)
 		test_server_other(skel);
 	if (test__start_subtest("server_busy"))
 		test_server_busy(skel);
+	if (test__start_subtest("server_named"))
+		test_server_named(skel);
+	if (test__start_subtest("server_not_named"))
+		test_server_not_named(skel);
 	if (test__start_subtest("server_close"))
 		test_server_close(skel);
 	if (test__start_subtest("close_many"))
