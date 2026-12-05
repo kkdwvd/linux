@@ -668,14 +668,17 @@ static void reclaim_ext_give_back(struct reclaim_ext_slot *slot)
 
 /*
  * The keeper gives a folio back that waited in the queue "exec": its 20 ms are over, or the
- * extension is going away. No code of the extension has run for it since it went in, so the
- * scan finds it as it gave it. The scan runs the destroy function of the frame at its join,
- * and its own path takes the folio. This is in the work of the instance, in a kernel thread.
+ * BPF kthread that served the key has ended, see BPF_CORO_QUEUE_SERVER. The key is stalled
+ * either way until an executor asks again, and the folio counts as expired either way: the
+ * extension has one count for the folios that nobody came for. No code of the extension has
+ * run for the folio since it went in, so the scan finds it as it gave it. The scan runs the
+ * destroy function of the frame at its join, and its own path takes the folio. This is in
+ * the work of the instance, in a kernel thread.
  */
 static void reclaim_ext_exec_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				     enum bpf_coro_queue_cause cause)
 {
-	if (cause == BPF_CORO_QUEUE_LEASE)
+	if (cause == BPF_CORO_QUEUE_LEASE || cause == BPF_CORO_QUEUE_SERVER)
 		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_EXPIRED]);
 	reclaim_ext_give_back(container_of(link, struct reclaim_ext_slot, link));
 }
@@ -831,15 +834,17 @@ static void reclaim_ext_request_free(struct reclaim_ext_request *req)
 }
 
 /*
- * The keeper gives a request back: it waited in the queue "scan" for 100 ms or when the
- * extension went away, or a worker dropped its handle. It is handed back.
+ * The keeper gives a request back: it waited in the queue "scan" for 100 ms, when the BPF
+ * kthread that served its key ended or when the extension went away, or a worker dropped
+ * its handle. It is handed back.
  *
  * The pages of the request are still to reclaim, and for a request of the kernel the task
  * that was over memory.high has gone on. So the kernel's own asynchronous path takes over:
  * the work of the memcg that reclaims for memory.high where a charge cannot. It does
  * nothing for a memcg that is not over memory.high, which a request of a program may be
- * for. After a lease the key is stalled, so the next requests of the kernel are declined
- * and their tasks reclaim in line, until a worker asks again.
+ * for. After a lease, and after the end of the thread that served it, the key is stalled,
+ * so the next requests of the kernel are declined and their tasks reclaim in line, until a
+ * worker asks again. The request counts as expired in both cases.
  *
  * For a handle that a worker dropped, the destroy function of the frame runs here: this is
  * the work of the keeper, in a kernel thread and outside any program, and
@@ -858,7 +863,7 @@ static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_
 	struct reclaim_ext_request *req = container_of(link, struct reclaim_ext_request, link);
 
 	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK]);
-	if (cause == BPF_CORO_QUEUE_LEASE)
+	if (cause == BPF_CORO_QUEUE_LEASE || cause == BPF_CORO_QUEUE_SERVER)
 		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_EXPIRED]);
 #ifdef CONFIG_MEMCG
 	schedule_work(&req->scan.memcg->high_work);

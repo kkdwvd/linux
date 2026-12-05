@@ -144,13 +144,20 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_DROPPED,	/* and those that came back through bpf_reclaim_drop() */
 	/* Folios that a scan took back at its join, because no executor had taken them out. */
 	BPF_RECLAIM_STAT_TAKEN_BACK,
-	/* Folios that the keeper gave back to their scan: they had waited for 20 ms. */
+	/*
+	 * Folios that the keeper gave back to their scan while they waited: after 20 ms, or
+	 * when the BPF kthread that served their key ended. The key takes no folio then, until
+	 * an executor asks it again.
+	 */
 	BPF_RECLAIM_STAT_EXPIRED,
 	/* Requests that the kernel made at memory.high and that scan() took. */
 	BPF_RECLAIM_STAT_REQUESTS,
 	/* Requests that became part of one that waited for their memcg. */
 	BPF_RECLAIM_STAT_REQUESTS_FOLDED,
-	/* Requests that were handed back: by scan(), by a worker, after 100 ms, at the detach. */
+	/*
+	 * Requests that were handed back: by scan(), by a worker, by the keeper while they
+	 * waited, at the detach.
+	 */
 	BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK,
 	/*
 	 * Frames whose destroy function the kernel ran, because it took the folio back: those
@@ -159,7 +166,11 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_DESTROYED,
 	/* Requests whose destroy function the kernel ran: a worker dropped their handle. */
 	BPF_RECLAIM_STAT_REQUESTS_DESTROYED,
-	/* Requests that the keeper took back: they had waited for 100 ms. */
+	/*
+	 * Requests that the keeper took back while they waited: after 100 ms, or when the BPF
+	 * kthread that served their key ended. The key takes no request then, until a worker
+	 * asks it again.
+	 */
 	BPF_RECLAIM_STAT_REQUESTS_EXPIRED,
 	/*
 	 * The lists that the scans of requests took off an LRU, and those of them at whose
