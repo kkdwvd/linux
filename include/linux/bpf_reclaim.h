@@ -165,7 +165,8 @@ enum bpf_reclaim_stat {
  * struct bpf_reclaim_scan - a request to reclaim from a memcg
  * @memcg: the memcg, which the request holds
  * @nr_to_reclaim: the pages to reclaim. A request that waits in the queue "scan" gets the
- *	pages of the next requests for its memcg added.
+ *	pages of the next requests for its memcg added. A request that became part of one
+ *	that waits has 0 here.
  * @nr_reclaimed: the pages that the scans of the request reclaimed
  * @swappiness: the swappiness of the scan, as for bpf_proactive_reclaim(). -1 is that of
  *	the memcg.

@@ -115,8 +115,8 @@
  *	  request to "scanned". It sleeps. It declines in a task that is reclaiming.
  *	- bpf_reclaim_scan_enqueue() suspends the frame of the request into the queue
  *	  "scan" of a key. A worker takes the continuation out and calls it at
- *	  "requested", where it runs the scan. It declines for a key out of range, and
- *	  while no extension is attached.
+ *	  "requested", where it runs the scan. It declines for a request that became part
+ *	  of one that waits, for a key out of range, and while no extension is attached.
  *	- bpf_reclaim_scan_done() ends the request. A request of the kernel that ends here
  *	  is handed back: the task reclaims as it does without a policy.
  *
@@ -136,6 +136,9 @@
  * which is bound to the program of the request: it takes continuations out with
  * bpf_reclaim_scan_dequeue() and calls them. The queue folds: one request waits for a memcg
  * in a key, and the next request for that memcg becomes part of it, with its pages added.
+ * A request of the kernel folds before scan() is entered. A request that a program has
+ * folds in bpf_reclaim_scan_enqueue(), which declines: the program still has the request,
+ * which asks for nothing any more, and ends it.
  * A request holds nothing, so it waits for as long as it takes. A request that a worker
  * drops with bpf_reclaim_scan_drop(), and one that waits when the extension goes away, are
  * handed back: the kernel frees them, and its own enforcement of memory.high holds for the

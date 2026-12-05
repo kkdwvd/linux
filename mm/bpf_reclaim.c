@@ -846,9 +846,10 @@ static bool reclaim_ext_request_folds(struct mem_cgroup *memcg, int key, unsigne
  * queue "scan", this one becomes part of it. Otherwise the kernel enters scan() of the
  * extension with a new request, in this task. It may sleep.
  *
- * Returns true if the extension took the request: it waits for a worker, or scan() ran it.
- * Returns false if it is handed back: no extension is attached, it has no scan(), or
- * scan() ended the request without a scan. The task reclaims as without a policy then.
+ * Returns true if the extension took the request: it waits for a worker, it became part of
+ * one that waits, or scan() ran it. Returns false if it is handed back: no extension is
+ * attached, it has no scan(), or scan() ended the request without a scan. The task reclaims
+ * as without a policy then.
  */
 bool reclaim_ext_request(struct mem_cgroup *memcg, unsigned long nr_pages)
 {
@@ -1335,6 +1336,9 @@ __bpf_kfunc struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memc
  * extension that is attached, in this task. The request counts what its scan does, see
  * @stat of struct bpf_reclaim_scan. The request is at "scanned" afterwards.
  *
+ * A request that has no pages left to reclaim runs no scan: one that became part of another
+ * in bpf_reclaim_scan_enqueue(), or one whose scans have reclaimed what it asked for.
+ *
  * Returns true if the scan ran. Returns false in a task that is reclaiming already, where
  * a scan cannot start. The request is at "requested" as before then.
  */
@@ -1387,14 +1391,15 @@ __bpf_kfunc void *bpf_coro_frame_alloc_scan(u64 size__k, struct bpf_reclaim_scan
  * the request. The kernel does not wake anyone: the code wakes its worker.
  *
  * One request waits for a memcg in a key. If one waits already, this one becomes part of
- * it: the kernel adds the pages of this one to the one that waits and ends this one, and
- * the continuation of this one never runs. While a request waits, the next requests of the
- * kernel for its memcg become part of it in the same way, before scan() is entered.
+ * it: the kernel adds the pages of this one to the one that waits, and the call declines.
+ * This request has no pages left to reclaim then, which @nr_to_reclaim says, and the code
+ * ends it. While a request waits, the next requests of the kernel for its memcg become part
+ * of it in the same way, before scan() is entered.
  *
- * Returns true if the frame waits, or if the request became part of another. Returns false
- * if @frame__coro_offer is not the frame of @scan, if @key is out of range, or if no
- * extension is attached or it is going away: the queue is that of the extension. The
- * request is at "requested" as before then, and the code goes on with it.
+ * Returns true if the frame waits. Returns false if the request became part of another, if
+ * @frame__coro_offer is not the frame of @scan, if @key is out of range, or if no extension
+ * is attached or it is going away: the queue is that of the extension. The request is at
+ * "requested" as before then, and the code goes on with it.
  */
 __bpf_kfunc bool bpf_reclaim_scan_enqueue(void *frame__coro_offer, struct bpf_reclaim_scan *scan,
 					  u32 key, struct bpf_prog_aux *aux)
@@ -1435,14 +1440,16 @@ __bpf_kfunc bool bpf_reclaim_scan_enqueue(void *frame__coro_offer, struct bpf_re
 		return false;
 	}
 	if (folded) {
-		/* The frame is in the request and holds nothing else, so this ends both. */
+		/* The request that waits has the pages. The code still has this one, and ends it. */
 		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_FOLDED]);
-		reclaim_ext_request_free(req);
+		scan->nr_to_reclaim = 0;
+		req->entry = entry;
+		if (entry)
+			entry->folded = true;
+		return false;
 	}
-	if (entry) {
-		entry->queued = !folded;
-		entry->folded = folded;
-	}
+	if (entry)
+		entry->queued = true;
 	return true;
 }
 
