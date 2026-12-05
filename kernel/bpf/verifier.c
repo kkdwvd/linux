@@ -1846,6 +1846,21 @@ static void mark_compute_prog(struct bpf_verifier_env *env, const char *why)
 }
 
 /*
+ * The program takes part in @path by itself: it is an entry or a server of the path, or it
+ * calls a kfunc of it. Count it once for the static key of the path, until it is freed, see
+ * bpf_compute_prog_get().
+ */
+static void count_compute_prog(struct bpf_verifier_env *env, u8 path)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+
+	if (aux->compute_paths & BIT(path - 1))
+		return;
+	aux->compute_paths |= BIT(path - 1);
+	bpf_compute_prog_get(path);
+}
+
+/*
  * Return the context of the code of @st, as a set of BPF_COMPUTE_CTX_*. The first frame has
  * the context that the code starts in. Nothing in a graph adds to it. Inside a region of
  * bpf_local_bh_disable() the code also has BPF_COMPUTE_CTX_BH_OFF, so an edge or a queue that
@@ -18978,6 +18993,7 @@ static int compute_enter(struct bpf_verifier_env *env, struct bpf_verifier_state
 		return 0;
 	}
 	mark_compute_prog(env, "is an entry of a path");
+	count_compute_prog(env, path);
 	err = check_compute_capability(env, path, "is an entry of");
 	if (err)
 		return err;
@@ -20449,6 +20465,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	compute_path = cc.g ? cc.path : bpf_compute_of_listed_kfunc(meta.btf, meta.func_id);
 	if (compute_path) {
 		mark_compute_prog(env, "calls a kfunc of a path");
+		count_compute_prog(env, compute_path);
 		err = check_compute_capability(env, compute_path, "calls a kfunc of");
 		if (err)
 			return err;

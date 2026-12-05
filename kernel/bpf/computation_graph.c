@@ -27,6 +27,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/string_choices.h>
 
 /* A type or a function, named by the BTF that defines it: vmlinux or a module. */
 struct compute_id {
@@ -67,6 +68,14 @@ struct bpf_computation_graph_info {
 
 static DECLARE_RWSEM(bpf_compute_sem);
 static struct bpf_computation_graph *bpf_compute_paths[BPF_COMPUTE_MAX_PATHS];
+/*
+ * For each path: the loaded programs that take part in it, see bpf_compute_prog_get(). The
+ * key of the path is on while there is one. A program that is being freed can outlive the
+ * path: a struct_ops program gives up the module of its struct_ops before the work that
+ * frees it runs. The number of the path is not given to another path before such a program
+ * is gone, so that it is never counted for a path that it is not of.
+ */
+static u32 bpf_compute_progs[BPF_COMPUTE_MAX_PATHS];
 static DEFINE_HASHTABLE(bpf_compute_kfuncs, 8);
 /* The number of queues with a handle. Most programs never touch a handle, so 0 is a fast path. */
 static u32 bpf_compute_nr_handles;
@@ -520,7 +529,8 @@ int bpf_computation_graph_register(struct bpf_computation_graph *g)
 	info->btf = btf;
 
 	down_write(&bpf_compute_sem);
-	for (path = 0; path < BPF_COMPUTE_MAX_PATHS && bpf_compute_paths[path]; path++)
+	for (path = 0; path < BPF_COMPUTE_MAX_PATHS &&
+	     (bpf_compute_paths[path] || bpf_compute_progs[path]); path++)
 		;
 	err = -ENOSPC;
 	if (path == BPF_COMPUTE_MAX_PATHS)
@@ -591,6 +601,12 @@ void bpf_computation_graph_unregister(struct bpf_computation_graph *g)
 		hash_del(&info->listed[i].node);
 	for (i = 0; i < g->nr_queues; i++)
 		bpf_compute_nr_handles -= !!g->queues[i].handle;
+	/*
+	 * The key is off again, and it may go away with the owner. A program of the path that
+	 * is not freed yet keeps the number of the path, and no longer counts for the key.
+	 */
+	for (i = 0; g->key && i < bpf_compute_progs[info->path - 1]; i++)
+		static_branch_dec(g->key);
 	bpf_compute_paths[info->path - 1] = NULL;
 	g->info = NULL;
 	up_write(&bpf_compute_sem);
@@ -676,6 +692,34 @@ u8 bpf_compute_of_listed_kfunc(const struct btf *btf, u32 kfunc)
 		path = k->path;
 	up_read(&bpf_compute_sem);
 	return path;
+}
+
+void bpf_compute_prog_get(u8 path)
+{
+	const struct bpf_computation_graph *g;
+
+	down_write(&bpf_compute_sem);
+	g = bpf_compute_paths[path - 1];
+	bpf_compute_progs[path - 1]++;
+	if (g && g->key)
+		static_branch_inc(g->key);
+	up_write(&bpf_compute_sem);
+}
+
+void bpf_compute_progs_put(u32 paths)
+{
+	const struct bpf_computation_graph *g;
+	u32 i;
+
+	down_write(&bpf_compute_sem);
+	for (; paths; paths &= ~BIT(i)) {
+		i = __ffs(paths);
+		g = bpf_compute_paths[i];
+		bpf_compute_progs[i]--;
+		if (g && g->key)
+			static_branch_dec(g->key);
+	}
+	up_write(&bpf_compute_sem);
 }
 
 static const struct bpf_compute_edge *compute_edge(u8 path, const struct btf *btf, u32 kfunc,
@@ -919,6 +963,9 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 	seq_printf(m, "path %u %s of struct %s", g->info->path, g->name, g->obj);
 	if (g->capability)
 		seq_printf(m, " capability=%u", g->capability);
+	seq_printf(m, " progs=%u", bpf_compute_progs[g->info->path - 1]);
+	if (g->key)
+		seq_printf(m, " key=%s", str_on_off(static_key_enabled(g->key)));
 	seq_puts(m, "\n");
 	for (i = 0, r = g->res; i < g->nr_res; i++, r++) {
 		seq_printf(m, "  resource %s%s ctx=%s keep=", r->name, r->borrowed ? " borrowed" : "",

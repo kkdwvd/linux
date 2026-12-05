@@ -52,10 +52,14 @@
 #include <linux/types.h>
 #include <uapi/linux/bpf.h>
 #include <uapi/linux/capability.h>
+#ifdef __KERNEL__
+#include <linux/jump_label.h>
+#endif
 
 struct btf;
 struct module;
 struct bpf_computation_graph_info;
+struct static_key_false;
 
 #define BPF_COMPUTE_MAX_RES	16
 #define BPF_COMPUTE_MAX_NODES	32
@@ -456,6 +460,9 @@ struct bpf_compute_spawn {
  *	program that calls an edge. The graph says nothing else about such a kfunc: a program
  *	calls it at any node, and the kfunc states what it needs of its caller with its
  *	flags, like a kfunc of no path.
+ * @key: the static key of the path, set with BPF_COMPUTE_KEY(), or NULL. The key is on
+ *	while a program that takes part in the path is loaded, so the subsystem tests it in
+ *	front of the hooks of the path, see DEFINE_BPF_COMPUTE_KEY().
  */
 struct bpf_computation_graph {
 	const char *name;
@@ -478,6 +485,7 @@ struct bpf_computation_graph {
 	u8 nr_kfuncs;
 	struct bpf_computation_graph_info *info;
 	const char * const *kfuncs;
+	struct static_key_false *key;
 };
 
 /*
@@ -640,6 +648,43 @@ struct bpf_computation_graph {
 #define BPF_COMPUTE_SPAWNS(_array)	__BPF_COMPUTE_TABLE(spawns, _array, BPF_COMPUTE_MAX_SPAWNS)
 #define BPF_COMPUTE_KFUNCS(_array)	__BPF_COMPUTE_TABLE(kfuncs, _array, BPF_COMPUTE_MAX_KFUNCS)
 
+/*
+ * The static key of a path. A path that no program takes part in should cost nothing, so the
+ * subsystem tests the key in front of the hooks of the path:
+ *
+ *	if (bpf_compute_path_active(foo))
+ *		foo_serve(...);
+ *
+ * The key of the path "foo" is bpf_compute_foo_key, a struct static_key_false. The subsystem
+ * defines it once with DEFINE_BPF_COMPUTE_KEY(foo), beside the graph or where the hooks are,
+ * and declares it for its other files with DECLARE_BPF_COMPUTE_KEY(foo). The graph names it
+ * with BPF_COMPUTE_KEY(foo), and the key is then the core's to switch.
+ *
+ * The core counts the loaded programs that take part in the path by themselves: an entry or
+ * a server, and a program that calls a kfunc that is an edge or that the graph lists. The
+ * key is on while there is one. A program counts from the moment the verifier sees that it
+ * takes part until it is freed, also if its load fails. A program that is bound to such a
+ * program, and an extension of one, hold that program, so they are not counted.
+ *
+ * A module defines the key of its graph like its other data. If built-in code tests the key
+ * of a graph that a module owns, the built-in code defines the key and exports it. When the
+ * graph is unregistered, the key is off again, and a program that is not freed yet no longer
+ * counts.
+ *
+ * The build host has no static keys. There the macros define nothing and the graph has no
+ * key, so a header of a graph can use them.
+ */
+#ifdef __KERNEL__
+#define DEFINE_BPF_COMPUTE_KEY(_path)	DEFINE_STATIC_KEY_FALSE(bpf_compute_##_path##_key)
+#define DECLARE_BPF_COMPUTE_KEY(_path)	DECLARE_STATIC_KEY_FALSE(bpf_compute_##_path##_key)
+#define BPF_COMPUTE_KEY(_path)		.key = &bpf_compute_##_path##_key
+#define bpf_compute_path_active(_path)	static_branch_unlikely(&bpf_compute_##_path##_key)
+#else
+#define DEFINE_BPF_COMPUTE_KEY(_path)	struct static_key_false
+#define DECLARE_BPF_COMPUTE_KEY(_path)	struct static_key_false
+#define BPF_COMPUTE_KEY(_path)		.key = NULL
+#endif
+
 /**
  * struct bpf_compute_derived - data derived from a graph
  * @held: the resources an invocation holds at each node, one bit per resource
@@ -753,6 +798,13 @@ const struct bpf_compute_derived *bpf_compute_derived(u8 path);
 u8 bpf_compute_of_kfunc(const struct btf *btf, u32 kfunc, u8 *kind);
 /* Return the path that lists @kfunc as one that takes no invocation, see @kfuncs. 0 if none. */
 u8 bpf_compute_of_listed_kfunc(const struct btf *btf, u32 kfunc);
+/*
+ * Count a program that takes part in @path for the key of the path, see
+ * DEFINE_BPF_COMPUTE_KEY(). bpf_compute_progs_put() gives up the paths of a program that is
+ * freed, one bit each: bit n - 1 for path n. Both may sleep.
+ */
+void bpf_compute_prog_get(u8 path);
+void bpf_compute_progs_put(u32 paths);
 /* Return the edge of @kfunc from @node, or NULL if the kfunc has no edge from there. */
 const struct bpf_compute_edge *bpf_compute_step(u8 path, const struct btf *btf, u32 kfunc,
 						u8 node);

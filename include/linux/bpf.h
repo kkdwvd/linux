@@ -2130,6 +2130,12 @@ struct bpf_prog_aux {
 	 * it: it is last, so that no other field moves for it.
 	 */
 	u64 compute_caps;
+	/*
+	 * The paths that it takes part in by itself, one bit each: bit n - 1 for path n. Each
+	 * counts the program for its static key until the program is freed, see
+	 * bpf_compute_prog_get().
+	 */
+	u32 compute_paths;
 };
 
 struct bpf_prog {
