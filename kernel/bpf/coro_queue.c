@@ -61,12 +61,19 @@
  * A loader thread that runs a syscall program can stop asking and live on, and nothing tells
  * the keeper. The lease covers it.
  *
- * A thread finds its instances in one table of all instances that have had a server. It walks
- * the table in a read section of RCU and takes the lock of an instance only if it serves it.
- * An instance gets its entry when its first server asks, and keeps it while servers come and
- * go, so a change of server is a store under the lock of the instance. A shut takes the
- * entry out and asks for a grace period before the instance is freed, see
- * bpf_coro_instance_shut(), so the walk never finds an instance that was freed.
+ * A thread finds its instances in one table of all instances that have a server. It walks the
+ * table in a read section of RCU, reads the server of each instance, and takes the lock of an
+ * instance only if it serves it. An instance gets its entry when a BPF kthread asks and the
+ * instance has no server, and keeps it while one server follows another, so a change of server
+ * is a store under the lock of the instance.
+ *
+ * The walk reads instances of other threads, so an instance must not be freed while a walk
+ * can have its entry: for a grace period from where the entry left the table. The entry
+ * leaves it where the server ends, or where the instance is shut with a server. In the first
+ * case the entry stays with the instance and has the state of RCU from that moment. A shut
+ * reads it, and asks for a wait only if no grace period has passed since, see
+ * bpf_coro_instance_shut(). So an instance whose server ended long ago is freed with no wait
+ * for its server.
  *
  * The entry is memory of its own. An instance is part of hot objects of the kernel, like a
  * NAPI, and the server costs it no byte: the pointer is in a hole. If there is no memory for
@@ -105,23 +112,40 @@ enum {
 #define CORO_QUEUE_CTX	(BPF_COMPUTE_CTX_TASK | BPF_COMPUTE_CTX_BH_OFF | BPF_COMPUTE_CTX_NET)
 
 /*
- * @server of an instance whose server has ended. The instance still has its entry in
- * coro_served. NULL is an instance that has had no server since its last close, and no entry.
- */
-#define CORO_NO_SERVER	((struct task_struct *)1)
-
-/*
- * The instances that have had a server since their last close, see "The server" above. The
- * lock is for the writers. It nests inside the lock of an instance.
+ * The instances that have a server, see "The server" above. The lock is for the writers. It
+ * nests inside the lock of an instance.
+ *
+ * @gp is the state of RCU where the entry left the table. A thread that ends can have the
+ * entry, and read the instance through it, until a grace period has passed since.
  */
 struct coro_served {
 	struct hlist_node node;
 	struct bpf_coro_instance *inst;
+	unsigned long gp;
 	struct rcu_head rcu;
 };
 
 static DEFINE_HASHTABLE(coro_served, 10);
 static DEFINE_RAW_SPINLOCK(coro_served_lock);
+
+/*
+ * @server of an instance whose server has ended is the entry of the instance with this bit
+ * set. The entry is out of the table. NULL is an instance with no entry: it has had no
+ * server since its last close.
+ */
+#define CORO_SERVER_ENDED	1UL
+
+static struct coro_served *coro_served_ended(const struct bpf_coro_instance *inst)
+{
+	unsigned long server = (unsigned long)inst->server;
+
+	return server & CORO_SERVER_ENDED ? (void *)(server & ~CORO_SERVER_ENDED) : NULL;
+}
+
+static void coro_served_free(struct rcu_head *rcu)
+{
+	kfree_nolock(container_of(rcu, struct coro_served, rcu));
+}
 
 static struct workqueue_struct *coro_queue_wq(const struct bpf_coro_queue *q)
 {
@@ -406,11 +430,6 @@ void bpf_coro_instance_open(struct bpf_coro_instance *inst)
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_open);
 
-static void coro_served_free(struct rcu_head *rcu)
-{
-	kfree_nolock(container_of(rcu, struct coro_served, rcu));
-}
-
 /**
  * bpf_coro_instance_shut - close an instance, but for the wait for a grace period
  * @inst: the instance
@@ -438,8 +457,8 @@ static void coro_served_free(struct rcu_head *rcu)
  *   instance. That can be if a program has taken a continuation out of the instance since
  *   the last close.
  * - A BPF kthread whose body ends looks at the instances that have a server, to find its
- *   own. It may have found this one. That can be if a BPF kthread has served the instance
- *   since the last close.
+ *   own. It may have found this one. That can be if the instance has a server, or had one
+ *   that ended less than a grace period ago.
  *
  * Returns false if neither can be. The subsystem can free the instance then, if no kfunc
  * can call bpf_coro_queue_enqueue() on it any more. If a kfunc still can, the subsystem
@@ -463,14 +482,19 @@ bool bpf_coro_instance_shut(struct bpf_coro_instance *inst)
 	inst->closed = true;
 	/* A closed instance has no server: the subsystem may free it while the thread lives. */
 	if (inst->server) {
-		raw_spin_lock(&coro_served_lock);
-		hash_for_each_possible(coro_served, served, node, (unsigned long)inst) {
-			if (served->inst == inst)
-				break;
+		served = coro_served_ended(inst);
+		if (!served) {
+			raw_spin_lock(&coro_served_lock);
+			hash_for_each_possible(coro_served, served, node, (unsigned long)inst) {
+				if (served->inst == inst)
+					break;
+			}
+			if (!WARN_ON_ONCE(!served)) {
+				hash_del_rcu(&served->node);
+				served->gp = get_state_synchronize_rcu();
+			}
+			raw_spin_unlock(&coro_served_lock);
 		}
-		if (!WARN_ON_ONCE(!served))
-			hash_del_rcu(&served->node);
-		raw_spin_unlock(&coro_served_lock);
 		WRITE_ONCE(inst->server, NULL);
 	}
 	for (level = 0; level < q->nr_levels; level++) {
@@ -495,9 +519,16 @@ bool bpf_coro_instance_shut(struct bpf_coro_instance *inst)
 	handed = inst->handed;
 	inst->handed = false;
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
-	/* A thread that ends may still have the entry. It is gone a grace period from here. */
-	if (served)
+	/*
+	 * A thread that ends may have the entry until a grace period has passed since the entry
+	 * left the table. That was at the end of the server, or above.
+	 */
+	if (served && poll_state_synchronize_rcu(served->gp)) {
+		kfree_nolock(served);
+		served = NULL;
+	} else if (served) {
 		call_rcu(&served->rcu, coro_served_free);
+	}
 	return handed || served;
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_shut);
@@ -753,12 +784,12 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue_hosted);
  */
 static void coro_instance_serve(struct bpf_coro_instance *inst)
 {
-	struct coro_served *served;
+	struct coro_served *served, *ended = coro_served_ended(inst);
 
 	lockdep_assert_held(&inst->lock);
 	if (inst->closed || !bpf_kthread_in_body())
 		return;
-	if (!inst->server) {
+	if (!inst->server || ended) {
 		served = kmalloc_nolock(sizeof(*served), 0, NUMA_NO_NODE);
 		if (!served)
 			return;
@@ -766,6 +797,9 @@ static void coro_instance_serve(struct bpf_coro_instance *inst)
 		raw_spin_lock(&coro_served_lock);
 		hash_add_rcu(coro_served, &served->node, (unsigned long)inst);
 		raw_spin_unlock(&coro_served_lock);
+		/* A thread that ends may still have the entry of the server that ended. */
+		if (ended)
+			call_rcu(&ended->rcu, coro_served_free);
 	}
 	WRITE_ONCE(inst->server, current);
 }
@@ -799,7 +833,16 @@ static int coro_queue_server_end(struct notifier_block *nb, unsigned long action
 		back = false;
 		raw_spin_lock_irqsave(&inst->lock, flags);
 		if (inst->server == current) {
-			WRITE_ONCE(inst->server, CORO_NO_SERVER);
+			/*
+			 * The entry leaves the table with the server. It was in the table when
+			 * this walk began: the thread has served the instance since before
+			 * its body ended, and an entry that leaves the table does not go back.
+			 */
+			raw_spin_lock(&coro_served_lock);
+			hash_del_rcu(&served->node);
+			raw_spin_unlock(&coro_served_lock);
+			served->gp = get_state_synchronize_rcu();
+			WRITE_ONCE(inst->server, (void *)((unsigned long)served | CORO_SERVER_ENDED));
 			for (level = 0; level < inst->queue->nr_levels; level++) {
 				list_for_each_entry_safe(link, tmp, &inst->pending[level], node) {
 					coro_link_back(inst, link, BPF_CORO_QUEUE_SERVER);
