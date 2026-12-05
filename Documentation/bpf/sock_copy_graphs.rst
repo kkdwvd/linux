@@ -26,9 +26,11 @@ for the split. A socket asks through a sockops program, see
 ``bpf_sock_copy_sock_bind()``. Today the sockets of MPTCP connections can ask.
 
 Both graphs state the capability ``CAP_NET_ADMIN``. The verifier loads a
-program that takes part in a path for a task that has it: the members, and a
-syscall program whose threads take the pieces out. The attachment has no
-check of its own. See "Capability" in Documentation/bpf/computation_graph.rst.
+program that takes part in a path for a task that has it: the members, a
+syscall program whose threads take the pieces out, and a sockops program that
+asks for the split. ``bpf_sock_copy_sock_bind()`` takes no run, so it is no
+edge: the graph of ``sock_copy`` lists it. The attachment has no check of its
+own. See "Capability" in Documentation/bpf/computation_graph.rst.
 
 ::
 

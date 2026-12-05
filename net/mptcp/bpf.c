@@ -12,7 +12,6 @@
 #include <linux/bpf.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
-#include <linux/capability.h>
 #include <linux/filter.h>
 #include <net/sock_copy.h>
 #include "protocol.h"
@@ -52,6 +51,10 @@ __bpf_kfunc_start_defs();
  * With @nr 0, or with no extension, the sender copies everything by itself
  * through the pages it pins.
  *
+ * The graph of the path "sock_copy" lists the kfunc, see
+ * net/core/sock_copy_graph.h. The verifier loads a program that calls it for a
+ * task with CAP_NET_ADMIN, as it loads the extension.
+ *
  * Return: 0 on success, -EINVAL if a queue is out of range, -EOPNOTSUPP if
  * the socket is not a subflow of an MPTCP connection.
  */
@@ -77,22 +80,14 @@ BTF_KFUNCS_START(bpf_mptcp_sock_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_sock_copy_sock_bind)
 BTF_KFUNCS_END(bpf_mptcp_sock_kfunc_ids)
 
-/* As the programs of the paths that a connection asks for here: for a loader
- * with CAP_NET_ADMIN in the initial user namespace. A kfunc of this set takes
- * no invocation, so it is no edge of a graph, and the capability that the
- * graphs state does not reach it.
+/* A kfunc of this set takes no invocation, so it is no edge of a graph. The
+ * graph of the path that a connection asks for lists it, and a program that
+ * calls it takes part in that path: the verifier loads it for a task with the
+ * capability that the graph states. So the set has no filter.
  */
-static int bpf_mptcp_sock_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
-{
-	if (!btf_id_set8_contains(&bpf_mptcp_sock_kfunc_ids, kfunc_id))
-		return 0;
-	return capable(CAP_NET_ADMIN) ? 0 : -EPERM;
-}
-
 static const struct btf_kfunc_id_set bpf_mptcp_sock_kfunc_set = {
 	.owner = THIS_MODULE,
 	.set = &bpf_mptcp_sock_kfunc_ids,
-	.filter = bpf_mptcp_sock_kfunc_filter,
 };
 
 static int __init bpf_mptcp_kfunc_init(void)
