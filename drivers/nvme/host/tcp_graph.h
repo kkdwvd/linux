@@ -38,6 +38,8 @@
  * The work of the queue sends a request that is on the list of the queue. That is io_work, or
  * a turn of the BPF thread that the queue is bound to, see bpf_nvme_tcp_bind() in tcp.c. The
  * kfuncs of the turn take no request from a program, so they are not edges of this graph.
+ * Neither are the two that read the queue "held". The graph lists all six: a program that
+ * calls one takes part in the path.
  *
  * A held request keeps its tag, and its timeout runs. So a request waits in the queue for
  * NVME_TCP_HELD_NS at most. The kernel takes it back then. It also takes back what waits when
@@ -47,6 +49,11 @@
  * times out, and when the struct_ops is detached. The kernel sends a request that it takes
  * back, and one that a program drops, as if the program had sent it. No code of the program
  * runs for that: the frame holds only the request.
+ *
+ * An extension decides when the requests of every user of a controller go, and holds them for
+ * up to a second, and a thread that a queue is bound to does work of the kernel. So the path
+ * asks CAP_SYS_ADMIN of whoever loads a program that takes part in it: arrive(), a program that
+ * calls a kfunc of the path, and a program that is bound to arrive().
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
@@ -111,15 +118,27 @@ static const struct bpf_compute_entry nvme_tcp_rq_entries[] = {
 			  BPF_COMPUTE_CTX_TASK | BPF_COMPUTE_CTX_BH_OFF),
 };
 
+/* The kfuncs of the path that take no request: the turns of a queue, and what a queue holds. */
+static const char *const nvme_tcp_rq_kfuncs[] = {
+	"bpf_nvme_tcp_bind",
+	"bpf_nvme_tcp_unbind",
+	"bpf_nvme_tcp_round",
+	"bpf_nvme_tcp_owed",
+	"bpf_nvme_tcp_held",
+	"bpf_nvme_tcp_held_age",
+};
+
 static struct bpf_computation_graph nvme_tcp_rq_graph = {
 	.name = "nvme_tcp_rq",
 	.obj = "request",
+	.capability = CAP_SYS_ADMIN,
 	.held = BIT(NVME_TCP_RQ_TAG),
 	BPF_COMPUTE_NODES(nvme_tcp_rq_nodes),
 	BPF_COMPUTE_RESOURCES(nvme_tcp_rq_res),
 	BPF_COMPUTE_QUEUES(nvme_tcp_rq_queues),
 	BPF_COMPUTE_EDGES(nvme_tcp_rq_edges),
 	BPF_COMPUTE_ENTRIES(nvme_tcp_rq_entries),
+	BPF_COMPUTE_KFUNCS(nvme_tcp_rq_kfuncs),
 };
 
 #define BPF_COMPUTATION_GRAPHS &nvme_tcp_rq_graph

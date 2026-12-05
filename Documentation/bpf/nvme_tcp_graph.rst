@@ -42,6 +42,16 @@ attached. With no extension the driver queues every request as before.
 The types and the kfuncs of the path are in the BTF of the module, so the
 module is loaded before the object of the extension.
 
+An extension decides when the requests of every user of the controller go, so
+the path needs ``CAP_SYS_ADMIN``. The graph states the capability, and the
+verifier refuses the load of a program that takes part in the path without
+it: the program of ``arrive()``, a program that calls a kfunc of the path,
+and a program that is bound to ``arrive()``. The kfuncs of the path are its
+edges and the six that the graph lists, which take no request:
+``bpf_nvme_tcp_held()``, ``bpf_nvme_tcp_held_age()`` and the four of "The work
+of a queue on a thread". See "Capability" in
+Documentation/bpf/computation_graph.rst.
+
 1. The path ``nvme_tcp_rq``
 ===========================
 
@@ -153,16 +163,16 @@ kfunc                      Kind             Nodes          Context
   frame runs.
 
 ``int bpf_nvme_tcp_held(u32 ctrl, u32 qid)``
-  No edge either. Returns how many requests wait in the queue ``held`` of that
-  I/O queue, as a snapshot. A request whose continuation a program took out
-  does not count. Returns ``-ETIMEDOUT`` if the queue is stalled, see "The
-  queue held": the thread that serves it asks it for a continuation then,
-  which ends the stall. A stalled queue may still have requests, whose leases
-  have not run out. Returns ``-ENOENT`` if no extension is attached to the
-  controller, or if it has no such I/O queue.
+  No edge either: the graph lists it. Returns how many requests wait in the
+  queue ``held`` of that I/O queue, as a snapshot. A request whose
+  continuation a program took out does not count. Returns ``-ETIMEDOUT`` if
+  the queue is stalled, see "The queue held": the thread that serves it asks
+  it for a continuation then, which ends the stall. A stalled queue may still
+  have requests, whose leases have not run out. Returns ``-ENOENT`` if no
+  extension is attached to the controller, or if it has no such I/O queue.
 
 ``u64 bpf_nvme_tcp_held_age(u32 ctrl, u32 qid)``
-  No edge either. Returns how long the oldest request of the queue ``held`` of
+  Listed as well. Returns how long the oldest request of the queue ``held`` of
   that I/O queue has waited, in ns and 1 at least: the request that waits
   longest, at whatever level, since its last hold. Returns 0 if no request
   waits, also when no extension is attached to the controller or it has no
@@ -290,8 +300,9 @@ The thread that resumes the held requests of a queue can also run the send
 and receive work of that queue, in place of ``io_work``. It decides then when
 the queue sends and receives, between its other queues. This is no path of
 its own: a turn is work of the kernel, no code of an extension runs in it,
-and it takes no request from a program. The kfuncs are for syscall programs,
-and loading a program that calls one needs ``CAP_SYS_ADMIN``.
+and it takes no request from a program. The kfuncs are for syscall programs.
+They are no edges, and the graph lists them: a program that calls one takes
+part in the path, and its load needs ``CAP_SYS_ADMIN``.
 
 ``int bpf_nvme_tcp_bind(u32 ctrl, u32 qid, struct task_struct *task)``
   Binds the queue to ``task``. From then on, where the driver would queue
@@ -438,8 +449,8 @@ The park has a timeout, because a hold wakes nobody.
 The kfuncs of the path are registered for struct_ops programs, which the entry
 is, and for syscall programs, which a function of a frame is verified as and a
 thread that takes a continuation out is. ``bpf_nvme_tcp_held_age()`` is
-registered for syscall programs only. They have no filter. The graph tells the
-programs apart:
+registered for syscall programs only. They have no filter: the graph states
+the capability of the path, and it tells the programs apart:
 
 - ``arrive()`` sends the request or holds it on every path. After a hold that
   the queue took, the program has no request and no frame.
