@@ -16,6 +16,8 @@
 #include <net/sock.h>
 #include <net/tcp.h>
 
+#include "tcp_bpf_tx.h"
+
 /* TCP xmit work done by BPF kthreads.
  *
  * A sender's work has two parts. The copy into the socket's write queue is
@@ -94,9 +96,17 @@ bool __tcp_bpf_tx_defer(struct sock *sk, int nonagle)
 	struct tcp_bpf_tx_queue *q;
 	struct task_struct *thread;
 	bool deferred = false;
+	int ret;
 
 	if (!id || id > TCP_BPF_TX_QUEUES)
 		return false;
+	/*
+	 * An extension on the path "tcp_tx" decides in place of the thread and the mode of
+	 * the queue, see net/ipv4/tcp_bpf_tx_ext.c.
+	 */
+	ret = tcp_tx_ext_defer(sk, nonagle);
+	if (ret >= 0)
+		return ret;
 	q = &tcp_bpf_tx_queues[id - 1];
 
 	/* An unbind waits for this section before it empties the queue. */
