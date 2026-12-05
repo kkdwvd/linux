@@ -25,6 +25,13 @@
 #define SOCK_COPY_QUEUE_CAP	16
 
 /*
+ * The keys of the two paths. The key of a path is on while a program that takes part in the
+ * path is loaded. A send begins no split while both are off, see sock_copy_begin().
+ */
+DEFINE_BPF_COMPUTE_KEY(sock_copy_piece);
+DEFINE_BPF_COMPUTE_KEY(sock_copy);
+
+/*
  * The path "sock_copy_piece": one piece of a run. A piece is a range of the bytes that the
  * send planned, see sock_copy_plan().
  *
@@ -116,6 +123,7 @@ static struct bpf_computation_graph sock_copy_piece_graph = {
 	BPF_COMPUTE_QUEUES(sock_copy_piece_queues),
 	BPF_COMPUTE_EDGES(sock_copy_piece_edges),
 	BPF_COMPUTE_ENTRIES(sock_copy_piece_entries),
+	BPF_COMPUTE_KEY(sock_copy_piece),
 };
 
 /*
@@ -200,6 +208,7 @@ static struct bpf_computation_graph sock_copy_graph = {
 	BPF_COMPUTE_ENTRIES(sock_copy_entries),
 	BPF_COMPUTE_SPAWNS(sock_copy_spawns),
 	BPF_COMPUTE_KFUNCS(sock_copy_kfuncs),
+	BPF_COMPUTE_KEY(sock_copy),
 };
 
 /* For the check of the build. The child path comes before the path that opens it. */

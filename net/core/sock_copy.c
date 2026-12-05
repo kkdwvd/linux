@@ -87,6 +87,12 @@
  * that asks for the split gets a protocol with the second send, as sockmap and kTLS give a
  * socket a protocol of their own. The send of every other socket is the one that was
  * compiled before.
+ *
+ * No program. A socket keeps what it asked for when the programs are gone. Each graph names
+ * a static key, which is on while a program that takes part in its path is loaded: a
+ * member, a program whose threads serve a queue, a sockops program that asks. While both
+ * keys are off, the second send begins no split and copies as the first does, see
+ * sock_copy_begin().
  */
 
 /* The extension. One is attached at a time. */
@@ -174,19 +180,12 @@ static bool sock_copy_pin(struct sock_copy *copy)
 	return true;
 }
 
-/**
- * sock_copy_begin() - start a send whose copy is split
- * @conf: what the socket asks for, a SOCK_COPY_CONF()
- * @from: the data of the caller
- * @stats: what the runs did is added here. Can be NULL.
- *
- * Context: process context, the socket locked. May sleep: it pins the first batch of the
- * buffer of the caller.
- *
- * Return: the copy. NULL if the send copies by itself: the socket asks for nothing, the
- * send is short or not from user memory, or nothing could be pinned or allocated.
+/*
+ * Start a send whose copy is split, see sock_copy_begin(), which calls this while a program
+ * of the paths is loaded.
  */
-struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from, struct sock_copy_stats *stats)
+struct sock_copy *__sock_copy_begin(u32 conf, struct iov_iter *from,
+				    struct sock_copy_stats *stats)
 {
 	struct sock_copy *copy;
 

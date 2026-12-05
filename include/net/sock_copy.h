@@ -4,6 +4,7 @@
 #define _NET_SOCK_COPY_H
 
 #include <linux/atomic.h>
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/bvec.h>
 #include <linux/types.h>
@@ -126,10 +127,41 @@ struct bpf_sock_copy_cont {
 };
 
 #ifdef CONFIG_BPF_SYSCALL
-struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from, struct sock_copy_stats *stats);
+/* The keys of the paths "sock_copy" and "sock_copy_piece", see net/core/sock_copy_graph.h. */
+DECLARE_BPF_COMPUTE_KEY(sock_copy);
+DECLARE_BPF_COMPUTE_KEY(sock_copy_piece);
+
+struct sock_copy *__sock_copy_begin(u32 conf, struct iov_iter *from,
+				    struct sock_copy_stats *stats);
 int sock_copy_plan(struct sock_copy *copy, void *dst, size_t len);
 void sock_copy_run(struct sock_copy *copy);
 void sock_copy_end(struct sock_copy *copy);
+
+/**
+ * sock_copy_begin() - start a send whose copy is split
+ * @conf: what the socket asks for, a SOCK_COPY_CONF()
+ * @from: the data of the caller
+ * @stats: what the runs did is added here. Can be NULL.
+ *
+ * A send begins no split while no program that takes part in one of the two paths is
+ * loaded. No extension is attached then, no thread serves a queue, and no sockops program
+ * asks. A socket that asked before sends as it does without the split, and its send makes no
+ * call for the split.
+ *
+ * Context: process context, the socket locked. May sleep: it pins the first batch of the
+ * buffer of the caller.
+ *
+ * Return: the copy. NULL if the send copies by itself: no program of the paths is loaded,
+ * the socket asks for nothing, the send is short or not from user memory, or nothing could
+ * be pinned or allocated.
+ */
+static inline struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from,
+						struct sock_copy_stats *stats)
+{
+	if (!bpf_compute_path_active(sock_copy) && !bpf_compute_path_active(sock_copy_piece))
+		return NULL;
+	return __sock_copy_begin(conf, from, stats);
+}
 #else
 static inline struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from,
 						struct sock_copy_stats *stats)
