@@ -6,6 +6,8 @@
  * See progs/verifier_nvme_tcp.c.
  */
 #include <test_progs.h>
+#include <linux/capability.h>
+#include "cap_helpers.h"
 #include "verifier_nvme_tcp.skel.h"
 
 /*
@@ -25,6 +27,7 @@ static const struct {
 	{ "ok_destroys" },
 	{ "ok_drops" },
 	{ "ok_age" },
+	{ "ok_owed" },
 	{ "case_ok_same_fn" },
 	{ "case_keeps", "Unreleased reference" },
 	{ "case_send_twice", "R1 type=scalar expected=ptr_" },
@@ -60,18 +63,34 @@ static const struct {
 	  "kernel func bpf_nvme_tcp_round is sleepable within bottom-half-disabled region" },
 };
 
+/*
+ * The path states CAP_SYS_ADMIN in its graph. The verifier refuses the load of a program that
+ * takes part in the path without it: arrive(), a program that calls an edge, and a program
+ * that calls a kfunc that the graph lists, as a read of the queue and a kfunc of the turns.
+ * The cases load with the capability, see above.
+ */
+static const struct {
+	const char *name;
+	const char *msg;
+} cap_cases[] = {
+	{ "case_ok_send", "the program is an entry of path nvme_tcp_rq, which needs capability 21" },
+	{ "ok_serves", "the program calls a kfunc of path nvme_tcp_rq, which needs capability 21" },
+	{ "ok_age", "the program calls a kfunc of path nvme_tcp_rq, which needs capability 21" },
+	{ "ok_owed", "the program calls a kfunc of path nvme_tcp_rq, which needs capability 21" },
+};
+
 static char log_buf[1 << 20];
 
-static void test_case(const char *name, const char *msg)
+/* Open the object for the case @name alone. */
+static struct verifier_nvme_tcp *open_case(const char *name)
 {
 	struct verifier_nvme_tcp *skel;
 	struct bpf_program *prog;
 	struct bpf_map *map;
-	int err;
 
 	skel = verifier_nvme_tcp__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
-		return;
+		return NULL;
 	bpf_object__for_each_map(map, skel->obj)
 		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
 			bpf_map__set_autocreate(map, !strcmp(bpf_map__name(map), name));
@@ -83,6 +102,40 @@ static void test_case(const char *name, const char *msg)
 		bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf));
 	}
 	log_buf[0] = '\0';
+	return skel;
+}
+
+/*
+ * libbpf reads the BTF of the module, which needs CAP_SYS_ADMIN itself. So the object is
+ * prepared with the capability, and its programs are loaded without.
+ */
+static void test_cap(const char *name, const char *msg)
+{
+	struct verifier_nvme_tcp *skel = open_case(name);
+	__u64 caps = 0;
+	int err;
+
+	if (!skel)
+		return;
+	if (!ASSERT_OK(bpf_object__prepare(skel->obj), "prepare") ||
+	    !ASSERT_OK(cap_disable_effective(1ULL << CAP_SYS_ADMIN, &caps), "drop CAP_SYS_ADMIN"))
+		goto out;
+	err = verifier_nvme_tcp__load(skel);
+	ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_SYS_ADMIN");
+	if (!ASSERT_EQ(err, -EPERM, name) || !ASSERT_HAS_SUBSTR(log_buf, msg, "log") ||
+	    env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s\n", log_buf);
+out:
+	verifier_nvme_tcp__destroy(skel);
+}
+
+static void test_case(const char *name, const char *msg)
+{
+	struct verifier_nvme_tcp *skel = open_case(name);
+	int err;
+
+	if (!skel)
+		return;
 	err = verifier_nvme_tcp__load(skel);
 	if (!msg) {
 		if (!ASSERT_OK(err, "load"))
@@ -107,4 +160,7 @@ void test_verifier_nvme_tcp(void)
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		if (test__start_subtest(cases[i].name))
 			test_case(cases[i].name, cases[i].msg);
+	if (test__start_subtest("capability"))
+		for (i = 0; i < ARRAY_SIZE(cap_cases); i++)
+			test_cap(cap_cases[i].name, cap_cases[i].msg);
 }

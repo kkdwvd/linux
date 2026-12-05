@@ -443,6 +443,13 @@ int ok_age(void *ctx)
 	return bpf_nvme_tcp_held_age(0, 1) > 1000000 && bpf_nvme_tcp_held(0, 1) > 0;
 }
 
+/* It asks whether a queue that is bound to a thread is owed a turn. */
+SEC("syscall")
+int ok_owed(void *ctx)
+{
+	return bpf_nvme_tcp_owed(0, 1);
+}
+
 /* A syscall program takes a continuation out and calls it, with bottom halves off. */
 SEC("syscall")
 __coro_prog(owner)
