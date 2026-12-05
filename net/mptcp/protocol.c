@@ -2183,7 +2183,7 @@ static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, 
 	if (split) {
 		copy = sock_copy_begin(READ_ONCE(msk->copy), &msg->msg_iter, &copy_stats);
 		/* A send whose copy is split publishes nothing before its run. */
-		take = !copy && READ_ONCE(msk->take);
+		take = !copy && mptcp_takes(msk);
 		if (take)
 			mptcp_take_sending(sk, true);
 	}
@@ -4056,7 +4056,7 @@ static __always_inline void release_cb(struct sock *sk, const bool split)
 
 		if (split) {
 			WRITE_ONCE(msk->take_sending, 0);
-			take = READ_ONCE(msk->take);
+			take = mptcp_takes(msk);
 		}
 		spool_bl = mptcp_can_spool_backlog(sk, &skbs);
 		if (!flags && !spool_bl)

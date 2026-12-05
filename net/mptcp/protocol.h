@@ -7,6 +7,7 @@
 #ifndef __MPTCP_PROTOCOL_H
 #define __MPTCP_PROTOCOL_H
 
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/random.h>
 #include <net/tcp.h>
@@ -909,11 +910,35 @@ void mptcp_info2sockaddr(const struct mptcp_addr_info *info,
 			 struct sockaddr_storage *addr,
 			 unsigned short family);
 #ifdef CONFIG_BPF_SYSCALL
+/* The key of the path "mptcp_take", see take_graph.h. */
+DECLARE_BPF_COMPUTE_KEY(mptcp_take);
+
 void mptcp_set_copy(struct mptcp_sock *msk, u32 conf);
 void mptcp_set_take(struct mptcp_sock *msk, bool take);
 bool mptcp_take_enter(struct mptcp_subflow_context *subflow);
-void mptcp_take_cancel(struct mptcp_subflow_context *subflow);
+void __mptcp_take_cancel(struct mptcp_subflow_context *subflow);
 void mptcp_subflow_take(struct mptcp_subflow_context *subflow);
+
+/* End the take of a subflow that leaves its connection, see __mptcp_take_cancel().
+ * A take is suspended by an entry and ended by a thread or by the keeper, which
+ * the detach of the extension waits for. So no subflow has a take while no
+ * program of the path is loaded, and the close of a subflow makes no call.
+ */
+static inline void mptcp_take_cancel(struct mptcp_subflow_context *subflow)
+{
+	if (bpf_compute_path_active(mptcp_take))
+		__mptcp_take_cancel(subflow);
+}
+
+/* Whether the sends of a connection leave their pushes to takes. They do not
+ * while no program of the path is loaded. No extension is attached then, and
+ * the sender would push for each subflow itself, behind the data lock and a
+ * walk of the subflows.
+ */
+static inline bool mptcp_takes(const struct mptcp_sock *msk)
+{
+	return bpf_compute_path_active(mptcp_take) && READ_ONCE(msk->take);
+}
 #else
 static inline bool mptcp_take_enter(struct mptcp_subflow_context *subflow)
 {
@@ -922,6 +947,11 @@ static inline bool mptcp_take_enter(struct mptcp_subflow_context *subflow)
 
 static inline void mptcp_take_cancel(struct mptcp_subflow_context *subflow)
 {
+}
+
+static inline bool mptcp_takes(const struct mptcp_sock *msk)
+{
+	return false;
 }
 #endif
 struct mptcp_sched_ops *mptcp_sched_find(const char *name);
