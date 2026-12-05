@@ -30,10 +30,15 @@
 #include <linux/bpf.h>
 #include <linux/filter.h>
 #include <linux/xrp.h>
+#include <linux/bpf_coro.h>
+#include <linux/btf.h>
+#include <linux/btf_ids.h>
+#include <linux/file.h>
 
 #include "trace.h"
 #include "nvme.h"
 #include "pci-dmabuf.h"
+#include "xrp_graph.h"
 
 #define SQ_SIZE(q)	((q)->q_depth << (q)->sqes)
 #define CQ_SIZE(q)	((q)->q_depth * sizeof(struct nvme_completion))
@@ -1791,41 +1796,686 @@ static inline struct blk_mq_tags *nvme_queue_tagset(struct nvme_queue *nvmeq)
 	return nvmeq->dev->tagset.tags[nvmeq->qid - 1];
 }
 
+static const struct nvme_ctrl_ops nvme_pci_ctrl_ops;
+
 /*
- * The completion of a read that read_xrp() started: runs the bio's XRP program on the block
- * and, unless it is done, reads the block that it names next with the same command, on the
- * same queue and into the same buffer, without the block layer. True where the read goes on.
+ * XRP chains that a coroutine follows.
+ *
+ * XRP runs a function at each completion of a chain of read_xrp(). The function keeps its
+ * state in the scratch page and names the next block. Here the state can be a coroutine
+ * instead. A lookup suspends into "read this block and resume me", the driver resumes it
+ * where the read completes, and it suspends again for the next block. The driver reads that
+ * block with the same command, as XRP does. A chain is k suspensions of one frame.
+ *
+ * A chain is an invocation of the computation graph in xrp_graph.h, which says what a
+ * program may call at each step. Its object is a struct bpf_xrp_req. A chain starts in one
+ * of two ways:
+ *
+ * - read_xrp() starts a read, and its XRP program takes the request of that read in the
+ *   first completion, with bpf_xrp_req_from_ctx().
+ * - An XDP or a syscall program takes a request of the queue of its CPU with
+ *   bpf_xrp_req_alloc() and suspends into bpf_xrp_submit(). The driver issues the command
+ *   itself, as nvme_queue_rq() would: the block layer does not run a queue from softirq.
+ *   Such a chain can leave the completion for softirq with bpf_xrp_bh(). Its code is that
+ *   of an XDP program there and can send a packet.
+ *
+ * The request says where its chain is, see enum xrp_req_state. A kfunc that a program calls
+ * in a completion only notes what the program wants. The driver acts when the program has
+ * returned, see nvme_xrp_go_on().
+ *
+ * What the driver does with the frame of a chain:
+ *
+ * - The request holds the program of the frame from bpf_xrp_submit() to the end of the
+ *   chain. The bio of a read_xrp() holds the program of its chain.
+ * - The driver resumes a frame that waits for a read once: with the block, or with none if
+ *   the read failed or the request ended with no completion.
+ * - The driver destroys a frame that suspends into a chain which cannot go on. The destroy
+ *   function ends the chain with bpf_xrp_req_free(). After a completion the driver destroys
+ *   the frame at once. A frame that bpf_xrp_submit() cannot queue waits for softirq,
+ *   because the kfunc runs inside a program.
  */
-static bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *req, __le16 status)
+#define NVME_XRP_BLOCK		512
+#define NVME_XRP_MAX_HOPS	64
+
+static_assert(NVME_XRP_CAP == NVME_PCI_MAX_QUEUE_SIZE);
+
+/* An NVMe namespace on a PCIe controller that programs read, see bpf_xrp_dev_get(). */
+struct bpf_xrp_dev {
+	refcount_t ref;
+	struct file *file;
+	struct nvme_ns *ns;
+	struct work_struct free;
+};
+
+/* What softirq does for the chains of a CPU, see nvme_xrp_bh_work(). */
+struct nvme_xrp_bh {
+	/* The requests that ended while a frame waited. */
+	struct llist_head reqs;
+	/* The frames that bpf_xrp_submit() could not queue. The kernel destroys them. */
+	struct llist_head doomed;
+	struct work_struct work;
+};
+
+static DEFINE_PER_CPU(struct nvme_xrp_bh, nvme_xrp_bh);
+
+/* Free the request of a chain that a program started. Its struct request has ended. */
+static void nvme_xrp_req_put(struct bpf_xrp_req *req)
 {
-	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
-	struct nvme_ns *ns = req->q->queuedata;
-	struct bio *bio = req->bio;
+	/* bpf_xrp_submit() took the program of the frame for the chain. */
+	if (req->xrp.bpf_prog)
+		bpf_prog_put(req->xrp.bpf_prog);
+	kfree(req->buf);
+	kfree(req);
+}
+
+/*
+ * Resume @frame, which waited in a queue of @req. @block is what the read brought in, NULL
+ * if there is none. The caller is outside any program, in the context of the queue.
+ */
+static void nvme_xrp_run(struct bpf_xrp_req *req, void *frame, const void *block)
+{
+	req->block = block;
+	req->state = XRP_REQ_RUNS;
+	bpf_coro_run(frame);
+	req->block = NULL;
+}
+
+/*
+ * The kernel takes the invocation of @req back from @frame, which a program suspended. The
+ * destroy function ends the invocation. The caller is outside any program, in the context
+ * of the queue.
+ */
+static void nvme_xrp_take_back(struct bpf_xrp_req *req, void *frame)
+{
+	/* The chain holds the program. bpf_coro_destroy() gives up what bpf_coro_keep() takes. */
+	bpf_coro_keep(frame);
+	bpf_coro_destroy(frame);
+	/* The verifier lets no destroy function return with the invocation. */
+	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
+	req->state = XRP_REQ_OVER;
+}
+
+/*
+ * Softirq serves a request that ended while a frame waited. The frame runs here with no
+ * block.
+ */
+static void nvme_xrp_bh_serve(struct bpf_xrp_req *req)
+{
+	void *frame = req->frame;
+
+	req->frame = NULL;
+	if (req->state == XRP_REQ_WAITS) {
+		/*
+		 * The frame waits in "cq" and no completion came: a reset, a removal or a
+		 * timeout ended the request. The continuation of "cq" runs, as code of an XRP
+		 * program.
+		 */
+		nvme_xrp_run(req, frame, NULL);
+		frame = req->frame;
+		req->frame = NULL;
+		/* No read follows a request that has ended. */
+		if (req->state == XRP_REQ_NEXT)
+			nvme_xrp_take_back(req, frame);
+	}
+	if (req->state == XRP_REQ_BH) {
+		/* The frame waits in "bh". Its continuation is code of an XDP program. */
+		nvme_xrp_run(req, frame, NULL);
+	}
+	/* The verifier lets no code return with the invocation. */
+	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
+	nvme_xrp_req_put(req);
+}
+
+/*
+ * Softirq on the CPU where a request ended, or where bpf_xrp_submit() could not queue a
+ * frame. This is the context of the queue "bh", with a bpf_net_context. The queue "cq"
+ * promises nothing, so its frames can run and be destroyed here as well.
+ */
+static void nvme_xrp_bh_work(struct work_struct *work)
+{
+	struct nvme_xrp_bh *bh = container_of(work, struct nvme_xrp_bh, work);
+	struct bpf_net_context net_ctx, *net;
+	struct llist_node *node, *next;
+
+	net = bpf_net_ctx_set(&net_ctx);
+	/* Each destroy function gives its request back, which was not submitted. */
+	bpf_coro_destroy_list(&bh->doomed);
+	llist_for_each_safe(node, next, llist_reverse_order(llist_del_all(&bh->reqs)))
+		nvme_xrp_bh_serve(container_of(node, struct bpf_xrp_req, bh));
+	bpf_net_ctx_clear(net);
+}
+
+/*
+ * The request of a chain that a program started ends, wherever that is: after its last
+ * completion, where the program gives it back unread, or where a reset, a removal or a
+ * timeout ends it with no completion. A frame that still waits goes to softirq.
+ */
+static enum rq_end_io_ret nvme_xrp_end_io(struct request *rq, blk_status_t err,
+					  const struct io_comp_batch *iob)
+{
+	struct bpf_xrp_req *req = rq->end_io_data;
+	struct nvme_xrp_bh *bh;
+
+	req->rq = NULL;
+	if (!req->frame) {
+		nvme_xrp_req_put(req);
+		return RQ_END_IO_FREE;
+	}
+	bh = get_cpu_ptr(&nvme_xrp_bh);
+	llist_add(&req->bh, &bh->reqs);
+	queue_work_on(smp_processor_id(), system_bh_wq, &bh->work);
+	put_cpu_ptr(&nvme_xrp_bh);
+	return RQ_END_IO_FREE;
+}
+
+static void nvme_xrp_dev_free(struct work_struct *work)
+{
+	struct bpf_xrp_dev *dev = container_of(work, struct bpf_xrp_dev, free);
+
+	nvme_put_ns(dev->ns);
+	fput(dev->file);
+	kfree(dev);
+}
+
+/*
+ * A program suspends @frame in a run of @req. The driver acts on @state when the run is
+ * over, see nvme_xrp_go_on() and nvme_xrp_bh_serve().
+ */
+static void nvme_xrp_suspend(struct bpf_xrp_req *req, void *frame, u8 state)
+{
+	req->frame = frame;
+	req->state = state;
+}
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_xrp_dev_get - an NVMe namespace for a program to read
+ * @fd: a descriptor of the whole disk, opened for reading
+ *
+ * The disk's namespace, or the path that a read of a multipath disk takes now. Its controller
+ * is on PCIe, its blocks are 512 bytes, and its queue has no I/O scheduler. The descriptor's
+ * file stays open while the handle is held: in a map, by bpf_kptr_xchg(), from which XDP
+ * programs take it for a bpf_xrp_req_alloc() and give it back.
+ *
+ * Returns the handle, or NULL for any other file.
+ */
+__bpf_kfunc struct bpf_xrp_dev *bpf_xrp_dev_get(int fd)
+{
+	struct bpf_xrp_dev *dev;
+	struct nvme_ns *ns;
+	struct file *file;
+
+	file = fget(fd);
+	if (!file)
+		return NULL;
+	if (!S_ISBLK(file_inode(file)->i_mode) || !(file->f_mode & FMODE_READ))
+		goto put_file;
+	ns = nvme_bdev_get_ns(file_bdev(file));
+	if (!ns)
+		goto put_file;
+	if (ns->ctrl->ops != &nvme_pci_ctrl_ops || ns->head->lba_shift != SECTOR_SHIFT ||
+	    ns->queue->elevator)
+		goto put_ns;
+	dev = kzalloc_obj(*dev);
+	if (!dev)
+		goto put_ns;
+	refcount_set(&dev->ref, 1);
+	dev->file = file;
+	dev->ns = ns;
+	INIT_WORK(&dev->free, nvme_xrp_dev_free);
+	return dev;
+put_ns:
+	nvme_put_ns(ns);
+put_file:
+	fput(file);
+	return NULL;
+}
+
+/**
+ * bpf_xrp_dev_put - give back a handle from bpf_xrp_dev_get()
+ * @dev: the handle
+ */
+__bpf_kfunc void bpf_xrp_dev_put(struct bpf_xrp_dev *dev)
+{
+	if (refcount_dec_and_test(&dev->ref))
+		schedule_work(&dev->free);
+}
+
+__bpf_kfunc void bpf_xrp_dev_dtor(void *dev)
+{
+	bpf_xrp_dev_put(dev);
+}
+CFI_NOSEAL(bpf_xrp_dev_dtor);
+
+/**
+ * bpf_xrp_req_alloc - open a chain: take a request to read blocks of @dev with
+ * @dev: the namespace
+ *
+ * An open edge to the node "taken". The request has a tag of the queue of this CPU, taken
+ * without waiting, and a block of 512 bytes to read into. The program suspends a coroutine
+ * frame that holds the request into bpf_xrp_submit(), or gives the request back with
+ * bpf_xrp_req_free().
+ *
+ * Returns the request, or NULL if the queue has no free tag, is frozen or going away, or
+ * memory is short. The program goes on without a read then.
+ */
+__bpf_kfunc struct bpf_xrp_req *bpf_xrp_req_alloc(struct bpf_xrp_dev *dev)
+{
+	struct request_queue *q = dev->ns->queue;
+	struct bpf_xrp_req *req;
+	struct blk_plug *plug;
+	struct request *rq;
+	void *block;
+
+	req = kzalloc_obj(*req, GFP_ATOMIC);
+	block = kmalloc(NVME_XRP_BLOCK, GFP_ATOMIC);
+	if (!req || !block)
+		goto free;
+	/* The plug belongs to the task that softirq interrupted, if any, and not to this request. */
+	plug = current->plug;
+	current->plug = NULL;
+	/* The program hears of a failure. The driver does not retry the read behind its back. */
+	rq = blk_mq_alloc_request(q, REQ_OP_READ | REQ_FAILFAST_DRIVER, BLK_MQ_REQ_NOWAIT);
+	current->plug = plug;
+	if (IS_ERR(rq))
+		goto free;
+	if (blk_rq_map_kern(rq, block, NVME_XRP_BLOCK, GFP_ATOMIC)) {
+		blk_mq_free_request(rq);
+		goto free;
+	}
+	/* A chain is no statistic of the disk: blk_account_io_start() is the block layer's own. */
+	rq->rq_flags &= ~RQF_IO_STAT;
+	rq->end_io = nvme_xrp_end_io;
+	rq->end_io_data = req;
+	bio_set_flag(rq->bio, BIO_XRP);
+	rq->bio->bi_xrp = &req->xrp;
+	req->xrp.count = 1;
+	req->buf = block;
+	req->rq = rq;
+	return req;
+free:
+	kfree(block);
+	kfree(req);
+	return NULL;
+}
+
+/**
+ * bpf_xrp_req_from_ctx - open the chain of read_xrp() that an XRP program runs for
+ * @ctx: the context of the program
+ *
+ * An open edge to the node "done_user". The read that read_xrp() started is over, and the
+ * program takes its request to follow the chain with a coroutine: bpf_xrp_data() gives the
+ * block that @ctx has as data, and bpf_xrp_resubmit() suspends a frame that holds the
+ * request into the next read. The driver does not look at @ctx->done and @ctx->next_addr
+ * then, and it does not run the program again for this chain.
+ *
+ * Returns the request, or NULL if the program has taken it before.
+ */
+__bpf_kfunc struct bpf_xrp_req *bpf_xrp_req_from_ctx(struct bpf_xrp *ctx)
+{
+	struct bpf_xrp_kern *kern = (struct bpf_xrp_kern *)ctx;
+	struct bpf_xrp_req *req = kern->req;
+
+	if (!req || req->state != XRP_REQ_NEW)
+		return NULL;
+	req->block = kern->data;
+	req->state = XRP_REQ_RUNS;
+	return req;
+}
+
+/**
+ * bpf_xrp_req_free - end a chain
+ * @req: the request
+ *
+ * An end edge from every node. At "taken" the request goes back unread. At "done" and
+ * "done_user" the request completes when the code returns to the driver, and read_xrp()
+ * returns to its caller. At "bh" the request has ended already.
+ */
+__bpf_kfunc void bpf_xrp_req_free(struct bpf_xrp_req *req)
+{
+	/* Nothing was read. The end of the request frees @req, see nvme_xrp_end_io(). */
+	if (req->state == XRP_REQ_NEW) {
+		blk_mq_end_request(req->rq, BLK_STS_IOERR);
+		return;
+	}
+	/* The driver or the block layer runs this code. It goes on when the code returns. */
+	req->state = XRP_REQ_OVER;
+}
+
+/**
+ * bpf_xrp_submit - read the first block of a chain, and resume a coroutine with it
+ * @req: the request, which @frame__coro_suspend holds
+ * @addr: the byte offset of the block on the namespace
+ * @frame__coro_suspend: the frame
+ *
+ * A suspension from "taken" to "done" through the queue "cq". The driver takes the command
+ * of the request to the submission queue of its tag, as nvme_queue_rq() would. It resumes
+ * the frame where the read completes, never in this call.
+ *
+ * The queue takes the invocation back if the read cannot start: @addr is not the offset of
+ * a block, or the command cannot be issued. The destroy function of the frame runs then,
+ * soon after this call. If the last reference of the program is gone, the frame is freed
+ * and the request goes back unread.
+ */
+__bpf_kfunc void bpf_xrp_submit(struct bpf_xrp_req *req, u64 addr, void *frame__coro_suspend)
+{
+	struct request *rq = req->rq;
+	struct nvme_queue *nvmeq = rq->mq_hctx->driver_data;
+	struct nvme_iod *iod = blk_mq_rq_to_pdu(rq);
+	struct bpf_prog *prog = bpf_coro_frame_prog(frame__coro_suspend);
+	struct nvme_xrp_bh *bh;
+	unsigned long flags;
+
+	/* The last reference of the program is gone. Nothing may resume the frame later. */
+	if (IS_ERR(bpf_prog_inc_not_zero(prog))) {
+		bpf_coro_frame_free(frame__coro_suspend);
+		blk_mq_end_request(rq, BLK_STS_IOERR);
+		return;
+	}
+	/* The request holds the program until the chain ends, see nvme_xrp_req_put(). */
+	req->xrp.bpf_prog = prog;
+	if ((addr & (NVME_XRP_BLOCK - 1)) ||
+	    unlikely(!test_bit(NVMEQ_ENABLED, &nvmeq->flags)) ||
+	    unlikely(!nvme_check_ready(&nvmeq->dev->ctrl, rq, true)))
+		goto take_back;
+	rq->__sector = addr >> SECTOR_SHIFT;
+	rq->bio->bi_iter.bi_sector = rq->__sector;
+	/* A request that has started can end at any time, and its end looks for the frame. */
+	req->frame = frame__coro_suspend;
+	req->state = XRP_REQ_WAITS;
+	if (nvme_prep_rq(rq)) {
+		req->frame = NULL;
+		req->state = XRP_REQ_NEW;
+		goto take_back;
+	}
+	spin_lock_irqsave(&nvmeq->sq_lock, flags);
+	nvme_sq_copy_cmd(nvmeq, &iod->cmd);
+	nvme_write_sq_db(nvmeq, true);
+	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
+	return;
+take_back:
+	/*
+	 * A kfunc runs inside a program, so it cannot destroy the frame itself. Softirq does.
+	 * The request is still at "taken", and the destroy function gives it back.
+	 */
+	bh = get_cpu_ptr(&nvme_xrp_bh);
+	bpf_coro_keep(frame__coro_suspend);
+	bpf_coro_destroy_later(frame__coro_suspend, &bh->doomed);
+	queue_work_on(smp_processor_id(), system_bh_wq, &bh->work);
+	put_cpu_ptr(&nvme_xrp_bh);
+}
+
+/**
+ * bpf_xrp_resubmit - read the next block of a chain, and resume the coroutine with it
+ * @req: the request, which @frame__coro_suspend holds
+ * @addr: the byte offset of the block on the namespace
+ * @frame__coro_suspend: the frame
+ *
+ * A suspension from "done" to "done", and from "done_user" to "done_user", through the
+ * queue "cq". The code that calls this runs where a read of the chain completed. When it
+ * has returned, the driver reads the block with the same command, as XRP does.
+ *
+ * The queue takes the invocation back if the chain cannot go on: the read before failed,
+ * @addr is not the offset of a block, or the chain has made NVME_XRP_MAX_HOPS reads. The
+ * destroy function of the frame runs then, and the request completes.
+ */
+__bpf_kfunc void bpf_xrp_resubmit(struct bpf_xrp_req *req, u64 addr, void *frame__coro_suspend)
+{
+	req->next = addr;
+	nvme_xrp_suspend(req, frame__coro_suspend, XRP_REQ_NEXT);
+}
+
+/**
+ * bpf_xrp_bh - resume the coroutine in softirq
+ * @req: the request, which @frame__coro_suspend holds
+ * @frame__coro_suspend: the frame
+ *
+ * A suspension from "done" to "bh" through the queue "bh", for a chain that a program
+ * started. The request ends when the code that calls this has returned, and its tag is
+ * free. Softirq then resumes the frame on the CPU where the request ended. The
+ * continuation is code of an XDP program: it can send a packet that the frame holds. It
+ * ends the invocation with bpf_xrp_req_free().
+ */
+__bpf_kfunc void bpf_xrp_bh(struct bpf_xrp_req *req, void *frame__coro_suspend)
+{
+	nvme_xrp_suspend(req, frame__coro_suspend, XRP_REQ_BH);
+}
+
+/**
+ * bpf_xrp_data - the block that the last read of a chain brought in
+ * @req: the request
+ * @off: an offset into the block
+ * @rdonly_buf_size: the number of bytes wanted there
+ *
+ * An operation at "done" and at "done_user". The block is 512 bytes in a chain that a
+ * program started, and the first page of the buffer of read_xrp() in its chain. The pointer
+ * is valid until the code returns to the driver.
+ *
+ * Returns NULL if there is no block: the read failed, the request ended with no completion,
+ * or the code is a destroy function.
+ */
+__bpf_kfunc u8 *bpf_xrp_data(struct bpf_xrp_req *req, u32 off, const int rdonly_buf_size)
+{
+	u32 len = req->buf ? NVME_XRP_BLOCK : PAGE_SIZE;
+
+	if (!req->block || off > len || rdonly_buf_size > len - off)
+		return NULL;
+	return (u8 *)req->block + off;
+}
+
+/**
+ * bpf_xrp_scratch - the scratch page of the read_xrp() call that a chain belongs to
+ * @req: the request
+ * @rdwr_buf_size: the number of bytes wanted, from the start of the page
+ *
+ * An operation at "done_user". The pointer is valid until the code returns to the driver.
+ *
+ * Returns NULL if @rdwr_buf_size is more than a page.
+ */
+__bpf_kfunc u8 *bpf_xrp_scratch(struct bpf_xrp_req *req, const int rdwr_buf_size)
+{
+	if (rdwr_buf_size > PAGE_SIZE)
+		return NULL;
+	return page_address(req->xrp.scratch_page);
+}
+
+__bpf_kfunc_end_defs();
+
+/*
+ * The edges that act on a request. Every type of program that can hold a request gets all
+ * of them: the node of the request says which of them a program may call, see xrp_graph.h.
+ */
+BTF_KFUNCS_START(nvme_xrp_edge_ids)
+BTF_ID_FLAGS(func, bpf_xrp_req_free, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_xrp_submit, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_xrp_resubmit, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_xrp_bh, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_xrp_data, KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_xrp_scratch, KF_RET_NULL)
+BTF_KFUNCS_END(nvme_xrp_edge_ids)
+
+static const struct btf_kfunc_id_set nvme_xrp_edge_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_xrp_edge_ids,
+};
+
+/* Syscall programs get the handle of a namespace. */
+BTF_KFUNCS_START(nvme_xrp_dev_ids)
+BTF_ID_FLAGS(func, bpf_xrp_dev_get, KF_ACQUIRE | KF_RET_NULL | KF_SLEEPABLE)
+BTF_KFUNCS_END(nvme_xrp_dev_ids)
+
+static const struct btf_kfunc_id_set nvme_xrp_dev_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_xrp_dev_ids,
+};
+
+/*
+ * Syscall and XDP programs open a chain on a handle. An XDP program takes the handle out of
+ * a map.
+ */
+BTF_KFUNCS_START(nvme_xrp_alloc_ids)
+BTF_ID_FLAGS(func, bpf_xrp_dev_put, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_xrp_req_alloc, KF_ACQUIRE | KF_RET_NULL)
+BTF_KFUNCS_END(nvme_xrp_alloc_ids)
+
+static const struct btf_kfunc_id_set nvme_xrp_alloc_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_xrp_alloc_ids,
+};
+
+/*
+ * XRP programs open the chain of their read_xrp(). The continuations of the queue "cq" are
+ * code of an XRP program too, whichever program suspended them.
+ */
+BTF_KFUNCS_START(nvme_xrp_ctx_ids)
+BTF_ID_FLAGS(func, bpf_xrp_req_from_ctx, KF_ACQUIRE | KF_RET_NULL)
+BTF_KFUNCS_END(nvme_xrp_ctx_ids)
+
+static const struct btf_kfunc_id_set nvme_xrp_ctx_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_xrp_ctx_ids,
+};
+
+BTF_ID_LIST(nvme_xrp_dtor_ids)
+BTF_ID(struct, bpf_xrp_dev)
+BTF_ID(func, bpf_xrp_dev_dtor)
+
+static void nvme_xrp_init(void)
+{
+	const struct btf_id_dtor_kfunc dtors[] = {
+		{ .btf_id = nvme_xrp_dtor_ids[0], .kfunc_btf_id = nvme_xrp_dtor_ids[1] },
+	};
+	int cpu, err;
+
+	for_each_possible_cpu(cpu) {
+		struct nvme_xrp_bh *bh = per_cpu_ptr(&nvme_xrp_bh, cpu);
+
+		init_llist_head(&bh->reqs);
+		init_llist_head(&bh->doomed);
+		INIT_WORK(&bh->work, nvme_xrp_bh_work);
+	}
+	/* The graph comes first. No program gets a request before the verifier knows the graph. */
+	nvme_xrp_graph.owner = THIS_MODULE;
+	err = bpf_computation_graph_register(&nvme_xrp_graph) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_xrp_dev_set) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_xrp_alloc_set) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &nvme_xrp_alloc_set) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_XRP, &nvme_xrp_ctx_set) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_xrp_edge_set) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &nvme_xrp_edge_set) ?:
+	      register_btf_kfunc_id_set(BPF_PROG_TYPE_XRP, &nvme_xrp_edge_set) ?:
+	      register_btf_id_dtor_kfuncs(dtors, ARRAY_SIZE(dtors), THIS_MODULE);
+	/*
+	 * The driver serves its disks whatever becomes of the chains of programs. Without BPF
+	 * or BTF there are no kfuncs, and nothing to say.
+	 */
+	if (err && err != -EOPNOTSUPP)
+		pr_warn("nvme: programs cannot follow XRP chains with coroutines: %d\n", err);
+}
+
+static void nvme_xrp_exit(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		flush_work(&per_cpu_ptr(&nvme_xrp_bh, cpu)->work);
+	bpf_computation_graph_unregister(&nvme_xrp_graph);
+}
+
+/*
+ * The code that a completion of @req ran has returned. It ended the chain or suspended its
+ * frame, and the request says which. Returns true if the driver reads the block at
+ * req->next: the frame waits in "cq" again. If the queue cannot take the suspension, the
+ * kernel takes the invocation back here. The completion is outside any program, and "cq"
+ * promises no context.
+ */
+static bool nvme_xrp_go_on(struct bpf_xrp_req *req, struct nvme_ns *ns, bool failed)
+{
+	void *frame = req->frame;
+
+	switch (req->state) {
+	case XRP_REQ_NEXT:
+		if (!failed && req->xrp.count < NVME_XRP_MAX_HOPS &&
+		    !(req->next & ((1ULL << ns->head->lba_shift) - 1))) {
+			req->state = XRP_REQ_WAITS;
+			return true;
+		}
+		req->frame = NULL;
+		nvme_xrp_take_back(req, frame);
+		break;
+	case XRP_REQ_BH:
+		/* The request ends now. nvme_xrp_end_io() hands the frame to softirq. */
+	case XRP_REQ_OVER:
+		break;
+	default:
+		/* The verifier lets no code return with the invocation. */
+		WARN_ON_ONCE(1);
+		req->state = XRP_REQ_OVER;
+	}
+	return false;
+}
+
+/*
+ * The completion of a read of an XRP chain. It runs the XRP program of the bio on the
+ * block, or resumes the coroutine frame that waits for the read. Unless the chain is over,
+ * it then reads the next block with the same command, on the same queue and into the same
+ * buffer, without the block layer. Returns true if the read goes on.
+ */
+static bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *rq, __le16 status)
+{
+	struct nvme_iod *iod = blk_mq_rq_to_pdu(rq);
+	struct nvme_ns *ns = rq->q->queuedata;
+	struct bio *bio = rq->bio;
 	struct xrp_bio *xrp = bio->bi_xrp;
-	struct bpf_xrp_kern ctx = {};
+	struct bpf_xrp_req *req = container_of(xrp, struct bpf_xrp_req, xrp);
+	bool failed = le16_to_cpu(status) >> 1;
+	void *frame = req->frame;
+	const void *block = NULL;
 	unsigned long flags;
 	sector_t sector;
-	u32 ret;
 	u64 addr;
 
-	if (le16_to_cpu(status) >> 1)
-		return false;
+	if (frame) {
+		/* The frame waits in "cq". Its continuation gets no block if the read failed. */
+		if (!failed)
+			block = req->buf ?: page_address(bio_first_page_all(bio));
+		req->frame = NULL;
+		nvme_xrp_run(req, frame, block);
+		if (!nvme_xrp_go_on(req, ns, failed))
+			return false;
+		addr = req->next;
+	} else {
+		struct bpf_xrp_kern ctx = {};
+		u32 ret;
 
-	ctx.data = page_address(bio_first_page_all(bio));
-	ctx.scratch = page_address(xrp->scratch_page);
-	rcu_read_lock();
-	ret = bpf_prog_run(xrp->bpf_prog, &ctx);
-	rcu_read_unlock();
-	if (ret || ctx.done)
-		return false;
-
-	addr = ctx.next_addr[0];
-	if (addr & ((1ULL << ns->head->lba_shift) - 1))
-		return false;
+		/* Only read_xrp() has a program, and it runs until it takes the request. */
+		if (failed || req->rq || req->state != XRP_REQ_NEW)
+			return false;
+		ctx.data = page_address(bio_first_page_all(bio));
+		ctx.scratch = page_address(xrp->scratch_page);
+		ctx.req = req;
+		rcu_read_lock();
+		ret = bpf_prog_run(xrp->bpf_prog, &ctx);
+		rcu_read_unlock();
+		if (req->state != XRP_REQ_NEW) {
+			/* The program took the request, see bpf_xrp_req_from_ctx(). */
+			req->block = NULL;
+			if (!nvme_xrp_go_on(req, ns, false))
+				return false;
+			addr = req->next;
+		} else {
+			if (ret || ctx.done)
+				return false;
+			addr = ctx.next_addr[0];
+			if (addr & ((1ULL << ns->head->lba_shift) - 1))
+				return false;
+		}
+	}
 	sector = (addr >> SECTOR_SHIFT) + xrp->partition_start_sector;
 	xrp->count++;
 	bio->bi_iter.bi_sector = sector;
-	req->__sector = sector;
+	rq->__sector = sector;
 	iod->cmd.rw.slba = cpu_to_le64(nvme_sect_to_lba(ns->head, sector));
 
 	spin_lock_irqsave(&nvmeq->sq_lock, flags);
@@ -4613,6 +5263,7 @@ static int __init nvme_init(void)
 	BUILD_BUG_ON(sizeof(struct nvme_delete_queue) != 64);
 	BUILD_BUG_ON(IRQ_AFFINITY_MAX_SETS < 2);
 
+	nvme_xrp_init();
 	return pci_register_driver(&nvme_driver);
 }
 
@@ -4620,6 +5271,7 @@ static void __exit nvme_exit(void)
 {
 	kfree(nvme_pci_quirk_list);
 	pci_unregister_driver(&nvme_driver);
+	nvme_xrp_exit();
 	flush_workqueue(nvme_wq);
 }
 
@@ -4628,5 +5280,6 @@ MODULE_LICENSE("GPL");
 MODULE_VERSION("1.0");
 MODULE_DESCRIPTION("NVMe host PCIe transport driver");
 MODULE_IMPORT_NS("DMA_BUF");
+MODULE_IMPORT_NS("NVME_TARGET_PASSTHRU");
 module_init(nvme_init);
 module_exit(nvme_exit);
