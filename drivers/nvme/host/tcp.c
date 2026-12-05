@@ -267,6 +267,7 @@ static DEFINE_STATIC_KEY_FALSE(nvme_tcp_bpf_key);
 static bool nvme_tcp_ext_arrive(struct nvme_tcp_request *req, bool last);
 static void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue);
 static void nvme_tcp_ext_start_queue(struct nvme_tcp_queue *queue);
+static void nvme_tcp_ext_bound(u32 ctrl, u32 qid);
 static bool nvme_tcp_ext_timeout(struct request *rq);
 /* The work of some queue runs on a BPF thread, see "The work of a queue on a BPF thread". */
 static DEFINE_STATIC_KEY_FALSE(nvme_tcp_exec_key);
@@ -3785,6 +3786,11 @@ __bpf_kfunc_start_defs();
  * queue. The kernel does not check what @task is, and a task that runs no turns leaves the
  * work of the queue undone until the binding ends.
  *
+ * The bind also ends a stall of the queue "held" of @qid, if an extension is attached to the
+ * controller, see bpf_nvme_tcp_hold(). A thread that takes the work of a queue serves its held
+ * requests as well, and it is driven by kicks: a stalled queue declines every hold, a declined
+ * hold kicks nobody, and so nothing would make the thread ask.
+ *
  * Return: 0. -ENOENT if there is no such queue or it is not live. -EBUSY if the queue is
  * bound already. -EOPNOTSUPP for a queue with TLS. -ENOMEM.
  */
@@ -3858,6 +3864,7 @@ unlock:
 		nvme_tcp_exec_put(exec);
 		return ret;
 	}
+	nvme_tcp_ext_bound(ctrl, qid);
 	bpf_task_wake_direct(task);
 	return 0;
 }
@@ -4212,7 +4219,8 @@ static void nvme_tcp_ext_give(struct nvme_tcp_request *req)
 }
 
 /*
- * The keeper gives a request back: its lease ran out, or its instance was closed. The call
+ * The keeper gives a request back: its lease ran out, the thread that served its instance
+ * ended, or its instance was closed. The kernel sends the request whatever the cause. The call
  * is in a read section of RCU and does not sleep.
  */
 static void nvme_tcp_held_back(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
@@ -4295,6 +4303,29 @@ static noinline void nvme_tcp_ext_start_queue(struct nvme_tcp_queue *queue)
 	mutex_lock(&nvme_tcp_ext_mutex);
 	ext = nvme_tcp_ext_locked();
 	if (ext && ext->ctrl == queue->ctrl)
+		bpf_coro_instance_open(&ext->held[qid]);
+	mutex_unlock(&nvme_tcp_ext_mutex);
+}
+
+/*
+ * A thread was bound to queue @qid of the controller with instance @ctrl. The queue "held" of
+ * it may be stalled: the thread that served it ended, or a lease ran out. It takes no request
+ * then until a program asks it for one. The new thread waits for kicks, and nothing kicks it for
+ * a hold that was declined. So the bind ends the stall: it says who serves the queue now. A
+ * thread that takes nothing out lets a lease run out, and the queue stalls again.
+ *
+ * bpf_coro_instance_open() also opens a closed instance, and only the instance of a live queue
+ * is open. A stop clears LIVE before it closes the instance under the mutex, so a queue that is
+ * live here is closed after this, if it stops.
+ */
+static noinline void nvme_tcp_ext_bound(u32 ctrl, u32 qid)
+{
+	struct nvme_tcp_ext *ext;
+
+	mutex_lock(&nvme_tcp_ext_mutex);
+	ext = nvme_tcp_ext_locked();
+	if (ext && ext->ctrl->ctrl.instance == ctrl && qid < ext->nr_queues &&
+	    test_bit(NVME_TCP_Q_LIVE, &ext->ctrl->queues[qid].flags))
 		bpf_coro_instance_open(&ext->held[qid]);
 	mutex_unlock(&nvme_tcp_ext_mutex);
 }
@@ -4538,8 +4569,10 @@ __bpf_kfunc void bpf_nvme_tcp_send(struct request *rq)
  *
  * Return: true if the queue has the request. False if the kfunc declines, and the program
  * goes on with the request and the frame. It declines for a queue that is not live, a queue
- * that holds BPF_NVME_TCP_HELD_MAX requests, a level out of range, a queue whose programs
- * let a lease run out and have not served it since, and an extension that is being detached.
+ * that holds BPF_NVME_TCP_HELD_MAX requests, a level out of range, a queue that is stalled,
+ * and an extension that is being detached. A queue is stalled when a lease ran out in it, and
+ * when the thread that served it ended. It is until a program asks it for a continuation with
+ * bpf_nvme_tcp_dequeue(), or a thread is bound to the nvme-tcp queue.
  */
 __bpf_kfunc bool bpf_nvme_tcp_hold(void *frame__coro_offer, u32 level, struct bpf_prog_aux *aux)
 {
