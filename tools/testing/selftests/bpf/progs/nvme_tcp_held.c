@@ -53,7 +53,7 @@ int exec_take;
 __u32 held_levels, held_max, held_ms, hz;
 
 /* By arrive(). */
-__u64 arrived, passed, others, held, declined;
+__u64 arrived, passed, others, held, declined, thrown_at_arrive;
 __u64 no_frame[NOFRAME_KINDS];
 /* The holds are numbered. The test holds one request at a time where it looks at the order. */
 __u64 seq;
@@ -151,6 +151,18 @@ static __always_inline void count_no_frame(struct request *rq)
 	__sync_fetch_and_add(&no_frame[kind], 1);
 }
 
+/* A read or write of the test. */
+static __always_inline bool of_test(struct request *rq)
+{
+	return bpf_get_current_pid_tgid() >> 32 == tgid && rq->__sector >= sector_lo &&
+	       rq->__sector < sector_hi;
+}
+
+/*
+ * With MODE_THROW and MODE_THROW_FRAME the kernel unwinds arrive() while it has the request
+ * in its hands: it throws. The landing pad sends the request, as the graph says for the node
+ * "started", and the task that dispatches the request queues it.
+ */
 SEC("struct_ops/arrive")
 void BPF_PROG(arrive, struct request *rq)
 {
@@ -162,17 +174,24 @@ void BPF_PROG(arrive, struct request *rq)
 		bpf_nvme_tcp_send(rq);
 		return;
 	}
+	if (mode == MODE_THROW && of_test(rq)) {
+		__sync_fetch_and_add(&thrown_at_arrive, 1);
+		bpf_throw(0);
+	}
 	f = bpf_coro_frame_alloc_rq(FRAME, rq);
 	if (!f) {
 		count_no_frame(rq);
 		bpf_nvme_tcp_send(rq);
 		return;
 	}
-	if (bpf_get_current_pid_tgid() >> 32 != tgid || rq->__sector < sector_lo ||
-	    rq->__sector >= sector_hi) {
+	if (!of_test(rq)) {
 		__sync_fetch_and_add(&others, 1);
 		bpf_nvme_tcp_send(rq);
 		return;
+	}
+	if (mode == MODE_THROW_FRAME) {
+		__sync_fetch_and_add(&thrown_at_arrive, 1);
+		bpf_throw(0);
 	}
 	/* A block of the test is 8 sectors. */
 	level = ((rq->__sector >> 3) & 3) + level_base;

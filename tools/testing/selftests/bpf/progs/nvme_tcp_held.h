@@ -8,6 +8,8 @@ enum {
 	MODE_PASS,		/* sends it */
 	MODE_HOLD,		/* holds it, at the level that its block and level_base give */
 	MODE_HOLD_TWICE,	/* the same, and the continuation holds it once more */
+	MODE_THROW,		/* throws with it */
+	MODE_THROW_FRAME,	/* throws with it and with its frame */
 };
 
 /* Why a request had no frame */
