@@ -14,6 +14,9 @@
  * a take whose subflow leaves its connection, and the subflow does not leave while a thread
  * has its take. A plain TCP connection cannot ask.
  *
+ * The programs of progs/mptcp_take_fail.c leave the graph of the take, and the verifier does
+ * not load them.
+ *
  * One extension is attached at a time, so the test is serial.
  */
 #include <pthread.h>
@@ -21,6 +24,7 @@
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 #include "mptcp_take.skel.h"
+#include "mptcp_take_fail.skel.h"
 
 #ifndef IPPROTO_MPTCP
 #define IPPROTO_MPTCP 262
@@ -539,6 +543,8 @@ void serial_test_mptcp_take(void)
 	struct netns_obj *netns = NULL;
 	struct bpf_program *exec;
 	struct mptcp_take *skel;
+
+	RUN_TESTS(mptcp_take_fail);
 
 	t.buf = malloc(TOTAL);
 	if (!ASSERT_OK_PTR(t.buf, "malloc"))
