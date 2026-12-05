@@ -11,6 +11,13 @@
 #include <linux/bpf_computation_graph.h>
 
 /*
+ * How long a take may stay pending in a queue, in nanoseconds. The share of the subflow is
+ * data that its connection wants sent, and nobody sends it while the take waits. The kernel
+ * pushes for a take that is still pending after this long.
+ */
+#define MPTCP_TAKE_KEEP_NS	1000000000ULL
+
+/*
  * The path "mptcp_take": one take of a subflow. A take is the push of the share of the
  * subflow: the data of its connection that the scheduler gave it.
  *
@@ -63,11 +70,8 @@ static const char *const mptcp_take_nodes[] = {
 };
 
 static const struct bpf_compute_resource mptcp_take_res[] = {
-	/*
-	 * The data of the connection that the scheduler gave the subflow. Nothing bounds how
-	 * long a take waits for its thread.
-	 */
-	[TAKE_SHARE] = BPF_COMPUTE_RESOURCE("share", BPF_COMPUTE_KEEP_INF),
+	/* The data of the connection that the scheduler gave the subflow. */
+	[TAKE_SHARE] = BPF_COMPUTE_RESOURCE("share", MPTCP_TAKE_KEEP_NS),
 };
 
 static const struct bpf_compute_queue mptcp_take_queues[] = {

@@ -62,9 +62,11 @@
  * continuation out with bpf_mptcp_take_dequeue(), and calls it or drops it with
  * bpf_mptcp_take_drop().
  *
- * The handback. The kernel pushes for a take that no thread ends: a take that is pending
- * when the extension goes away, and a take whose continuation a thread dropped. See
- * mptcp_take_dropped().
+ * The handback. The kernel pushes for a take that no thread ends: a take that is still
+ * pending after MPTCP_TAKE_KEEP_NS, a take that is pending when the extension goes away, and
+ * a take whose continuation a thread dropped. See mptcp_take_dropped(). An instance whose
+ * lease ran out takes nothing until a thread asks it for a take again. The callers push
+ * meanwhile, so threads that are gone cost a connection one lease and no more.
  *
  * The life of a subflow. A take holds a reference to the socket of its subflow. The context
  * of the subflow has the link and the frame of the take, and the push reads the connection.
@@ -119,10 +121,11 @@ static void mptcp_take_run(struct mptcp_subflow_context *subflow)
 }
 
 /*
- * The keeper gives a take back: the extension goes away with the take pending, or a thread
- * dropped the continuation. This is the drop path of the queue, which hands the take back:
- * the kernel pushes. It runs in the work of the instance, in a read section of RCU that the
- * keeper entered before the link turned idle. The push does not sleep.
+ * The keeper gives a take back: its lease ran out, the extension goes away with the take
+ * pending, or a thread dropped the continuation. This is the drop path of the queue, which
+ * hands the take back: the kernel pushes. It runs in the work of the instance, in a read
+ * section of RCU that the keeper entered before the link turned idle. The push does not
+ * sleep.
  */
 static void mptcp_take_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 			       enum bpf_coro_queue_cause cause)
@@ -240,8 +243,9 @@ bpf_coro_frame_alloc_mptcp_subflow(u64 size__k, struct mptcp_subflow_context *su
  * program that is bound to this one takes the continuation out with
  * bpf_mptcp_take_dequeue() and calls it. The kfunc never resumes the frame itself.
  *
- * The kernel hands a take back at once if it cannot wait: the extension is going away, or
- * @queue is out of range. The caller of the entry pushes then, as for a take that ended at
+ * The kernel hands a take back at once if it cannot wait: the lease of the instance ran
+ * out and no thread has asked it for a take since, the extension is going away, or @queue
+ * is out of range. The caller of the entry pushes then, as for a take that ended at
  * "scheduled".
  *
  * The kfunc wakes nobody. The program wakes the thread that serves the instance with
