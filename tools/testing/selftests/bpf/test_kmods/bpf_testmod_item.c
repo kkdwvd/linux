@@ -360,6 +360,18 @@ __bpf_kfunc void bpf_testmod_item_batch_drop(struct bpf_testmod_item_in_batch *c
 	bpf_testmod_item_drop(ITEM_Q_BATCH, cont);
 }
 
+/*
+ * Bind the batch of @key to the calling thread, as the bind kfunc of a path does. The thread
+ * is the server of the batch from here on, though it never finds the batch empty. Returns
+ * what bpf_coro_instance_serve() says: an error if the caller cannot be the server.
+ */
+__bpf_kfunc int bpf_testmod_item_batch_bind(u32 key)
+{
+	if (key >= ITEM_KEYS)
+		return -ERANGE;
+	return bpf_coro_instance_serve(&bpf_testmod_item_insts[ITEM_Q_BATCH][key]);
+}
+
 /* Suspend into the queue "desk", with a frame of the program. Its continuation may sleep. */
 __bpf_kfunc void bpf_testmod_item_desk(void *frame__coro_suspend, struct bpf_testmod_item *item)
 {
