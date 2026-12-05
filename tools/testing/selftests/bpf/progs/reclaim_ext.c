@@ -296,6 +296,52 @@ struct bpf_reclaim_ops reclaim_ext_gather_b64 = {
 	.batch = 64,
 };
 
+/*
+ * The policy of a constant batch and nothing else, for the measurements: a frame for each
+ * folio, which waits for the flush of a staged batch of gather_k folios, and a continuation
+ * that writes. It counts nothing and asks nothing about the folio, so what it costs is what
+ * the path costs. A folio that is declined, or that gets no frame, goes the kernel's way.
+ */
+static __noinline __used void policy_resume(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+static __noinline __used void policy_destroy(void *frame)
+{
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_policy, struct folio *folio, __u32 reason)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	if (f) {
+		f[0] = (__u64)policy_resume;
+		f[1] = (__u64)policy_destroy;
+		f[2] = (__u64)folio;
+		if (bpf_reclaim_gather(f, gather_k))
+			return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy = {
+	.folio = (void *)folio_policy,
+};
+
+/* With staged batches of 64 by default: the kernel that always collects 64, as a policy. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy_b64 = {
+	.folio = (void *)folio_policy,
+	.batch = 64,
+};
+
 /* The null extension: the kernel's own path for every folio. */
 SEC("struct_ops/folio")
 void BPF_PROG(folio_null, struct folio *folio, __u32 reason)

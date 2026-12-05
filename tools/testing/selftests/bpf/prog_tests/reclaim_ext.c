@@ -1503,7 +1503,8 @@ static void test_refused(void)
  *   that stage (c) lost after the flush.
  *
  * The task makes requests to scan with lists of S folios, with an extension whose frames
- * wait for the flush of a batch of K, and whose continuations write. Without an extension
+ * wait for the flush of a batch of K, and whose continuations write: folio_policy() of
+ * progs/reclaim_ext.c, which does nothing else. Without an extension
  * the kernel flushes once for each folio. Cold: the workers do not touch what is reclaimed.
  * Warm: each worker writes to a random page of it every RECLAIM_EXT_WARM_US microseconds,
  * or of its first RECLAIM_EXT_WARM_MB megabytes if that is set. A run ends when it has
@@ -1689,12 +1690,16 @@ static void batch_line(FILE *f, const char *load, const char *arm, int k, __u32 
  * The constant policy against the kernel that it stands for: staged batches of 64 for every
  * folio. "none" is the kernel alone, which is that kernel if it was built with
  * DEFAULT_STAGED_FOLIOS 64. "batch" is the null extension with @batch 64: the kernel's own
- * path with batches of 64. "ext" is the extension whose frames gather 64 and whose
- * continuations write, with @batch 64. The loads are cold and warm as above, and "file": the
- * memory is a file that the child has read, and no extension is asked about its folios.
+ * path with batches of 64. "policy" is the extension whose frames gather 64 and whose
+ * continuations write, with @batch 64, and "ext" is the same with the counters that the
+ * other subtests read, which cost as much as the path. The loads are cold and warm as above,
+ * and "file": the memory is a file that the child has read, and no extension is asked about
+ * its folios.
+ * RECLAIM_EXT_ARMS names the arms to run, for a profile of one.
  */
 static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const char *loads)
 {
+	const char *only = getenv("RECLAIM_EXT_ARMS");
 	static const char * const names[] = { "cold", "warm", "file" };
 	const struct {
 		const char *arm;
@@ -1703,6 +1708,7 @@ static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const c
 		{ "none" },
 		{ "batch", skel->maps.reclaim_null_b64 },
 		{ "ext", skel->maps.reclaim_ext_gather_b64 },
+		{ "policy", skel->maps.reclaim_policy_b64 },
 	};
 	struct batch_run r;
 	int load, round, a;
@@ -1710,11 +1716,15 @@ static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const c
 	for (load = 0; load < ARRAY_SIZE(names); load++) {
 		if (loads && !strstr(loads, names[load]))
 			continue;
-		for (round = 0; round < rounds; round++)
-			for (a = 0; a < ARRAY_SIZE(arms); a++)
+		for (round = 0; round < rounds; round++) {
+			for (a = 0; a < ARRAY_SIZE(arms); a++) {
+				if (only && !strstr(only, arms[a].arm))
+					continue;
 				if (ASSERT_TRUE(batch_one(arms[a].map, 64, 0, load == 1 ? warm_us : 0,
 							  size, load == 2, &r), names[load]))
 					batch_line(f, names[load], arms[a].arm, 64, 0, round, &r);
+			}
+		}
 	}
 }
 
@@ -1724,7 +1734,7 @@ static void test_batch_cost(void)
 	static const __u32 lists[] = { 0, 128, 256, 512 };
 	const char *what = getenv("RECLAIM_EXT_BATCH") ?: "";
 	bool full = !strcmp(what, "full"), compare = !strcmp(what, "compare");
-	struct bpf_map *gather = skel->maps.reclaim_ext_gather;
+	struct bpf_map *gather = skel->maps.reclaim_policy;
 	int rounds = getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 1;
 	int warm_us = getenv("RECLAIM_EXT_WARM_US") ? atoi(getenv("RECLAIM_EXT_WARM_US")) : 400;
 	size_t size = (getenv("RECLAIM_EXT_MB") ? atoi(getenv("RECLAIM_EXT_MB")) : 32) * MB;
