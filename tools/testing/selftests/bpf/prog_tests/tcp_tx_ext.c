@@ -13,6 +13,7 @@
  * label, so the test is serial.
  */
 #include <test_progs.h>
+#include "cap_helpers.h"
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 #include "tcp_tx_ext.skel.h"
@@ -522,6 +523,65 @@ static void test_refused(const char *name, const char *msg)
 	tcp_tx_ext_fail__destroy(fail);
 }
 
+static char cap_log[16 * 1024];
+
+/*
+ * Load @obj as a loader that has no CAP_NET_ADMIN: all of it, or the syscall program @only
+ * alone. Returns what the load returned. The log of the program that failed is in cap_log.
+ */
+static int load_without_cap(struct bpf_object *obj, const struct bpf_program *only)
+{
+	struct bpf_program *prog;
+	struct bpf_map *map;
+	__u64 caps = 0;
+	int err;
+
+	bpf_object__for_each_program(prog, obj) {
+		bpf_program__set_log_buf(prog, cap_log, sizeof(cap_log));
+		if (only && bpf_program__type(prog) != BPF_PROG_TYPE_STRUCT_OPS)
+			bpf_program__set_autoload(prog, prog == only);
+	}
+	/* libbpf loads the members of the struct_ops maps that it creates. */
+	bpf_object__for_each_map(map, obj)
+		if (only && bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
+			bpf_map__set_autocreate(map, false);
+	cap_log[0] = '\0';
+	if (!ASSERT_OK(cap_disable_effective(1ULL << CAP_NET_ADMIN, &caps), "drop CAP_NET_ADMIN"))
+		return 0;
+	err = bpf_object__load(obj);
+	ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_NET_ADMIN");
+	return err;
+}
+
+/*
+ * The path "tcp_tx" states CAP_NET_ADMIN, see net/ipv4/tcp_bpf_tx_graph.h. A loader without
+ * the capability gets no program of the path loaded: the verifier refuses push(), and a
+ * program that takes a push out of the queue "xmit". Every other subtest loads them with
+ * the capability.
+ */
+static void test_capability(void)
+{
+	struct tcp_tx_ext *obj = tcp_tx_ext__open();
+
+	if (!ASSERT_OK_PTR(obj, "open"))
+		return;
+	ASSERT_EQ(load_without_cap(obj->obj, NULL), -EPERM, "the entry, no CAP_NET_ADMIN");
+	ASSERT_HAS_SUBSTR(cap_log,
+			  "the program is an entry of path tcp_tx, which needs capability 12",
+			  "log of the entry");
+	tcp_tx_ext__destroy(obj);
+
+	obj = tcp_tx_ext__open();
+	if (!ASSERT_OK_PTR(obj, "open, server"))
+		return;
+	ASSERT_EQ(load_without_cap(obj->obj, obj->progs.take_stranger), -EPERM,
+		  "a server, no CAP_NET_ADMIN");
+	ASSERT_HAS_SUBSTR(cap_log,
+			  "the program calls a kfunc of path tcp_tx, which needs capability 12",
+			  "log of a server");
+	tcp_tx_ext__destroy(obj);
+}
+
 void serial_test_tcp_tx_ext(void)
 {
 	struct bpf_link *sockops = NULL, *link = NULL, *second;
@@ -533,6 +593,8 @@ void serial_test_tcp_tx_ext(void)
 	for (i = 0; i < ARRAY_SIZE(refused); i++)
 		if (test__start_subtest(refused[i].name))
 			test_refused(refused[i].name, refused[i].msg);
+	if (test__start_subtest("capability"))
+		test_capability();
 
 	cg_fd = test__join_cgroup(CG_NAME);
 	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
