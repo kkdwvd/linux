@@ -1828,6 +1828,24 @@ static struct bpf_reference_state *compute_ref(struct bpf_verifier_state *st,
 }
 
 /*
+ * The program is one of a computation graph, because it does @why: it has a coroutine or
+ * calls a continuation, is an entry of a path or calls a kfunc of one, has a region of
+ * bpf_local_bh_disable(), or is bound to a program whose frames it calls.
+ *
+ * Such a program makes no tail call, and no program array takes it. The target of a tail
+ * call is verified with the context of its own entry, and runs in place of its caller: it
+ * sees neither a region that the caller is in nor the node of an invocation that the caller
+ * holds, and the caller sees nothing of what the target does. check_tail_calls() refuses the
+ * call, also in an extension of such a program, and prog_fd_array_get_ptr() the target.
+ */
+static void mark_compute_prog(struct bpf_verifier_env *env, const char *why)
+{
+	env->prog->aux->compute_prog = true;
+	if (!env->compute_prog_why)
+		env->compute_prog_why = why;
+}
+
+/*
  * Return the context of the code of @st, as a set of BPF_COMPUTE_CTX_*. The first frame has
  * the context that the code starts in. Nothing in a graph adds to it. Inside a region of
  * bpf_local_bh_disable() the code also has BPF_COMPUTE_CTX_BH_OFF, so an edge or a queue that
@@ -6500,12 +6518,24 @@ static int check_coro_calls(struct bpf_verifier_env *env, struct bpf_call_graph 
 
 static int check_tail_calls(struct bpf_verifier_env *env, struct bpf_call_graph *cg)
 {
+	const struct bpf_prog *dst = env->prog->aux->dst_prog;
 	struct bpf_subprog_info *si = env->subprog_info;
+	const char *why = env->compute_prog_why;
 	int s;
+
+	/* an extension program is code of the program that it extends */
+	if (!why && env->prog->type == BPF_PROG_TYPE_EXT && dst && dst->aux->compute_prog)
+		why = "extends such a program";
 
 	for_each_marked_subprog(cg, s, CG_LIVE) {
 		if (!(cg->marks[s] & CG_TAIL_CALL))
 			continue;
+		/* see mark_compute_prog() */
+		if (why) {
+			verbose(env, "tail_calls are not allowed in a program of a computation graph: it %s\n",
+				why);
+			return -EINVAL;
+		}
 		if (si[s].is_cb) {
 			verbose(env, "cannot tail call within callback\n");
 			return -EINVAL;
@@ -14325,6 +14355,7 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return err;
 	}
 	bpf_find_containing_subprog(env, call_idx)->calls_parked = true;
+	mark_compute_prog(env, "calls a continuation");
 	if (!sleeps && !in_rcu_cs(env)) {
 		verbose(env, "a parked coro_frame is called in a read section of RCU\n");
 		return -EACCES;
@@ -18780,12 +18811,15 @@ static int compute_enter(struct bpf_verifier_env *env, struct bpf_verifier_state
 	u8 path = env->compute_entry_path;
 	int i;
 
+	if (aux->coro_prog_cnt)
+		mark_compute_prog(env, "is bound to a program whose frames it calls");
 	if (env->prog->type == BPF_PROG_TYPE_EXT)
 		return 0;
 	if (!path) {
 		st->frame[0]->compute_ctx = compute_prog_ctx(env->prog->type);
 		return 0;
 	}
+	mark_compute_prog(env, "is an entry of a path");
 	st->frame[0]->compute_ctx = entry->ctx;
 	if (entry->node == BPF_COMPUTE_NONE)
 		return 0;
@@ -20121,6 +20155,8 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	 * regions of preemption do. Not on PREEMPT_RT, where local_bh_disable() counts on a task
 	 * that can be preempted, see bh_turn_refused().
 	 */
+	if (bh_disable || bh_enable)
+		mark_compute_prog(env, "has a region with bottom halves off");
 	if ((bh_disable || bh_enable) && bh_turn_refused(env->cur_state)) {
 		verbose(env, "%s cannot be called with IRQs off%s\n", func_name,
 			IS_ENABLED(CONFIG_PREEMPT_RT) ? " or preemption off" : "");
@@ -20221,6 +20257,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (err)
 		return err;
 	declines = compute_call_declines(&cc);
+	if (cc.g)
+		mark_compute_prog(env, "calls a kfunc of a path");
+	if (meta.coro_frames.cnt || is_coro_frame_alloc_kfunc(&meta) ||
+	    bpf_is_coro_frame_kfunc(&meta))
+		mark_compute_prog(env, "has a coroutine");
 
 	/* while the arguments are in their registers */
 	hosted = coro_host_room(&meta) >= 0;
@@ -29769,6 +29810,12 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 			    bpf_check_ext_prologue(log, tgt_prog, btf_id))
 				return -EINVAL;
 
+			/* at the load check_tail_calls() asks, when the program is verified */
+			if (prog->aux->tail_call_reachable && aux->compute_prog) {
+				bpf_log(log,
+					"Extension program makes tail calls, while original is a program of a computation graph\n");
+				return -EINVAL;
+			}
 			tgt_might_sleep = aux->func
 					  ? aux->func[subprog]->aux->might_sleep
 					  : aux->might_sleep;

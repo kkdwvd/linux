@@ -2008,6 +2008,11 @@ struct bpf_prog_aux {
 	bool might_disable_bh;
 	/* a run may leave on another CPU than it started on, see bpf_task_park() */
 	bool may_migrate;
+	/*
+	 * It is a program of a computation graph, see mark_compute_prog() in verifier.c: it
+	 * makes no tail call, and no program array takes it.
+	 */
+	bool compute_prog;
 	bool can_unwind;
 	/* frames of recursive subprogs can be on the stack when it is called */
 	bool in_recursion;
