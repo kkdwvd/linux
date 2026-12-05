@@ -190,6 +190,7 @@ int xdp_parks(struct xdp_md *ctx)
 
 /* The syscall program that is bound to it calls the frame, in a region of its own */
 SEC("syscall")
+__coro_prog(xdp_parks)
 int sys_resumes(void *ctx)
 {
 	struct bpf_coro_syscall *coro;
