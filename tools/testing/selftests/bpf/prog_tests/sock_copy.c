@@ -510,7 +510,6 @@ void serial_test_sock_copy(void)
 	struct network_helper_opts mptcp_opts = { .proto = IPPROTO_MPTCP };
 	struct copy_test t = { .listen_fd = -1, .client = -1, .server = -1, .buf = MAP_FAILED };
 	struct bpf_link *sockops = NULL, *link = NULL;
-	struct bpf_program *exec;
 	struct sock_copy *skel;
 	int cg_fd, i;
 
@@ -519,24 +518,14 @@ void serial_test_sock_copy(void)
 	cg_fd = test__join_cgroup(CG_NAME);
 	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
 		return;
-	skel = sock_copy__open();
-	if (!ASSERT_OK_PTR(skel, "open"))
+	/*
+	 * The body of a worker calls the frames of piece(). The program that creates the
+	 * workers names piece() in its source, and the load binds the two.
+	 */
+	skel = sock_copy__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
 		goto out;
 	t.skel = skel;
-	/*
-	 * The body of a worker calls the frames of piece(), so the program that creates the
-	 * workers is bound to piece(), and loaded after it.
-	 */
-	exec = skel->progs.create_worker;
-	if (!ASSERT_OK(bpf_program__set_load_strategy(exec, BPF_PROG_LOAD_STRATEGY_MANUAL),
-		       "set_load_strategy"))
-		goto out;
-	if (!ASSERT_OK(sock_copy__load(skel), "load"))
-		goto out;
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fd(exec, bpf_program__fd(skel->progs.copy_piece)),
-		       "set_coro_prog_fd") ||
-	    !ASSERT_OK(bpf_program__load(exec), "load create_worker"))
-		goto out;
 
 	skel->bss->queues[0] = Q0;
 	skel->bss->queues[1] = Q1;
