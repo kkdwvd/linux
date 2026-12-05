@@ -41,6 +41,9 @@ struct compute_kfunc {
 	u8 kind;
 };
 
+/* The kind of a kfunc that its path lists and that is no edge, see @kfuncs of the graph. */
+#define COMPUTE_KIND_LISTED	U8_MAX
+
 struct bpf_computation_graph_info {
 	struct bpf_compute_derived d;
 	struct btf *btf;	/* the BTF of the owner */
@@ -58,6 +61,8 @@ struct bpf_computation_graph_info {
 	 */
 	DECLARE_BITMAP(pad, BPF_COMPUTE_MAX_EDGES);
 	u8 path;
+	/* For each kfunc that the graph lists: its entry in bpf_compute_kfuncs. */
+	struct compute_kfunc listed[BPF_COMPUTE_MAX_KFUNCS];
 };
 
 static DECLARE_RWSEM(bpf_compute_sem);
@@ -371,6 +376,53 @@ static int compute_resolve_kfuncs(struct bpf_computation_graph *g,
 	return 0;
 }
 
+/*
+ * Resolve the kfuncs that the graph lists, see @kfuncs. Such a kfunc takes no invocation and
+ * no handle of a queue, and returns none. One that does is an edge: the edge says what
+ * becomes of the invocation, and the verifier follows it. A kfunc belongs to one path.
+ */
+static int compute_resolve_listed(struct bpf_computation_graph *g,
+				  struct bpf_computation_graph_info *info)
+{
+	const struct btf *btf = info->btf;
+	const struct btf_type *proto;
+	u32 i, j, arg, type, ret;
+	const char *name;
+	s32 id;
+
+	for (i = 0; i < g->nr_kfuncs; i++) {
+		name = g->kfuncs[i];
+		id = btf_find_by_name_kind(btf, name, BTF_KIND_FUNC);
+		if (id < 0) {
+			compute_report(NULL, g, "function %s does not exist", name);
+			return -ENOENT;
+		}
+		info->listed[i].id = compute_id(btf, id);
+		if (!compute_of_owner(g, btf, info->listed[i].id)) {
+			compute_report(NULL, g, "kfunc %s is not defined in the module that owns the path",
+				       name);
+			return -EINVAL;
+		}
+		proto = compute_func_proto(btf, id);
+		ret = compute_ptr_struct(btf, proto->type);
+		for (j = 0; j <= g->nr_queues; j++) {
+			type = j < g->nr_queues ? info->handle[j].id : info->obj.id;
+			if (type && (ret == type || compute_count_args(btf, proto, type, &arg)))
+				break;
+		}
+		if (j <= g->nr_queues) {
+			compute_report(NULL, g, "listed kfunc %s takes or returns an invocation or a handle",
+				       name);
+			return -EINVAL;
+		}
+		if (compute_find_kfunc(info->listed[i].id)) {
+			compute_report(NULL, g, "kfunc %s already belongs to another path", name);
+			return -EEXIST;
+		}
+	}
+	return 0;
+}
+
 static int compute_resolve_entries(struct bpf_computation_graph *g,
 				   struct bpf_computation_graph_info *info)
 {
@@ -479,6 +531,7 @@ int bpf_computation_graph_register(struct bpf_computation_graph *g)
 	err = bpf_computation_graph_check(g, &info->d, &ops);
 	err = err ?: compute_resolve_types(g, info);
 	err = err ?: compute_resolve_kfuncs(g, info);
+	err = err ?: compute_resolve_listed(g, info);
 	err = err ?: compute_resolve_entries(g, info);
 	if (err)
 		goto out;
@@ -495,6 +548,12 @@ int bpf_computation_graph_register(struct bpf_computation_graph *g)
 		info->kfunc[i].path = info->path;
 		info->kfunc[i].kind = g->edges[i].kind;
 		hash_add(bpf_compute_kfuncs, &info->kfunc[i].node, compute_id_hash(info->edge[i]));
+	}
+	for (i = 0; i < g->nr_kfuncs; i++) {
+		info->listed[i].path = info->path;
+		info->listed[i].kind = COMPUTE_KIND_LISTED;
+		hash_add(bpf_compute_kfuncs, &info->listed[i].node,
+			 compute_id_hash(info->listed[i].id));
 	}
 	for (i = 0; i < g->nr_queues; i++)
 		bpf_compute_nr_handles += !!g->queues[i].handle;
@@ -528,6 +587,8 @@ void bpf_computation_graph_unregister(struct bpf_computation_graph *g)
 	for (i = 0; i < g->nr_edges; i++)
 		if (info->kfunc[i].path)
 			hash_del(&info->kfunc[i].node);
+	for (i = 0; i < g->nr_kfuncs; i++)
+		hash_del(&info->listed[i].node);
 	for (i = 0; i < g->nr_queues; i++)
 		bpf_compute_nr_handles -= !!g->queues[i].handle;
 	bpf_compute_paths[info->path - 1] = NULL;
@@ -596,10 +657,23 @@ u8 bpf_compute_of_kfunc(const struct btf *btf, u32 kfunc, u8 *kind)
 
 	down_read(&bpf_compute_sem);
 	k = compute_find_kfunc(compute_id(btf, kfunc));
-	if (k) {
+	if (k && k->kind != COMPUTE_KIND_LISTED) {
 		path = k->path;
 		*kind = k->kind;
 	}
+	up_read(&bpf_compute_sem);
+	return path;
+}
+
+u8 bpf_compute_of_listed_kfunc(const struct btf *btf, u32 kfunc)
+{
+	struct compute_kfunc *k;
+	u8 path = 0;
+
+	down_read(&bpf_compute_sem);
+	k = compute_find_kfunc(compute_id(btf, kfunc));
+	if (k && k->kind == COMPUTE_KIND_LISTED)
+		path = k->path;
 	up_read(&bpf_compute_sem);
 	return path;
 }
@@ -904,6 +978,8 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 		compute_show_res(m, g, g->spawns[i].borrows);
 		seq_puts(m, "\n");
 	}
+	for (i = 0; i < g->nr_kfuncs; i++)
+		seq_printf(m, "  kfunc %s\n", g->kfuncs[i]);
 }
 
 /*

@@ -397,6 +397,8 @@ A program takes part in a path if one of these holds:
   ``coro_prog_fds``. It calls the frames of that program.
 - It extends a program that takes part. An extension is code of the program
   that it extends.
+- It calls a kfunc that the graph lists as one that takes no invocation, see
+  2.8.
 
 The verifier refuses the load of such a program if the loader lacks the
 capability. The message is "the program is an entry of path ..., which needs
@@ -409,9 +411,40 @@ namespace owns, so a token does not stand for the capability. The check is
 made when the program is loaded. At run time the caller of a kfunc may be a
 thread of the kernel, which has every capability.
 
-A kfunc that is no edge of a graph is not held to the capability, and
-neither is a struct_ops member that the graph does not list. A subsystem
-states such a kfunc as an edge, and such a member as a server.
+A kfunc that is neither an edge of a graph nor listed in it is not held to
+the capability, and neither is a struct_ops member that the graph does not
+list. A subsystem states such a kfunc as an edge or lists it, and states
+such a member as a server.
+
+2.8 Kfuncs that take no invocation
+----------------------------------
+
+A path has kfuncs that act on no invocation: one binds an executor to a
+queue, one runs a turn in which the kernel serves the queue, one reads a
+count. Such a kfunc takes no invocation and returns none, so it is no edge.
+The graph lists it by name, in ``kfuncs``:
+
+.. code-block:: c
+
+	static const char * const bpf_testmod_job_kfuncs[] = {
+		"bpf_testmod_job_flush",
+	};
+
+	static struct bpf_computation_graph bpf_testmod_job_graph = {
+		...
+		BPF_COMPUTE_KFUNCS(bpf_testmod_job_kfuncs),
+	};
+
+A program that calls a listed kfunc takes part in the path. Whoever loads it
+has the capability of the path, see 2.7, and the program makes no tail call,
+see 4. So the kfunc set of such a kfunc needs no filter that asks for the
+capability.
+
+The graph says nothing else about a listed kfunc. A program calls it at any
+node, and the kfunc states what it needs of its caller with its flags, like
+a kfunc of no path. A kfunc that takes an invocation or a handle of a queue,
+or returns one, is an edge and cannot be listed: the edge says what becomes
+of the invocation. A graph lists 16 kfuncs at most.
 
 3. Who enforces what
 ====================
@@ -458,9 +491,11 @@ message. The rules are:
 9. A queue whose continuations may sleep is served in a task, in a context
    with no atomic property. A custom queue cannot have such continuations.
 10. A capability that the graph states is one that the kernel has.
+11. A kfunc that takes no invocation is listed once, and it is no edge.
 
 Registration also resolves the names against BTF and checks the prototypes of
-the kfuncs.
+the kfuncs. A listed kfunc takes and returns neither the object of the path
+nor a handle of its queues.
 
 3.2 The verifier
 ----------------
