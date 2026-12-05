@@ -40,6 +40,7 @@
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
 #include <linux/blk-crypto.h>
+#include <linux/xrp.h>
 #include <linux/error-injection.h>
 
 #define CREATE_TRACE_POINTS
@@ -367,7 +368,8 @@ int blk_queue_enter(struct request_queue *q, blk_mq_req_flags_t flags)
 			return -ENODEV;
 	}
 
-	rwsem_acquire_read(&q->q_lockdep_map, 0, 0, _RET_IP_);
+	/* An entry that would not have waited waits for no freeze: a trylock to lockdep. */
+	rwsem_acquire_read(&q->q_lockdep_map, 0, !!(flags & BLK_MQ_REQ_NOWAIT), _RET_IP_);
 	rwsem_release(&q->q_lockdep_map, _RET_IP_);
 	return 0;
 }
@@ -625,6 +627,8 @@ static int blk_partition_remap(struct bio *bio)
 		return -EIO;
 	if (bio_sectors(bio)) {
 		bio->bi_iter.bi_sector += p->bd_start_sect;
+		if (bio_flagged(bio, BIO_XRP))
+			bio->bi_xrp->partition_start_sector = p->bd_start_sect;
 		trace_block_bio_remap(bio, p->bd_dev,
 				      bio->bi_iter.bi_sector -
 				      p->bd_start_sect);

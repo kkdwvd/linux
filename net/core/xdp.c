@@ -1453,6 +1453,13 @@ static int __init xdp_frame_kfunc_init(void)
 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &xdp_frame_steal_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &xdp_frame_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &xdp_frame_kfunc_set);
+	/*
+	 * An XRP continuation holds the packet of a lookup that came in through XDP, in the
+	 * NVMe driver's interrupt: it writes the reply into it, and gives it back where the
+	 * lookup fails. bpf_xdp_frame_put() defers that out of hard interrupt context, and
+	 * bpf_xdp_frame_xmit() fails there.
+	 */
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XRP, &xdp_frame_kfunc_set);
 	ret = ret ?: register_btf_id_dtor_kfuncs(dtors, ARRAY_SIZE(dtors), THIS_MODULE);
 	return ret;
 }

@@ -23,6 +23,8 @@
 #include <linux/mount.h>
 #include <linux/fscrypt.h>
 #include <linux/fileattr.h>
+#include <linux/bpf.h>
+#include <linux/filter.h>
 
 #include "internal.h"
 
@@ -599,6 +601,66 @@ SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)
 
 	return error;
 }
+
+#ifdef CONFIG_BPF_SYSCALL
+const struct bpf_prog_ops xrp_prog_ops = {};
+
+static const struct bpf_func_proto *
+xrp_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
+{
+	return bpf_base_func_proto(func_id, prog);
+}
+
+static bool xrp_is_valid_access(int off, int size, enum bpf_access_type type,
+				const struct bpf_prog *prog,
+				struct bpf_insn_access_aux *info)
+{
+	int size_of_field;
+
+	if (off < 0 || size < 0 || off + size > sizeof(struct bpf_xrp))
+		return false;
+
+	switch (off) {
+	case bpf_ctx_range(struct bpf_xrp, done):
+		size_of_field = sizeof_field(struct bpf_xrp, done);
+		if (!bpf_ctx_narrow_access_ok(off, size, size_of_field))
+			return false;
+		break;
+	case bpf_ctx_range(struct bpf_xrp, next_addr):
+		size_of_field = sizeof_field(struct bpf_xrp, next_addr);
+		if (!bpf_ctx_narrow_access_ok(off, size, size_of_field))
+			return false;
+		break;
+	case bpf_ctx_range(struct bpf_xrp, size):
+		size_of_field = sizeof_field(struct bpf_xrp, size);
+		if (!bpf_ctx_narrow_access_ok(off, size, size_of_field))
+			return false;
+		break;
+	case bpf_ctx_range(struct bpf_xrp, data):
+		size_of_field = sizeof_field(struct bpf_xrp, data);
+		if (type != BPF_READ || size != size_of_field || off != offsetof(struct bpf_xrp, data))
+			return false;
+		info->reg_type = PTR_TO_MEM;
+		info->mem_size = PAGE_SIZE;
+		break;
+	case bpf_ctx_range(struct bpf_xrp, scratch):
+		size_of_field = sizeof_field(struct bpf_xrp, scratch);
+		if (type != BPF_READ || size != size_of_field || off != offsetof(struct bpf_xrp, scratch))
+			return false;
+		info->reg_type = PTR_TO_MEM;
+		info->mem_size = PAGE_SIZE;
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
+
+const struct bpf_verifier_ops xrp_verifier_ops = {
+	.get_func_proto = xrp_func_proto,
+	.is_valid_access = xrp_is_valid_access,
+};
+#endif /* CONFIG_BPF_SYSCALL */
 
 #ifdef CONFIG_COMPAT
 /**
