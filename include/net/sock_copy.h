@@ -3,12 +3,16 @@
 #ifndef _NET_SOCK_COPY_H
 #define _NET_SOCK_COPY_H
 
+#include <linux/atomic.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/bvec.h>
 #include <linux/types.h>
 #include <linux/uio.h>
 
-/* The copy of a send, split into pieces. See net/core/sock_copy.c. */
+/* The copy of a send, split into pieces that BPF threads copy. See net/core/sock_copy.c. */
 
+/* The instances of the queue "copy". A program names one by its index. */
+#define SOCK_COPY_QUEUES	64
 /* The most pieces that one run cuts, besides the piece of the sender. */
 #define SOCK_COPY_MAX		7
 /* A send of fewer bytes is not split. A run cuts no piece of fewer bytes. */
@@ -17,31 +21,45 @@
 /* The pages that are pinned at a time: 1 MB of 4 KB pages. */
 #define SOCK_COPY_PAGES		256
 #define SOCK_COPY_SEGS		64
+/* The largest coroutine frame that a piece lends, in bytes, behind the header of the frame. */
+#define SOCK_COPY_PIECE_FRAME	56
 
 /*
- * The label of a socket: two numbers that the protocol keeps for it. The kernel cuts @nr
- * pieces besides the piece of the sender. @first is for whoever places the pieces.
+ * The label of a socket: two numbers that a sockops program sets and the extension reads,
+ * see bpf_sock_copy_sock_bind(). The kernel cuts @nr pieces besides the piece of the sender.
  */
 #define SOCK_COPY_CONF(first, nr)	((((first) + 1) << 8) | (nr))
 #define SOCK_COPY_FIRST(conf)		(((conf) >> 8) - 1)
 #define SOCK_COPY_NR(conf)		((conf) & 0xff)
 
 struct sock_copy;
+struct bpf_sock_copy_ops;
 
 /**
- * struct sock_copy_piece - one piece of a run
+ * struct sock_copy_piece - one piece of a run: the invocation of the path "sock_copy_piece"
+ * @link: the place of the piece in an instance of the queue "copy". The keeper of the queue
+ *	writes it, see <linux/bpf_coro_queue.h>.
+ * @bpf_frame: the room for the coroutine frame of the piece and its header, see
+ *	bpf_coro_frame_alloc_sock_copy_piece()
  * @copy: the copy of the send
  * @off: the first byte of the piece, in the batch
  * @len: the number of bytes
  * @index: the number of the piece in its run, from 1. The sender has piece 0.
+ * @handed: the piece was suspended into a queue, so a thread or the keeper copies it. The
+ *	sender copies a piece without it.
+ *
+ * A program reads @copy, @off, @len and @index.
  */
 struct sock_copy_piece {
+	struct bpf_coro_link link;
+	u64 bpf_frame[(BPF_CORO_FRAME_HDR + SOCK_COPY_PIECE_FRAME) / sizeof(u64)];
 	struct sock_copy *copy;
 	size_t off, len;
 	u32 index;
+	bool handed;
 };
 
-/* The copy of one send. */
+/* The copy of one send. A program reads @first and @nr, the label of the socket. */
 struct sock_copy {
 	struct iov_iter *from;		/* the caller's iterator, which is behind what is planned */
 	struct iov_iter rest;		/* ahead of @from by what is pinned and not planned */
@@ -50,7 +68,9 @@ struct sock_copy {
 	unsigned int nr_pages, nr_segs;
 	bool unpin, native;
 	u32 first, nr;
+	const struct bpf_sock_copy_ops *ops;	/* the extension, while the run is in it */
 	unsigned int pieces;		/* the pieces of the run, with the piece of the sender */
+	atomic_t pending;		/* pieces that were suspended and are not copied */
 	struct {
 		void *dst;
 		size_t off, len;
@@ -58,6 +78,24 @@ struct sock_copy {
 	struct sock_copy_piece piece[SOCK_COPY_MAX + 1];
 	struct page *pages[SOCK_COPY_PAGES];
 	struct bio_vec bvec[SOCK_COPY_PAGES];
+};
+
+/**
+ * struct bpf_sock_copy_ops - an extension that places the pieces of split copies
+ * @piece: The kernel calls it with each piece of a run but the piece of the sender, at the
+ *	node "cut" of the path "sock_copy_piece". The program offers the piece to a queue
+ *	with bpf_sock_copy_enqueue(), or leaves it to the sender with
+ *	bpf_sock_copy_piece_run().
+ *
+ * The member runs in the sender, in its system call, with the socket locked. It does not
+ * sleep. net/core/sock_copy_graph.h has the graph of the path.
+ */
+struct bpf_sock_copy_ops {
+	void (*piece)(struct sock_copy_piece *piece);
+};
+
+/* The handle of a continuation that bpf_sock_copy_dequeue() took out of the queue "copy". */
+struct bpf_sock_copy_cont {
 };
 
 #ifdef CONFIG_BPF_SYSCALL
