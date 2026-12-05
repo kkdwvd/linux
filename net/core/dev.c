@@ -851,7 +851,7 @@ err_out:
 EXPORT_SYMBOL_GPL(dev_fill_forward_path);
 
 /* must be called under rcu_read_lock(), as we dont take a reference */
-static struct napi_struct *napi_by_id(unsigned int napi_id)
+struct napi_struct *napi_by_id(unsigned int napi_id)
 {
 	unsigned int hash = napi_id % HASH_SIZE(napi_hash);
 	struct napi_struct *napi;
@@ -1833,6 +1833,9 @@ static void __dev_close_many(struct list_head *head)
 		 */
 
 		netdev_assert_locked_ops_compat(dev);
+
+		/* Before the driver disables the NAPIs one by one */
+		napi_bpf_unbind_stop(dev);
 
 		if (ops->ndo_stop)
 			ops->ndo_stop(dev);
@@ -5185,15 +5188,190 @@ int weight_p __read_mostly = 64;           /* old backlog weight */
 int dev_weight_rx_bias __read_mostly = 1;  /* bias for backlog weight */
 int dev_weight_tx_bias __read_mostly = 1;  /* bias for output_queue quota */
 
+#ifdef CONFIG_BPF_SYSCALL
+/*
+ * __napi_poll() has more to do than the kernel's own: a NAPI is bound to a BPF kthread, or
+ * an extension is attached, see net/core/napi_bpf.c. Counted, once for either.
+ */
+DEFINE_STATIC_KEY_FALSE(napi_poll_hook_key);
+
+static inline bool napi_poll_hooked(void)
+{
+	return static_branch_unlikely(&napi_poll_hook_key);
+}
+
+/* The NAPI whose poll function this CPU is in, see napi_bpf_schedule(): under the key */
+static DEFINE_PER_CPU(struct napi_struct *, napi_in_poll);
+static DEFINE_MUTEX(napi_bpf_bound_mutex);
+static unsigned int napi_bpf_nr_bound;
+
+static inline void napi_poll_begin(struct napi_struct *napi)
+{
+	__this_cpu_write(napi_in_poll, napi);
+}
+
+static inline void napi_poll_end(void)
+{
+	__this_cpu_write(napi_in_poll, NULL);
+}
+
+/*
+ * A NAPI is about to be bound. The first one has every CPU record the NAPI that it polls,
+ * and waits for the polls that began with nothing recorded: they are over before a NAPI can
+ * be handed to a thread.
+ */
+static void napi_bpf_bound_inc(void)
+{
+	mutex_lock(&napi_bpf_bound_mutex);
+	if (!napi_bpf_nr_bound++) {
+		static_branch_inc(&napi_poll_hook_key);
+		synchronize_rcu();
+	}
+	mutex_unlock(&napi_bpf_bound_mutex);
+}
+
+static void napi_bpf_bound_dec(void)
+{
+	mutex_lock(&napi_bpf_bound_mutex);
+	if (!--napi_bpf_nr_bound)
+		static_branch_dec(&napi_poll_hook_key);
+	mutex_unlock(&napi_bpf_bound_mutex);
+}
+
+/* Schedule a NAPI for the BPF kthread it is bound to, see the comment above
+ * napi_bpf_bind_locked(). Called with irq disabled. Returns false when the
+ * NAPI is not bound, or its thread no longer owns its scheduling, or the
+ * schedule comes from inside a poll that the thread must not run beside.
+ */
+bool napi_bpf_schedule(struct napi_struct *napi)
+{
+	unsigned long new, val = READ_ONCE(napi->state);
+	struct task_struct *thread;
+
+	/* A schedule that comes from inside the poll function of the NAPI, from
+	 * the driver or from napi_complete_done() for a schedule that was
+	 * missed, is for whoever is in that poll. The driver need not be
+	 * through with the NAPI: virtio-net masks the interrupt behind a
+	 * completion that failed. A thread that polled the NAPI on another CPU
+	 * meanwhile and completed it would leave it idle with its interrupt
+	 * masked, for good. So softirq keeps such a NAPI and polls it once
+	 * more, here, and the thread has the next schedule. Unless the thread
+	 * is what this CPU runs, in its own poll or below the softirq that is
+	 * in this one: then it cannot poll before the poll here has returned.
+	 */
+	if ((val & (NAPIF_STATE_THREADED | NAPIF_STATE_BPF)) ==
+	    (NAPIF_STATE_THREADED | NAPIF_STATE_BPF) &&
+	    __this_cpu_read(napi_in_poll) == napi && current != READ_ONCE(napi->thread))
+		return false;
+
+	/* Mark the NAPI as the thread's only while the thread owns its
+	 * scheduling, in one step. Whoever takes the scheduling away clears
+	 * NAPI_STATE_THREADED in one step too and then finds the mark, so a
+	 * scheduled NAPI is never left with a thread that was told to let go.
+	 */
+	do {
+		if ((val & (NAPIF_STATE_THREADED | NAPIF_STATE_BPF)) !=
+		    (NAPIF_STATE_THREADED | NAPIF_STATE_BPF))
+			return false;
+		/* The time the thread is given to poll starts here, and is
+		 * stored before the mark that napi_bpf_watchdog() goes by.
+		 */
+		if (!(val & NAPIF_STATE_SCHED_THREADED))
+			WRITE_ONCE(napi->bpf_stamp, jiffies);
+		new = val | NAPIF_STATE_SCHED_THREADED;
+	} while (!try_cmpxchg(&napi->state, &val, new));
+
+	/* Read the thread after the mark is set. A rebind stores the new
+	 * thread and then looks for the mark, so either this wakes the new
+	 * thread or the rebind does. The pointer is NULL once an unbind has
+	 * taken the NAPI back, mark included. The task is freed after an RCU
+	 * grace period, which disabled interrupts hold off.
+	 */
+	thread = READ_ONCE(napi->thread);
+	if (thread)
+		bpf_task_wake_direct(thread);
+	return true;
+}
+
+/*
+ * Can a poll of @napi wait for its thread with a frame of an extension, in the queue
+ * "thread" of the NAPI? See bpf_napi_enqueue_thread(). Such a poll has no mark, and any
+ * thread of the extension may take it out and poll. Called with interrupts or bottom halves
+ * off.
+ */
+bool napi_bpf_thread_takes(const struct napi_struct *napi)
+{
+	const unsigned long bound = NAPIF_STATE_THREADED | NAPIF_STATE_BPF;
+
+	if ((READ_ONCE(napi->state) & bound) != bound)
+		return false;
+	/*
+	 * A schedule from inside the poll function is for whoever is in that poll, see
+	 * napi_bpf_schedule(). Nothing keeps another thread from the queue until the poll
+	 * function has returned, so the queue takes no such poll, also from its own thread.
+	 */
+	return __this_cpu_read(napi_in_poll) != napi;
+}
+
+/*
+ * Wake the thread that @napi is bound to, if there is one, for a poll that waits in the
+ * queue "thread". Interrupts or bottom halves are off, which keeps the task from being
+ * freed: an unbind puts it after an RCU grace period.
+ */
+void napi_bpf_wake(const struct napi_struct *napi)
+{
+	struct task_struct *thread = READ_ONCE(napi->thread);
+
+	if (thread)
+		bpf_task_wake_direct(thread);
+}
+#else
+static inline bool napi_poll_hooked(void)
+{
+	return false;
+}
+
+static inline void napi_poll_begin(struct napi_struct *napi)
+{
+}
+
+static inline void napi_poll_end(void)
+{
+}
+#endif
+
+/* Queue @napi for softirq on this CPU. Called with irq disabled */
+static inline void __napi_schedule_local(struct softnet_data *sd, struct napi_struct *napi)
+{
+	DEBUG_NET_WARN_ON_ONCE(!list_empty(&napi->poll_list));
+	list_add_tail(&napi->poll_list, &sd->poll_list);
+	WRITE_ONCE(napi->list_owner, smp_processor_id());
+	/* If not called from net_rx_action()
+	 * we have to raise NET_RX_SOFTIRQ.
+	 */
+	if (!sd->in_net_rx_action)
+		raise_softirq_irqoff(NET_RX_SOFTIRQ);
+}
+
 /* Called with irq disabled */
 static inline void ____napi_schedule(struct softnet_data *sd,
 				     struct napi_struct *napi)
 {
+	unsigned long val = READ_ONCE(napi->state);
 	struct task_struct *thread;
 
 	lockdep_assert_irqs_disabled();
 
-	if (test_bit(NAPI_STATE_THREADED, &napi->state)) {
+	/* One read tells the two kinds of thread apart: an unbind clears both
+	 * bits at once, so they are never seen as a kernel thread's.
+	 */
+	if (val & NAPIF_STATE_THREADED) {
+		if (val & NAPIF_STATE_BPF) {
+			if (napi_bpf_schedule(napi))
+				return;
+			goto use_local_napi;
+		}
+
 		/* Paired with smp_mb__before_atomic() in
 		 * napi_enable()/netif_set_threaded().
 		 * Use READ_ONCE() to guarantee a complete
@@ -5212,15 +5390,26 @@ static inline void ____napi_schedule(struct softnet_data *sd,
 	}
 
 use_local_napi:
-	DEBUG_NET_WARN_ON_ONCE(!list_empty(&napi->poll_list));
-	list_add_tail(&napi->poll_list, &sd->poll_list);
-	WRITE_ONCE(napi->list_owner, smp_processor_id());
-	/* If not called from net_rx_action()
-	 * we have to raise NET_RX_SOFTIRQ.
-	 */
-	if (!sd->in_net_rx_action)
-		raise_softirq_irqoff(NET_RX_SOFTIRQ);
+	__napi_schedule_local(sd, napi);
 }
+
+#ifdef CONFIG_BPF_SYSCALL
+/*
+ * The two placements that an extension can ask for besides the thread of the NAPI, see
+ * net/core/napi_bpf.c: softirq on this CPU whatever the NAPI is bound to, and the kernel's
+ * own choice. Called with irq disabled.
+ */
+void napi_schedule_local(struct napi_struct *napi)
+{
+	lockdep_assert_irqs_disabled();
+	__napi_schedule_local(this_cpu_ptr(&softnet_data), napi);
+}
+
+void napi_schedule_native(struct napi_struct *napi)
+{
+	____napi_schedule(this_cpu_ptr(&softnet_data), napi);
+}
+#endif
 
 #ifdef CONFIG_RPS
 
@@ -5504,6 +5693,18 @@ static void trigger_rx_softirq(void *data)
 }
 
 /*
+ * __napi_schedule_irqoff() for the NAPI of a backlog. It belongs to no device, so no
+ * extension gets its polls, and the code is the same as in a tree with no extension.
+ */
+static inline void backlog_schedule_irqoff(struct napi_struct *n)
+{
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		__napi_schedule(n);
+	else
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
+}
+
+/*
  * After we queued a packet into sd->input_pkt_queue,
  * we need to make sure this queue is serviced soon.
  *
@@ -5520,7 +5721,7 @@ static void napi_schedule_rps(struct softnet_data *sd)
 #ifdef CONFIG_RPS
 	if (sd != mysd) {
 		if (use_backlog_threads()) {
-			__napi_schedule_irqoff(&sd->backlog);
+			backlog_schedule_irqoff(&sd->backlog);
 			return;
 		}
 
@@ -5535,7 +5736,7 @@ static void napi_schedule_rps(struct softnet_data *sd)
 		return;
 	}
 #endif /* CONFIG_RPS */
-	__napi_schedule_irqoff(&mysd->backlog);
+	backlog_schedule_irqoff(&mysd->backlog);
 }
 
 void kick_defer_list_purge(unsigned int cpu)
@@ -5547,7 +5748,7 @@ void kick_defer_list_purge(unsigned int cpu)
 		backlog_lock_irq_save(sd, &flags);
 
 		if (!__test_and_set_bit(NAPI_STATE_SCHED, &sd->backlog.state))
-			__napi_schedule_irqoff(&sd->backlog);
+			backlog_schedule_irqoff(&sd->backlog);
 
 		backlog_unlock_irq_restore(sd, flags);
 
@@ -5655,6 +5856,25 @@ bad_dev:
 	dev_core_stats_rx_dropped_inc(skb->dev);
 	kfree_skb_reason(skb, reason);
 	return NET_RX_DROP;
+}
+
+/*
+ * enqueue_to_backlog() for the queue "backlog" of the path of a packet, see
+ * net/core/napi_bpf.c. Returns false if the queue is full or the device is down. The caller
+ * keeps @skb then, and nothing is dropped or counted. The queue is read without its lock,
+ * as the kernel reads it first. If it fills right after that, or the limit of a flow is
+ * reached, the packet is taken and dropped, as the kernel drops its own.
+ */
+bool backlog_enqueue(struct sk_buff *skb, int cpu)
+{
+	struct softnet_data *sd = &per_cpu(softnet_data, cpu);
+	unsigned int qtail;
+
+	if (skb_queue_len_lockless(&sd->input_pkt_queue) > READ_ONCE(net_hotdata.max_backlog) ||
+	    !netif_running(skb->dev))
+		return false;
+	enqueue_to_backlog(skb, cpu, &qtail);
+	return true;
 }
 
 static struct netdev_rx_queue *netif_get_rxqueue(struct sk_buff *skb)
@@ -6914,7 +7134,9 @@ static int process_backlog(struct napi_struct *napi, int quota)
 		while ((skb = __skb_dequeue(&sd->process_queue))) {
 			local_unlock_nested_bh(&softnet_data.process_queue_bh_lock);
 			rcu_read_lock();
-			__netif_receive_skb(skb);
+			/* An extension steered the packet here. Its continuation goes on with it. */
+			if (!rx_ext_backlogged(skb) || !rx_ext_steered(skb))
+				__netif_receive_skb(skb);
 			rcu_read_unlock();
 			if (++work >= quota) {
 				rps_input_queue_head_add(sd, work);
@@ -6951,6 +7173,17 @@ static int process_backlog(struct napi_struct *napi, int quota)
 	return work;
 }
 
+/*
+ * A NAPI is scheduled while an extension is attached. If @n has the extension, its program
+ * says where the poll waits, see net/core/napi_bpf.c. Interrupts are off. This is a function
+ * of its own, so that the kernel's code is the same as in a tree with no extension.
+ */
+static noinline void napi_ext_schedule(struct napi_struct *n)
+{
+	if (!napi_ext_enter(n, BPF_NAPI_SCHEDULE))
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
+}
+
 /**
  * __napi_schedule - schedule for receive
  * @n: entry to schedule
@@ -6963,7 +7196,10 @@ void __napi_schedule(struct napi_struct *n)
 	unsigned long flags;
 
 	local_irq_save(flags);
-	____napi_schedule(this_cpu_ptr(&softnet_data), n);
+	if (napi_ext_attached())
+		napi_ext_schedule(n);
+	else
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
 	local_irq_restore(flags);
 }
 EXPORT_SYMBOL(__napi_schedule);
@@ -7012,10 +7248,12 @@ EXPORT_SYMBOL(napi_schedule_prep);
  */
 void __napi_schedule_irqoff(struct napi_struct *n)
 {
-	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
-		____napi_schedule(this_cpu_ptr(&softnet_data), n);
-	else
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
 		__napi_schedule(n);
+	else if (napi_ext_attached())
+		napi_ext_schedule(n);
+	else
+		____napi_schedule(this_cpu_ptr(&softnet_data), n);
 }
 EXPORT_SYMBOL(__napi_schedule_irqoff);
 
@@ -7411,6 +7649,693 @@ static enum hrtimer_restart napi_watchdog(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+#ifdef CONFIG_BPF_SYSCALL
+static int napi_threaded_poll_once(struct napi_struct *napi, bool busy_poll,
+				   bool *repoll);
+
+/* NAPI polled by a BPF kthread.
+ *
+ * Threaded NAPI gives every NAPI a kernel thread of its own, which the
+ * schedule path wakes and which polls until the NAPI is complete. A BPF
+ * program that wants to decide where and when NAPIs are polled, by a pool of
+ * threads whose size follows the load, say, binds a NAPI to one of its BPF
+ * kthreads instead. The thread takes the place of the kernel's: napi->thread
+ * points to it, NAPI_STATE_THREADED routes the schedule path to it, and
+ * NAPI_STATE_SCHED_THREADED says the NAPI is scheduled and its to poll.
+ * NAPI_STATE_BPF tells the two kinds of thread apart. Several NAPIs may be
+ * bound to one thread.
+ *
+ * The schedule path wakes the thread with bpf_task_wake_direct(), since the
+ * thread sleeps in bpf_task_park() between polls. The wake names no NAPI. The
+ * thread knows which NAPIs it was given and asks for each.
+ *
+ * The NAPI stays the device's. NAPI_STATE_BPF and napi->thread change under
+ * the netdev lock only, and napi_disable() and a change of the threaded
+ * setting unbind first, so the device and its administrator never wait for a
+ * program. Scheduling is taken away from the thread by clearing
+ * NAPI_STATE_THREADED, after which the schedule path queues the NAPI for
+ * softirq as it does for any other. A NAPI that was scheduled for the thread
+ * at that point is scheduled again, for softirq.
+ *
+ * napi_bpf_poll() is one round of service. Its caller claims the NAPI with
+ * NAPI_STATE_BPF_POLLING for the length of the driver's poll, which is what
+ * keeps two callers out of the driver at once: the thread a NAPI was bound to
+ * and the thread it has just moved to, or a thread polling a NAPI that is not
+ * its own to help. The claim succeeds only while the thread side owns the
+ * scheduling, so a NAPI that was taken away is not polled from here again. If
+ * it is taken away during the driver's poll, the poller passes it on to
+ * softirq when it lets go of the claim, and an unbind waits for that.
+ *
+ * A poll with BPF_NAPI_POLL_F_BUSY keeps NAPI_STATE_IN_BUSY_POLL set, as the
+ * kernel's busy polling does: napi_complete_done() then leaves the NAPI
+ * scheduled and the driver does not unmask its interrupt, so the thread can
+ * poll again, at once or after a sleep of its choosing, without an interrupt
+ * in between. While the NAPI is scheduled for the thread the bit belongs to
+ * the thread side, and it is cleared together with the mark, so softirq never
+ * receives a NAPI it could not complete.
+ *
+ * A program is trusted to be memory safe, not to poll. A NAPI that stays
+ * scheduled for its thread is one whose interrupt stays masked, with or
+ * without a busy poll, so a thread that stops polling stalls the queue.
+ * napi_bpf_watchdog() looks at every bound NAPI periodically and takes the
+ * scheduling away from a thread that has left a NAPI scheduled and unpolled
+ * for NAPI_BPF_STALL. The NAPI stays bound, polls of it fail with -ECANCELED,
+ * and a new bind gives the scheduling back.
+ *
+ * Whether a schedule of a bound NAPI is for the thread at all is no setting of
+ * the binding. A queue that sees a packet now and then is served more cheaply
+ * by softirq, in the interrupt's wake, and the same queue under load is better
+ * off with the thread: an extension at the step where the NAPI is scheduled
+ * decides that for each schedule, see net/core/napi_bpf.c.
+ *
+ * The binding holds a reference on the thread's rcu_users, the count a task
+ * kptr holds, so that the task is freed only after an RCU grace period has
+ * passed since the unbind and the schedule path may use the pointer with
+ * interrupts disabled.
+ */
+
+/*
+ * The kernel has a NAPI that is scheduled, and places its poll itself. A NAPI whose thread
+ * has lost the scheduling goes to softirq. The invocation of an extension is over, and no
+ * extension is asked again.
+ */
+static void napi_bpf_pass_on(struct napi_struct *napi)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	____napi_schedule(this_cpu_ptr(&softnet_data), napi);
+	local_irq_restore(flags);
+}
+
+/* Take the scheduling of @napi away from its BPF thread by clearing @bits:
+ * NAPI_STATE_THREADED, and NAPI_STATE_BPF with it to unbind. A NAPI scheduled
+ * for the thread goes to softirq: from here, or, while a poller is in the
+ * driver, from napi_bpf_release() once the poller is out. Returns false for a
+ * NAPI that is not bound.
+ */
+static bool napi_bpf_revoke(struct napi_struct *napi, unsigned long bits)
+{
+	unsigned long new, val = READ_ONCE(napi->state);
+
+	do {
+		/* Unbound meanwhile: NAPI_STATE_THREADED may be the kernel's. */
+		if (!(val & NAPIF_STATE_BPF))
+			return false;
+		new = val & ~bits;
+		/* Softirq must be able to complete what was scheduled for the
+		 * thread, so a busy poll ends with the mark. Without the mark
+		 * NAPI_STATE_IN_BUSY_POLL is a socket's and stays.
+		 */
+		if ((val & (NAPIF_STATE_SCHED_THREADED | NAPIF_STATE_BPF_POLLING)) ==
+		    NAPIF_STATE_SCHED_THREADED)
+			new &= ~(NAPIF_STATE_SCHED_THREADED | NAPIF_STATE_IN_BUSY_POLL);
+	} while (!try_cmpxchg(&napi->state, &val, new));
+
+	/* NAPI_STATE_SCHED is still set and now ours to pass on. */
+	if ((val & (NAPIF_STATE_SCHED_THREADED | NAPIF_STATE_BPF_POLLING)) ==
+	    NAPIF_STATE_SCHED_THREADED)
+		napi_bpf_pass_on(napi);
+	return true;
+}
+
+/* How long a NAPI may stay scheduled for its BPF thread without a poll. Long
+ * against any sleep a poller takes between polls and against a thread that is
+ * preempted, since the thread loses the NAPI over it.
+ */
+#define NAPI_BPF_STALL	HZ
+
+static void napi_bpf_watchdog(struct timer_list *t)
+{
+	struct napi_struct *napi = timer_container_of(napi, t, bpf_timer);
+	const unsigned long stuck = NAPIF_STATE_BPF | NAPIF_STATE_THREADED |
+				    NAPIF_STATE_SCHED_THREADED;
+	unsigned long val = READ_ONCE(napi->state);
+
+	/* Unbound: a bind starts the timer again. It keeps running for a NAPI
+	 * whose scheduling it took away, until a new bind.
+	 */
+	if (!(val & NAPIF_STATE_BPF))
+		return;
+
+	/* A poller in the driver stores the stamp before it drops the claim. */
+	if ((val & (stuck | NAPIF_STATE_BPF_POLLING)) == stuck &&
+	    time_after(jiffies, READ_ONCE(napi->bpf_stamp) + NAPI_BPF_STALL)) {
+		if (net_ratelimit())
+			netdev_warn(napi->dev,
+				    "NAPI %u not polled by its BPF thread, back to softirq\n",
+				    napi->napi_id);
+		napi_bpf_revoke(napi, NAPIF_STATE_THREADED);
+		napi_bpf_forget_work(napi);
+	}
+
+	mod_timer(t, jiffies + NAPI_BPF_STALL / 2);
+}
+
+/* Claim @napi for one call of the driver's poll, which is a busy poll if
+ * @busy.
+ */
+static int napi_bpf_claim(struct napi_struct *napi, bool busy)
+{
+	unsigned long new, val = READ_ONCE(napi->state);
+
+	do {
+		if (!(val & NAPIF_STATE_BPF))
+			return -ENOENT;
+		if (!(val & NAPIF_STATE_THREADED))
+			return -ECANCELED;
+		if (val & NAPIF_STATE_BPF_POLLING)
+			return -EBUSY;
+
+		new = val | NAPIF_STATE_BPF_POLLING;
+		if (val & NAPIF_STATE_SCHED_THREADED) {
+			if (busy)
+				new |= NAPIF_STATE_IN_BUSY_POLL;
+			else
+				new &= ~NAPIF_STATE_IN_BUSY_POLL;
+		} else {
+			/* Only a busy poll starts on a NAPI nobody scheduled,
+			 * which it takes as socket busy polling takes an idle
+			 * NAPI. A NAPI that softirq, a socket or a pending
+			 * napi_disable() holds is theirs.
+			 */
+			if (!busy || (val & (NAPIF_STATE_SCHED | NAPIF_STATE_DISABLE)))
+				return -EAGAIN;
+			new |= NAPIF_STATE_SCHED | NAPIF_STATE_SCHED_THREADED |
+			       NAPIF_STATE_IN_BUSY_POLL;
+		}
+	} while (!try_cmpxchg(&napi->state, &val, new));
+
+	return 0;
+}
+
+/*
+ * Let go of the claim on @napi. Returns true if the NAPI is still scheduled
+ * for its thread. Inline in both callers, so that napi_bpf_poll() has no call
+ * for it.
+ */
+static __always_inline bool napi_bpf_release(struct napi_struct *napi)
+{
+	unsigned long new, val = READ_ONCE(napi->state);
+	struct task_struct *thread;
+
+	do {
+		new = val & ~NAPIF_STATE_BPF_POLLING;
+		/* Taken away during the poll, see napi_bpf_revoke(). A NAPI
+		 * the driver completed carries no mark any more, and may be a
+		 * socket's busy poll by now, whose NAPI_STATE_IN_BUSY_POLL
+		 * stays.
+		 */
+		if (!(val & NAPIF_STATE_THREADED) && (val & NAPIF_STATE_SCHED_THREADED))
+			new &= ~(NAPIF_STATE_SCHED_THREADED | NAPIF_STATE_IN_BUSY_POLL);
+	} while (!try_cmpxchg(&napi->state, &val, new));
+
+	if (!(val & NAPIF_STATE_SCHED_THREADED))
+		return false;
+	if (!(val & NAPIF_STATE_THREADED)) {
+		napi_bpf_pass_on(napi);
+		return false;
+	}
+
+	/* The NAPI's thread may have asked for the NAPI during this poll and
+	 * gone back to sleep when it found the claim taken: it was woken for a
+	 * schedule from within the driver's poll, or the NAPI moved to it.
+	 * Its next round is due now.
+	 */
+	thread = READ_ONCE(napi->thread);
+	if (thread && thread != current)
+		bpf_task_wake_direct(thread);
+	return true;
+}
+
+/*
+ * The result of a turn, for the thread of a NAPI.
+ *
+ * A thread that serves the queue "thread" of its NAPI calls a continuation of the extension,
+ * and that code runs the driver's poll, see napi_bpf_poll_owned(). The work goes to the
+ * continuation. The thread wants it too, as it gets the work of a poll that it runs
+ * natively: it decides by it when to poll next. So the poll leaves its work in
+ * napi_struct::bpf_thread_work, and the thread's next napi_bpf_poll() returns that in place
+ * of a poll.
+ *
+ * The word has the work plus one, and above it the thread that polled. 0 means no result.
+ * - Only a turn on the thread of the NAPI writes the word. A program that serves the queue
+ *   elsewhere leaves nothing, and touches nothing.
+ * - Only the thread that left a result takes it. A NAPI that moves to another thread
+ *   meanwhile gives that one nothing.
+ * - The word has one result, of one driver's poll, and never a sum. The next turn of the
+ *   thread replaces it: with its work if it polled, and with nothing if it handed the poll
+ *   back to the kernel.
+ * - The kernel forgets the result where it takes the NAPI from the thread: at a bind and
+ *   an unbind, and where it takes back a poll that the thread did not serve.
+ */
+static u64 napi_bpf_work_word(int work)
+{
+	return (u64)task_pid_nr(current) << 32 | (min(work, BPF_NAPI_POLL_WORK_MASK) + 1);
+}
+
+/**
+ * napi_bpf_leave_work() - a turn of a thread with the pending poll of a NAPI is over
+ * @napi: NAPI context
+ * @work: what the driver's poll did, or -1 if the turn handed the poll back to the kernel
+ *
+ * The caller took the poll out of the queue "thread" of @napi. If it is the thread of the
+ * NAPI, its next napi_bpf_poll() returns @work, or polls as ever for -1.
+ */
+void napi_bpf_leave_work(struct napi_struct *napi, int work)
+{
+	if (READ_ONCE(napi->thread) == current)
+		atomic64_set(&napi->bpf_thread_work, work < 0 ? 0 : napi_bpf_work_word(work));
+}
+
+/*
+ * Take the result that the last turn of this thread left in @napi. Returns false if there
+ * is none. The result says "more" if the NAPI is scheduled for its thread now: natively, or
+ * with a frame in the queue "thread". Either way the thread has a reason to come again.
+ */
+static bool napi_bpf_take_work(struct napi_struct *napi, int *ret)
+{
+	const unsigned long marked = NAPIF_STATE_BPF | NAPIF_STATE_THREADED |
+				     NAPIF_STATE_SCHED_THREADED;
+	u64 val;
+
+	/* A turn is the work of a program of the path "napi", see napi_ext_loaded(). */
+	if (!napi_ext_loaded() || READ_ONCE(napi->thread) != current)
+		return false;
+	val = atomic64_read(&napi->bpf_thread_work);
+	if (!val || val >> 32 != (u32)task_pid_nr(current) ||
+	    !atomic64_try_cmpxchg(&napi->bpf_thread_work, &val, 0))
+		return false;
+	*ret = (u32)val - 1;
+	if ((READ_ONCE(napi->state) & marked) == marked || napi_ext_waits(napi))
+		*ret |= BPF_NAPI_POLL_MORE;
+	return true;
+}
+
+/**
+ * napi_bpf_poll() - one round of service of a NAPI bound to a BPF kthread
+ * @napi_id: ID of the NAPI
+ * @flags: BPF_NAPI_POLL_F_BUSY or 0
+ *
+ * Call the driver's poll once if the NAPI is scheduled for its thread. The
+ * NAPI's own thread is expected to call this, but any caller is safe, and a
+ * caller that is not the NAPI's thread leaves a NAPI that needs another round
+ * to that thread, which it wakes.
+ *
+ * Without BPF_NAPI_POLL_F_BUSY the driver completes the NAPI and unmasks its
+ * interrupt once a poll finds less work than the budget, and the next
+ * interrupt schedules the NAPI and wakes its thread. With it the NAPI stays
+ * scheduled and the interrupt masked whatever the poll finds, until a poll
+ * without the flag, and the caller decides when to poll next. Such a poll also
+ * takes a NAPI that is not scheduled at all, so that a thread can start
+ * polling without waiting for an interrupt.
+ *
+ * The thread of the NAPI may have served the queue "thread" of the NAPI since
+ * its last call: it called a continuation of an extension, which ran the
+ * driver's poll with bpf_napi_poll_run(). Then this call polls nothing, with
+ * either value of @flags. It returns the result of that poll: the work, ORed
+ * with BPF_NAPI_POLL_MORE if the NAPI is scheduled for its thread by now. See
+ * napi_bpf_leave_work().
+ *
+ * A poll of the NAPI may wait in the queue "thread" with a frame of an
+ * extension. It is the poll of the program that takes it out of the queue, and
+ * this call leaves it there, with either value of @flags. It polls nothing and
+ * returns BPF_NAPI_POLL_MORE with no work, so that the caller looks at the
+ * queue again.
+ *
+ * Return: the work done, at most BPF_NAPI_POLL_WORK_MASK, ORed with
+ * BPF_NAPI_POLL_MORE if the NAPI is still scheduled for its thread and should
+ * be polled again, which it always is after a busy poll. -EAGAIN if the NAPI
+ * is not scheduled for its thread, -EBUSY if another caller is polling it,
+ * -ENOENT if no NAPI with this ID is bound, -ECANCELED if it is bound but its
+ * scheduling was taken away from the thread, -EINVAL for unknown @flags.
+ */
+int napi_bpf_poll(unsigned int napi_id, u64 flags)
+{
+	bool busy = flags & BPF_NAPI_POLL_F_BUSY;
+	struct napi_struct *napi;
+	bool repoll = false;
+	int ret;
+
+	if (flags & ~(u64)BPF_NAPI_POLL_F_BUSY)
+		return -EINVAL;
+
+	rcu_read_lock();
+	napi = napi_by_id(napi_id);
+	/* The poll that a continuation ran on this thread stands for this one. */
+	if (napi && napi_bpf_take_work(napi, &ret)) {
+		rcu_read_unlock();
+		return ret;
+	}
+	ret = napi ? napi_bpf_claim(napi, busy) : -ENOENT;
+	/*
+	 * A poll that waits in the queue "thread" with a frame of an extension has no mark,
+	 * and it is not this call's to run. The program that takes it out of the queue resumes
+	 * the code of the extension. The caller learns that the NAPI wants its thread: it
+	 * polled nothing, and it comes again.
+	 */
+	if (ret == -EAGAIN && napi_ext_waits(napi))
+		ret = BPF_NAPI_POLL_MORE;
+	if (!ret) {
+		ret = napi_threaded_poll_once(napi, busy, &repoll);
+		WRITE_ONCE(napi->bpf_stamp, jiffies);
+		ret = min(ret, BPF_NAPI_POLL_WORK_MASK);
+		/* A NAPI taken away during the poll goes to softirq here. */
+		local_bh_disable();
+		if (napi_bpf_release(napi))
+			ret |= BPF_NAPI_POLL_MORE;
+		local_bh_enable();
+	}
+	rcu_read_unlock();
+	return ret;
+}
+
+/**
+ * napi_bpf_claim_owned() - claim a NAPI for the poll of the owner of its poll
+ * @napi: NAPI context
+ *
+ * The caller took the poll out of the queue "thread" of the NAPI, so it owns
+ * NAPI_STATE_SCHED and no other poll begins. A poll that is ending may hold the claim
+ * still: it used its budget, and the extension put the next poll into the queue from
+ * behind it. This waits until that poller is out, with bottom halves off as the poller has
+ * them.
+ */
+void napi_bpf_claim_owned(struct napi_struct *napi)
+{
+	while (test_and_set_bit(NAPI_STATE_BPF_POLLING, &napi->state))
+		cpu_relax();
+}
+
+/**
+ * napi_bpf_poll_owned() - one round of service of a NAPI by the owner of its poll
+ * @napi: NAPI context
+ *
+ * The continuation of a poll that waited in the queue "thread" calls the driver here, see
+ * bpf_napi_poll_run(). The caller owns NAPI_STATE_SCHED, has the claim from
+ * napi_bpf_claim_owned(), and has bottom halves off. The NAPI has no mark: the poll was
+ * the caller's alone.
+ *
+ * The claim is held for the length of the driver's poll, as napi_bpf_poll() holds it. The
+ * driver may schedule the NAPI from inside its poll, and the kernel may mark that poll for
+ * the thread: no other caller polls before this one is out of the driver.
+ *
+ * A poll that used its budget enters the extension for the next one, as every poll does. If
+ * the extension leaves the next poll to the poller, the kernel places it as it places a
+ * NAPI that was scheduled: natively at the thread, or in softirq.
+ *
+ * The work is left for the thread of the NAPI, if that is the caller: its next
+ * napi_bpf_poll() returns it, see napi_bpf_leave_work().
+ *
+ * Return: the work done.
+ */
+int napi_bpf_poll_owned(struct napi_struct *napi)
+{
+	bool repoll = false;
+	int work;
+
+	work = napi_threaded_poll_once(napi, false, &repoll);
+	if (repoll)
+		napi_bpf_pass_on(napi);
+	WRITE_ONCE(napi->bpf_stamp, jiffies);
+	/* Before the claim goes: the next poll leaves its result behind this one. */
+	napi_bpf_leave_work(napi, work);
+	/* A NAPI that was marked and taken away during the poll goes to softirq here. */
+	napi_bpf_release(napi);
+	return work;
+}
+
+/**
+ * napi_bpf_bind_locked() - make a BPF kthread the thread that polls a NAPI
+ * @napi: NAPI context
+ * @task: the BPF kthread
+ *
+ * Route the scheduling of @napi to @task. A NAPI that is bound already moves
+ * to @task, which is woken if the NAPI is scheduled, and a NAPI whose
+ * scheduling was taken away from its thread is given back. A NAPI that
+ * softirq is polling at the time stays there until it completes.
+ *
+ * Return: 0 on success, -EBUSY if @napi is in the kernel's threaded mode,
+ * -EOPNOTSUPP if it cannot be polled by a thread, -ESRCH if @task is not a BPF
+ * kthread, or one whose callback has returned or that is being stopped,
+ * -ENOMEM if the first bind of @napi finds no memory for what it keeps for a
+ * thread.
+ */
+int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task)
+{
+	struct task_struct *old = napi->thread;
+	int err;
+
+	netdev_assert_locked(napi->dev);
+
+	if (test_bit(NAPI_STATE_PERCPU, &napi->state))
+		return -EOPNOTSUPP;
+	if (old && !test_bit(NAPI_STATE_BPF, &napi->state))
+		return -EBUSY;
+	if (!bpf_kthread_alive(task))
+		return -ESRCH;
+	/* Before anything changes: the first bind of a NAPI allocates. */
+	err = napi_ext_bind_alloc(napi);
+	if (err)
+		return err;
+
+	if (old != task) {
+		if (!refcount_inc_not_zero(&task->rcu_users))
+			return -ESRCH;
+		WRITE_ONCE(napi->thread, task);
+	}
+
+	/* The thread gets the full time to poll a NAPI that is scheduled for
+	 * it already. The timer may be pending, from the binding this replaces.
+	 */
+	WRITE_ONCE(napi->bpf_stamp, jiffies);
+	mod_timer(&napi->bpf_timer, jiffies + NAPI_BPF_STALL / 2);
+
+	/*
+	 * The queue "thread" of the NAPI takes polls, before a schedule can see the bits. What
+	 * a turn of the last binding left is no result of this one.
+	 */
+	napi_bpf_forget_work(napi);
+	napi_ext_bind(napi);
+
+	/* Order the thread before the bits that send the schedule path to it,
+	 * and before the load of the mark below, see napi_bpf_schedule().
+	 * NAPI_STATE_BPF goes first: with NAPI_STATE_THREADED alone the
+	 * schedule path would wake the task as a kernel NAPI thread.
+	 */
+	if (!test_bit(NAPI_STATE_BPF, &napi->state))
+		napi_bpf_bound_inc();
+	smp_mb__before_atomic();
+	set_bit(NAPI_STATE_BPF, &napi->state);
+	set_bit(NAPI_STATE_THREADED, &napi->state);
+
+	/*
+	 * The thread is stored, and the queue is asked under its lock. An enqueue puts a poll
+	 * in under that lock and then loads the thread. So the look finds the poll, or the
+	 * enqueue wakes @task.
+	 */
+	if (test_bit(NAPI_STATE_SCHED_THREADED, &napi->state) || napi_ext_look(napi))
+		bpf_task_wake_direct(task);
+
+	if (old && old != task)
+		put_task_struct_rcu_user(old);
+
+	/* A thread on its way out gives back the NAPIs it finds bound to it
+	 * and binds no more. Ask only now that the thread is in the NAPI, so
+	 * that a thread that began to exit after the check above either found
+	 * this NAPI or is found out here.
+	 */
+	if (!bpf_kthread_alive(task)) {
+		napi_bpf_unbind_locked(napi);
+		return -ESRCH;
+	}
+	return 0;
+}
+
+/*
+ * napi_bpf_unbind_locked() but for the wait that ends it. Returns true if that wait is due:
+ * the caller calls napi_ext_unbound() before it lets go of the lock of the device, so that
+ * nothing changes how the NAPI is polled before the wait is over. A caller that unbinds many
+ * NAPIs of a device waits once, behind the last of them.
+ */
+static bool __napi_bpf_unbind_locked(struct napi_struct *napi)
+{
+	struct task_struct *thread;
+	bool wait;
+
+	/* Callers that change the threaded setting of a device nobody can
+	 * see yet hold no lock, and such a device has no bound NAPI.
+	 */
+	if (!test_bit(NAPI_STATE_BPF, &napi->state))
+		return false;
+
+	netdev_assert_locked(napi->dev);
+	thread = napi->thread;
+
+	/* NAPI_STATE_BPF goes with the scheduling, in one step: from here on
+	 * no poll claims the NAPI. A NAPI that was scheduled for the thread is
+	 * polled by softirq on this CPU before this returns.
+	 */
+	local_bh_disable();
+	napi_bpf_revoke(napi, NAPIF_STATE_THREADED | NAPIF_STATE_BPF);
+	local_bh_enable();
+
+	/*
+	 * A poll that waits in the queue "thread" with a frame of an extension goes to softirq
+	 * as well. This waits for a continuation that a thread took out of the queue, until
+	 * the kfunc that ends the poll has taken it from the program. That kfunc may still run,
+	 * and call the driver, until the wait that the caller owes is over.
+	 */
+	wait = napi_ext_unbind(napi);
+
+	/* A poller that was in the driver's poll at the revocation finishes
+	 * that call.
+	 */
+	might_sleep();
+	while (test_bit(NAPI_STATE_BPF_POLLING, &napi->state))
+		usleep_range(20, 200);
+	/* The next bind forgets what a kfunc of the queue leaves behind this. */
+	napi_bpf_forget_work(napi);
+
+	/* The watchdog does not start itself again once it has seen
+	 * NAPI_STATE_BPF clear.
+	 */
+	timer_delete_sync(&napi->bpf_timer);
+
+	WRITE_ONCE(napi->thread, NULL);
+	put_task_struct_rcu_user(thread);
+	napi_bpf_bound_dec();
+	return wait;
+}
+
+/**
+ * napi_bpf_unbind_locked() - return a NAPI from its BPF kthread to softirq
+ * @napi: NAPI context
+ *
+ * Does nothing for a NAPI that is not bound.
+ */
+void napi_bpf_unbind_locked(struct napi_struct *napi)
+{
+	if (__napi_bpf_unbind_locked(napi))
+		napi_ext_unbound();
+}
+
+/*
+ * Unbind the NAPIs of @dev that are bound to @task, or all that are bound for NULL, and
+ * wait once for all of them. napi_bpf_unbind_locked() for each would wait as often.
+ */
+static void napi_bpf_unbind_many(struct net_device *dev, const struct task_struct *task)
+{
+	struct napi_struct *napi;
+	bool wait = false;
+
+	list_for_each_entry(napi, &dev->napi_list, dev_list) {
+		if (!task || napi->thread == task)
+			wait |= __napi_bpf_unbind_locked(napi);
+	}
+	if (wait)
+		napi_ext_unbound();
+}
+
+/**
+ * napi_bpf_unbind_dev() - return every NAPI of a device from its BPF kthread to softirq
+ * @dev: the device. The caller has its lock, or nobody can see the device yet.
+ *
+ * For a caller that goes over the NAPIs of the device: one wait for all of them.
+ */
+void napi_bpf_unbind_dev(struct net_device *dev)
+{
+	napi_bpf_unbind_many(dev, NULL);
+}
+
+/**
+ * napi_bpf_unbind_stop() - unbind the NAPIs of a device before its driver stops it
+ * @dev: the device, before ndo_stop()
+ *
+ * The driver disables its NAPIs one after the other, and each disable unbinds its NAPI and
+ * waits. With every NAPI unbound here, with one wait, the driver finds none that is bound.
+ * A NAPI that is bound behind this is left to its disable.
+ */
+void napi_bpf_unbind_stop(struct net_device *dev)
+{
+	/* The key is off unless a NAPI is bound to a BPF kthread, of this device or another. */
+	if (!napi_poll_hooked())
+		return;
+	netdev_lock_ops_to_full(dev);
+	napi_bpf_unbind_many(dev, NULL);
+	netdev_unlock_full_to_ops(dev);
+}
+
+/**
+ * napi_bpf_by_id_lock() - find a NAPI by ID in any namespace, lock its device
+ * @napi_id: ID of the NAPI
+ *
+ * netdev_napi_by_id_lock() for a caller that is not confined to a network
+ * namespace: a BPF kthread is in the initial one whoever created it, and the
+ * programs that bind NAPIs are loaded with CAP_NET_ADMIN over all of them.
+ * netdev_unlock() must be called to release the device.
+ *
+ * Return: the NAPI with its device locked, NULL if there is none.
+ */
+struct napi_struct *napi_bpf_by_id_lock(unsigned int napi_id)
+{
+	struct napi_struct *napi;
+	struct net *net = NULL;
+
+	rcu_read_lock();
+	napi = napi_by_id(napi_id);
+	if (napi)
+		net = maybe_get_net(dev_net_rcu(napi->dev));
+	rcu_read_unlock();
+	if (!net)
+		return NULL;
+
+	napi = netdev_napi_by_id_lock(net, napi_id);
+	put_net(net);
+	return napi;
+}
+
+/**
+ * napi_bpf_release_task() - unbind every NAPI bound to an exiting BPF kthread
+ * @task: the BPF kthread, which accepts no new binding any more
+ *
+ * May sleep.
+ */
+void napi_bpf_release_task(struct task_struct *task)
+{
+	struct napi_struct *napi;
+	struct net_device *dev;
+	int bkt;
+
+	might_sleep();
+
+	/*
+	 * One device per pass, since the netdev lock is taken outside of the RCU read section
+	 * that finds a NAPI. The lock keeps the NAPIs of @dev, and the pass unbinds those that
+	 * are bound to @task, with one wait. Every pass ends with one NAPI fewer bound to
+	 * @task: this unbinds the one that was found, or its device did meanwhile.
+	 */
+	for (;;) {
+		dev = NULL;
+		rcu_read_lock();
+		hash_for_each_rcu(napi_hash, bkt, napi, napi_hash_node) {
+			if (READ_ONCE(napi->thread) != task)
+				continue;
+			dev = napi->dev;
+			dev_hold(dev);
+			break;
+		}
+		rcu_read_unlock();
+		if (!dev)
+			return;
+
+		netdev_lock(dev);
+		napi_bpf_unbind_many(dev, task);
+		netdev_unlock(dev);
+		dev_put(dev);
+	}
+}
+#endif /* CONFIG_BPF_SYSCALL */
+
 static void napi_stop_kthread(struct napi_struct *napi)
 {
 	unsigned long val, new;
@@ -7470,6 +8395,9 @@ static void napi_set_threaded_state(struct napi_struct *napi,
 int napi_set_threaded(struct napi_struct *napi,
 		      enum netdev_napi_threaded threaded)
 {
+	/* The setting is the administrator's: a BPF thread gives way to it. */
+	napi_bpf_unbind_locked(napi);
+
 	if (threaded) {
 		if (!napi->thread) {
 			int err = napi_kthread_create(napi);
@@ -7506,6 +8434,9 @@ int netif_set_threaded(struct net_device *dev,
 	int i, err = 0;
 
 	netdev_assert_locked_or_invisible(dev);
+
+	/* The setting is the administrator's: the BPF threads give way, with one wait. */
+	napi_bpf_unbind_dev(dev);
 
 	if (threaded) {
 		list_for_each_entry(napi, &dev->napi_list, dev_list) {
@@ -7834,6 +8765,11 @@ void netif_napi_add_weight_locked(struct net_device *dev,
 	INIT_LIST_HEAD(&napi->poll_list);
 	INIT_HLIST_NODE(&napi->napi_hash_node);
 	hrtimer_setup(&napi->timer, napi_watchdog, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED);
+#ifdef CONFIG_BPF_SYSCALL
+	timer_setup(&napi->bpf_timer, napi_bpf_watchdog, 0);
+	/* Nothing for a BPF thread until the first bind, see napi_ext_bind_alloc(). */
+	napi->bpf_thread = NULL;
+#endif
 	gro_init(&napi->gro);
 	napi->skb = NULL;
 	napi->poll = poll;
@@ -7842,6 +8778,7 @@ void netif_napi_add_weight_locked(struct net_device *dev,
 				weight);
 	napi->weight = weight;
 	napi->dev = dev;
+	napi_ext_add(napi);
 #ifdef CONFIG_NETPOLL
 	napi->poll_owner = -1;
 #endif
@@ -7875,6 +8812,12 @@ void napi_disable_locked(struct napi_struct *n)
 
 	might_sleep();
 	netdev_assert_locked(n->dev);
+
+	/* Take the NAPI back from a BPF thread first: softirq then polls what
+	 * was scheduled for the thread, and clears NAPI_STATE_SCHED for the
+	 * wait below.
+	 */
+	napi_bpf_unbind_locked(n);
 
 	set_bit(NAPI_STATE_DISABLE, &n->state);
 
@@ -7976,6 +8919,7 @@ void __netif_napi_del_locked(struct napi_struct *napi)
 
 	list_del_rcu(&napi->dev_list);
 	napi_free_frags(napi);
+	napi_ext_del(napi);
 
 	gro_cleanup(&napi->gro);
 
@@ -7986,7 +8930,12 @@ void __netif_napi_del_locked(struct napi_struct *napi)
 }
 EXPORT_SYMBOL(__netif_napi_del_locked);
 
-static int __napi_poll(struct napi_struct *n, bool *repoll)
+/*
+ * @hooked: a NAPI is bound to a BPF kthread or an extension is attached, and the poll has
+ * more to do than the kernel's own, see napi_poll_hook_key. Compiled once for each, so that
+ * the kernel's own is as it is with none of this in the tree.
+ */
+static __always_inline int ____napi_poll(struct napi_struct *n, bool *repoll, const bool hooked)
 {
 	int work, weight;
 
@@ -8000,10 +8949,22 @@ static int __napi_poll(struct napi_struct *n, bool *repoll)
 	 */
 	work = 0;
 	if (napi_is_scheduled(n)) {
-		work = n->poll(n, weight);
-		trace_napi_poll(n, work, weight);
+		/*
+		 * A poll that is pending with a frame of an extension goes on in its
+		 * continuation. The kernel calls the driver unless the continuation did.
+		 */
+		if (hooked) {
+			napi_poll_begin(n);
+			work = napi_ext_has_poll(n) ? napi_ext_poll(n) : -1;
+		}
+		if (!hooked || work < 0) {
+			work = n->poll(n, weight);
+			trace_napi_poll(n, work, weight);
 
-		xdp_do_check_flushed(n);
+			xdp_do_check_flushed(n);
+		}
+		if (hooked)
+			napi_poll_end();
 	}
 
 	if (unlikely(work > weight))
@@ -8048,9 +9009,35 @@ static int __napi_poll(struct napi_struct *n, bool *repoll)
 		return work;
 	}
 
+	/*
+	 * The kernel owes the NAPI its next poll, which is a new invocation for an extension.
+	 * A busy poll of a thread holds the NAPI itself, and enters nothing.
+	 */
+	if (hooked && napi_ext_attached() && !test_bit(NAPI_STATE_IN_BUSY_POLL, &n->state)) {
+		int entered = napi_ext_enter(n, BPF_NAPI_REPOLL);
+
+		if (entered) {
+			if (entered == NAPI_EXT_REPOLLS)
+				*repoll = true;
+			return work;
+		}
+	}
+
 	*repoll = true;
 
 	return work;
+}
+
+static noinline int __napi_poll_hooked(struct napi_struct *n, bool *repoll)
+{
+	return ____napi_poll(n, repoll, true);
+}
+
+static int __napi_poll(struct napi_struct *n, bool *repoll)
+{
+	if (napi_poll_hooked())
+		return __napi_poll_hooked(n, repoll);
+	return ____napi_poll(n, repoll, false);
 }
 
 static int napi_poll(struct napi_struct *n, struct list_head *repoll)
@@ -8102,43 +9089,78 @@ static int napi_thread_wait(struct napi_struct *napi)
 	return -1;
 }
 
+/* One round of service of @napi by the thread that polls it: the driver's poll
+ * with bottom halves disabled, and the per-CPU work that softirq does around
+ * it. With @busy_poll the NAPI stays scheduled across the driver's poll, so
+ * the packets GRO held back are flushed here and not in napi_complete_done().
+ * Returns the work done, and sets @repoll when the budget ran out and the
+ * NAPI wants another round.
+ */
+static int napi_threaded_poll_once(struct napi_struct *napi, bool busy_poll,
+				   bool *repoll)
+{
+	struct bpf_net_context __bpf_net_ctx, *bpf_net_ctx;
+	struct softnet_data *sd;
+	void *have;
+	int work, cpu;
+
+	local_bh_disable();
+	bpf_net_ctx = bpf_net_ctx_set(&__bpf_net_ctx);
+
+	sd = this_cpu_ptr(&softnet_data);
+	sd->in_napi_threaded_poll = true;
+
+	/* The poll owns @napi on this CPU with bottom halves disabled, as
+	 * softirq does once ____napi_schedule() has put it on the CPU's list:
+	 * let page_pool put the pages freed meanwhile in its direct cache.
+	 * Free the skbs other CPUs deferred to this one now, as
+	 * net_rx_action() does before each poll, so that the NAPI's own go
+	 * there too: a poll that completes lets the NAPI go before the
+	 * flush below.
+	 */
+	cpu = smp_processor_id();
+	WRITE_ONCE(napi->list_owner, cpu);
+	skb_defer_free_flush();
+
+	have = netpoll_poll_lock(napi);
+	work = __napi_poll(napi, repoll);
+	netpoll_poll_unlock(have);
+
+	sd->in_napi_threaded_poll = false;
+	barrier();
+
+	if (sd_has_rps_ipi_waiting(sd)) {
+		local_irq_disable();
+		net_rps_action_and_irq_enable(sd);
+	}
+	skb_defer_free_flush();
+	bpf_net_ctx_clear(bpf_net_ctx);
+
+	/* When busy poll is enabled, the old packets are not flushed in
+	 * napi_complete_done. So flush them here.
+	 */
+	if (busy_poll)
+		gro_flush_normal(&napi->gro, HZ >= 1000);
+
+	/* Unless napi_complete_done() let the NAPI go, and maybe softirq
+	 * on another CPU took it since.
+	 */
+	if (READ_ONCE(napi->list_owner) == cpu)
+		WRITE_ONCE(napi->list_owner, -1);
+	local_bh_enable();
+
+	return work;
+}
+
 static void napi_threaded_poll_loop(struct napi_struct *napi,
 				    unsigned long *busy_poll_last_qs)
 {
 	unsigned long last_qs = busy_poll_last_qs ? *busy_poll_last_qs : jiffies;
-	struct bpf_net_context __bpf_net_ctx, *bpf_net_ctx;
-	struct softnet_data *sd;
 
 	for (;;) {
 		bool repoll = false;
-		void *have;
 
-		local_bh_disable();
-		bpf_net_ctx = bpf_net_ctx_set(&__bpf_net_ctx);
-
-		sd = this_cpu_ptr(&softnet_data);
-		sd->in_napi_threaded_poll = true;
-
-		have = netpoll_poll_lock(napi);
-		__napi_poll(napi, &repoll);
-		netpoll_poll_unlock(have);
-
-		sd->in_napi_threaded_poll = false;
-		barrier();
-
-		if (sd_has_rps_ipi_waiting(sd)) {
-			local_irq_disable();
-			net_rps_action_and_irq_enable(sd);
-		}
-		skb_defer_free_flush();
-		bpf_net_ctx_clear(bpf_net_ctx);
-
-		/* When busy poll is enabled, the old packets are not flushed in
-		 * napi_complete_done. So flush them here.
-		 */
-		if (busy_poll_last_qs)
-			gro_flush_normal(&napi->gro, HZ >= 1000);
-		local_bh_enable();
+		napi_threaded_poll_once(napi, busy_poll_last_qs, &repoll);
 
 		/* Call cond_resched here to avoid watchdog warnings. */
 		if (repoll || busy_poll_last_qs) {
