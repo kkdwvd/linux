@@ -181,12 +181,21 @@ static struct bpf_computation_graph bpf_testmod_job_graph = {
  * syscall program runs in a task, so it takes a continuation out and calls it inside a
  * region of bpf_local_bh_disable(). The continuation ends the turn with
  * bpf_testmod_turn_done(), and that edge needs bottom halves off too.
+ *
+ * A program can mark an open turn. A marked turn must not wait: its mark has a keep time of
+ * 0 and needs no context, so code in a task may hold it, and does not sleep with it.
  */
 
 /* nodes */
 enum {
 	TURN_OPEN,	/* bpf_testmod_turn_open() returns the turn here */
 	TURN_ROUND,	/* resumed by a syscall program, with bottom halves off */
+	TURN_MARKED,	/* marked: it must not wait */
+};
+
+/* resources */
+enum {
+	TURN_MARK,
 };
 
 /* queues */
@@ -197,6 +206,11 @@ enum {
 static const char *const bpf_testmod_turn_nodes[] = {
 	[TURN_OPEN] = "open",
 	[TURN_ROUND] = "round",
+	[TURN_MARKED] = "marked",
+};
+
+static const struct bpf_compute_resource bpf_testmod_turn_res[] = {
+	[TURN_MARK] = BPF_COMPUTE_RESOURCE("mark", 0),
 };
 
 static const struct bpf_compute_queue bpf_testmod_turn_queues[] = {
@@ -213,12 +227,15 @@ static const struct bpf_compute_edge bpf_testmod_turn_edges[] = {
 	BPF_COMPUTE_END("bpf_testmod_turn_done", TURN_ROUND, .ctx = BPF_COMPUTE_CTX_BH_OFF),
 	BPF_COMPUTE_END("bpf_testmod_turn_abandon", BPF_COMPUTE_ANY,
 			.flags = BPF_COMPUTE_E_ABANDON),
+	BPF_COMPUTE_OP("bpf_testmod_turn_mark", TURN_OPEN, TURN_MARKED, .acq = BIT(TURN_MARK)),
+	BPF_COMPUTE_OP("bpf_testmod_turn_unmark", TURN_MARKED, TURN_OPEN, .rel = BIT(TURN_MARK)),
 };
 
 static struct bpf_computation_graph bpf_testmod_turn_graph = {
 	.name = "testmod_turn",
 	.obj = "bpf_testmod_turn",
 	BPF_COMPUTE_NODES(bpf_testmod_turn_nodes),
+	BPF_COMPUTE_RESOURCES(bpf_testmod_turn_res),
 	BPF_COMPUTE_QUEUES(bpf_testmod_turn_queues),
 	BPF_COMPUTE_EDGES(bpf_testmod_turn_edges),
 };
