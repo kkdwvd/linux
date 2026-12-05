@@ -42,6 +42,9 @@ enum {
 };
 /* What exec_run() does with a continuation. */
 enum { EXEC_RUN, EXEC_DROP, EXEC_NO_ROUND };
+/* What scan_req() does with a request, and what scan_work() does with a continuation. */
+enum { SCAN_QUEUE, SCAN_INLINE, SCAN_BACK };
+enum { WORK_RUN, WORK_DROP };
 
 static char log_buf[1 << 20];
 static struct reclaim_ext *skel;
@@ -1378,6 +1381,234 @@ static void test_round(void)
 }
 
 /*
+ * A worker of the queue "scan": a thread of the test that runs scan_work() in a loop, on a
+ * CPU of its own, and rests for a moment when it had nothing.
+ */
+static pthread_t scan_thread;
+static bool scan_on, scan_stop;
+
+static void *scan_worker(void *arg)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int fd = bpf_program__fd(skel->progs.scan_work);
+
+	pin(nr_cpus > 2 ? 2 : nr_cpus - 1);
+	while (!scan_stop) {
+		if (bpf_prog_test_run_opts(fd, &opts) || !opts.retval)
+			usleep(200);
+	}
+	return NULL;
+}
+
+static bool scan_worker_start(int mode)
+{
+	skel->bss->work_mode = mode;
+	scan_stop = false;
+	scan_on = ASSERT_OK(pthread_create(&scan_thread, NULL, scan_worker, NULL), "pthread_create");
+	return scan_on;
+}
+
+static void scan_worker_stop(void)
+{
+	scan_stop = true;
+	if (scan_on)
+		pthread_join(scan_thread, NULL);
+	scan_on = false;
+}
+
+static void scan_reset(int scan_mode, __u32 key)
+{
+	counts_reset(MODE_NATIVE);
+	skel->bss->scan_mode = scan_mode;
+	skel->bss->scan_key = key;
+	skel->bss->scan_entered = skel->bss->scan_queued = 0;
+	skel->bss->scan_declined = skel->bss->scan_inline = 0;
+	skel->bss->scan_ran = skel->bss->scan_dropped = 0;
+	skel->bss->scan_asked = skel->bss->scan_freed = 0;
+}
+
+/* Wait for @v to reach @want, for 10 s at most. */
+static bool reaches(const __u64 *v, __u64 want)
+{
+	int i;
+
+	for (i = 0; i < 10000 && *(volatile const __u64 *)v < want; i++)
+		usleep(1000);
+	return *(volatile const __u64 *)v >= want;
+}
+
+/* A request of scan_post() for @nr_pages of the cgroup, into the queue of @key. */
+static bool post(__u32 key, __u64 nr_pages)
+{
+	struct scan_args args = { .nr_pages = nr_pages, .swappiness = -1 };
+
+	skel->bss->scan_key = key;
+	return ASSERT_EQ(run_prog(skel->progs.scan_post, &args, sizeof(args)), 0, "scan_post");
+}
+
+/*
+ * A program makes a request and gives it to the workers. Nothing happens until a worker
+ * comes. The worker runs the scan, and the folios enter folio() in it.
+ */
+static void test_request(void)
+{
+	__u64 nr_pages = CHILD_SIZE / page_size / 2;
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 5);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach") || !post(5, nr_pages))
+		goto out;
+	usleep(20000);
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no worker, no scan");
+	ASSERT_EQ(skel->bss->entries, 0, "no worker, no folio");
+	if (!scan_worker_start(WORK_RUN))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 1), "the worker ran the scan");
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_ran, 1, "one scan");
+	ASSERT_EQ(skel->bss->scan_asked, nr_pages, "pages asked");
+	ASSERT_GT(skel->bss->scan_freed, 0, "pages reclaimed");
+	ASSERT_GT(skel->bss->entries, 0, "folios entered in the worker");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], skel->bss->entries, "why");
+	st = ext_stats();
+	ASSERT_EQ(st->requests + st->requests_folded + st->requests_handed_back, 0, "counters");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "request: %llu pages asked, %llu reclaimed, %llu folios entered\n",
+			skel->bss->scan_asked, skel->bss->scan_freed, skel->bss->entries);
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * One request waits for a memcg in a key. The next ones for that key become part of it:
+ * the worker gets one continuation, which asks for the pages of all of them. Another key
+ * has a request of its own.
+ */
+static void test_request_fold(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 6);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	if (!post(6, 1000) || !post(6, 2000) || !post(6, 3000))
+		goto out;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_folded, 2, "folded");
+	if (!post(7, 500))
+		goto out;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_folded, 2, "another key does not fold");
+	/* The worker serves the key that scan_key names: 7 first, then 6. */
+	if (!scan_worker_start(WORK_RUN))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 1), "key 7");
+	ASSERT_EQ(skel->bss->scan_asked, 500, "pages of key 7");
+	skel->bss->scan_key = 6;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 2), "key 6");
+	usleep(20000);
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_ran, 2, "two scans for four requests");
+	ASSERT_EQ(skel->bss->scan_asked, 500 + 6000, "pages of all requests");
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, 0, "handed back");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/* A worker gives the continuation back: the request is handed back, and no scan runs. */
+static void test_request_drop(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 8);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach") || !post(8, 1000))
+		goto out;
+	if (!scan_worker_start(WORK_DROP))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_dropped, 1), "dropped");
+	scan_worker_stop();
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, 1, "handed back");
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no scan");
+	ASSERT_EQ(skel->bss->entries, 0, "no folio");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * Requests wait in two keys and no worker comes. The detach hands them back, and the next
+ * extension starts with empty queues.
+ */
+static void test_detach_requests(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 9);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach") || !post(9, 1000) || !post(10, 1000))
+		goto out;
+	bpf_link__destroy(link);
+	link = NULL;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, 2, "handed back at the detach");
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach again") || !scan_worker_start(WORK_RUN))
+		goto out;
+	usleep(20000);
+	skel->bss->scan_key = 9;
+	usleep(20000);
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_ran, 0, "nothing waits");
+	ASSERT_EQ(skel->bss->entries, 0, "no folio");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
  * A folio() that may sleep takes the whole path in the scanning task: it flushes, writes,
  * and gives the folio to the kernel, which frees it. Every folio that came went to the
  * swap, and the counters are those of a run without the extension.
@@ -1619,6 +1850,26 @@ static const struct {
 	{ "round_leak", "Unreleased reference" },
 	{ "round_twice", "R1 type=scalar expected=" },
 	{ "round_no_sleep", "calling kernel function bpf_reclaim_round_begin is not allowed" },
+	{ "case_ok_scan_queue" },
+	{ "case_ok_scan_back" },
+	{ "case_ok_scan_room" },
+	{ "case_scan_frame_fat",
+	  "coro_frame of 72 bytes does not fit in its host: bpf_coro_frame_alloc_scan() has 64" },
+	{ "case_scan_run_no_sleep",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_scan_run" },
+	{ "case_scan_member_leak", "Unreleased reference" },
+	{ "case_scan_enqueue_scanned",
+	  "kfunc bpf_reclaim_scan_enqueue cannot suspend the invocation at node scanned of path reclaim_scan" },
+	{ "case_scan_dequeue_in_scan",
+	  "calling kernel function bpf_reclaim_scan_dequeue is not allowed" },
+	{ "case_scan_request_in_scan", "calling kernel function bpf_reclaim_request is not allowed" },
+	{ "case_scan_cont_leak", "Unreleased reference" },
+	{ "case_folio_scan_done",
+	  "bpf_reclaim_scan_done R1 expected pointer to STRUCT bpf_reclaim_scan but R1 has a pointer to STRUCT folio" },
+	{ "ok_worker" },
+	{ "worker_leak", "Unreleased reference" },
+	{ "worker_sleeps", "cannot sleep with a continuation of queue scan" },
+	{ "ok_post" },
 };
 
 static void refused(const char *name, const char *msg)
@@ -2148,7 +2399,7 @@ static void test_cost(void)
 
 void serial_test_reclaim_ext(void)
 {
-	int exec_fds[2];
+	int exec_fds[2], scan_fds[2];
 	cpu_set_t was;
 
 	page_size = sysconf(_SC_PAGESIZE);
@@ -2175,12 +2426,20 @@ void serial_test_reclaim_ext(void)
 	 */
 	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.exec_run,
 						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
+	    !ASSERT_OK(bpf_program__set_load_strategy(skel->progs.scan_work,
+						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
 	    !ASSERT_OK(reclaim_ext__load(skel), "reclaim_ext__load"))
 		goto out;
 	exec_fds[0] = bpf_program__fd(skel->progs.folio_exec);
 	exec_fds[1] = bpf_program__fd(skel->progs.folio_policy_exec);
 	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.exec_run, exec_fds, 2), "bind") ||
 	    !ASSERT_OK(bpf_program__load(skel->progs.exec_run), "load exec_run"))
+		goto out;
+	/* And a worker's program calls the continuations of scan_req() and of scan_post(). */
+	scan_fds[0] = bpf_program__fd(skel->progs.scan_req);
+	scan_fds[1] = bpf_program__fd(skel->progs.scan_post);
+	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.scan_work, scan_fds, 2), "bind") ||
+	    !ASSERT_OK(bpf_program__load(skel->progs.scan_work), "load scan_work"))
 		goto out;
 	skel->bss->cgid = get_cgroup_id(CG);
 
@@ -2218,6 +2477,14 @@ void serial_test_reclaim_ext(void)
 		test_exec_lease();
 	if (test__start_subtest("round"))
 		test_round();
+	if (test__start_subtest("request"))
+		test_request();
+	if (test__start_subtest("request_fold"))
+		test_request_fold();
+	if (test__start_subtest("request_drop"))
+		test_request_drop();
+	if (test__start_subtest("detach_requests"))
+		test_detach_requests();
 	if (test__start_subtest("write"))
 		test_write();
 	if (test__start_subtest("written_keep"))
