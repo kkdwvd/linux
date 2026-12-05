@@ -31,6 +31,7 @@
 #ifndef _LINUX_BPF_CORO_H
 #define _LINUX_BPF_CORO_H
 
+#include <linux/container_of.h>
 #include <linux/types.h>
 #include <uapi/linux/bpf.h>
 
@@ -41,6 +42,19 @@ struct bpf_prog_aux;
 
 /* What a coroutine frame has in front of it, see struct bpf_coro_frame_hdr in kernel/bpf/coro.c */
 #define BPF_CORO_FRAME_HDR	24
+
+/**
+ * bpf_coro_frame_host - the object that lends a frame its memory
+ * @frame: the frame, which bpf_coro_frame_in() made in @member of the object
+ * @type: the type of the object
+ * @member: the member of @type that has the header and the frame behind it
+ *
+ * For the kfuncs and the callbacks of a host that get nothing but the frame: an argument
+ * with the suffix __coro_defer or __coro_offer, or a continuation. A bare frame has no header
+ * in front of it, and container_of() finds its host.
+ */
+#define bpf_coro_frame_host(frame, type, member) \
+	container_of((void *)(frame) - BPF_CORO_FRAME_HDR, type, member)
 
 /* The most programs that one program is bound to, see coro_prog_fds of BPF_PROG_LOAD */
 #define BPF_CORO_PROGS_MAX	8

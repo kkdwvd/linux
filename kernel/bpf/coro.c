@@ -152,7 +152,8 @@ static struct bpf_coro_frame_hdr *bpf_coro_frame_hdr(void *frame)
  * A kfunc of a host returns the frame, takes the host in a __coro_host argument, and is
  * registered with what such a host can lend, see bpf_coro_register_host(). The host is the
  * program context, as the buffer of an XDP program is for bpf_coro_frame_alloc_xdp(), or a
- * reference that the program holds.
+ * reference that the program holds. Code of the host that gets the frame alone finds the host
+ * again with bpf_coro_frame_host().
  *
  * A host with no room to spare lends a bare frame, see bpf_coro_register_bare_host(): no
  * header, nothing written where the frame starts, and only the keeper of the host resumes it.
