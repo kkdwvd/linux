@@ -288,10 +288,10 @@ only if the landing pad can find the handle, in a register that a call keeps
 or on the stack.
 
 These requests are on the list of their queue then. If the queue is bound to
-the thread, it is owed a turn that this thread no longer runs. The requests
-go out at the next kick of the queue, which queues ``io_work`` once the thread
-exits, or at the unbind. So a loader unbinds the queues of a thread that
-ended, and binds them to a new one. The bind ends the stall.
+the thread, it is owed a turn that this thread no longer runs. The binding
+ends with the body of the thread, see ``bpf_nvme_tcp_bind()``, and ``io_work``
+sends the requests soon after. A loader binds the queues of a thread that
+ended to a new one. The bind ends the stall.
 
 2. The work of a queue on a thread
 ==================================
@@ -312,6 +312,17 @@ part in the path, and its load needs ``CAP_SYS_ADMIN``.
   ``-EBUSY`` if the queue is bound already, ``-EOPNOTSUPP`` for a queue with
   TLS, or ``-ENOMEM``.
 
+  The binding ends at the unbind, and when the queue is freed: at a reset, a
+  reconnect and a deletion of the controller. If ``task`` is a BPF kthread,
+  the binding also ends when the body of the thread ends: it returned, it was
+  stopped, or the kernel unwound it. Nobody runs the turns of the queue then,
+  so the kernel does what an unbind does, soon after the end and with no call
+  of the program: ``io_work`` has the work of the queue again, with what the
+  queue was owed. The kernel does not check what ``task`` is. A thread whose
+  body is over at the bind runs no turn and keeps the binding, and so does a
+  task that is no BPF kthread. While such a task exits and after that, a kick
+  queues ``io_work``.
+
   The bind also ends a stall of the queue ``held`` of ``qid``, if an extension
   is attached to the controller. The thread takes the work of the queue and
   serves its held requests, and it is driven by kicks. A stalled queue
@@ -322,9 +333,9 @@ part in the path, and its load needs ``CAP_SYS_ADMIN``.
 ``int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)``
   Gives the work back to ``io_work`` and queues it, for what the queue was
   owed. A turn that is under way ends first. Returns 0, or ``-ENOENT`` if the
-  queue is not bound. The binding also ends when the queue is freed: at a
-  reset, a reconnect and a deletion of the controller. While the thread exits,
-  a kick queues ``io_work``.
+  queue is not bound: also when the binding ended with the queue or with the
+  body of its thread. A loader that unbinds the queues of a thread that ended
+  takes ``-ENOENT`` for done.
 
 ``int bpf_nvme_tcp_round(u32 ctrl, u32 qid, u32 budget)``
   Runs one turn of the queue if the queue is owed: a send if nobody else is
@@ -488,6 +499,7 @@ As on every path, no program of this one makes a tail call.
   misses these.
 - A queue with TLS cannot be bound to a thread, and a request of it can be
   held all the same: ``io_work`` sends it.
-- A binding does not end with the body of its thread. The requests that a
-  thread leaves on the list of a queue that is bound to it wait for the next
-  kick of the queue or for the unbind, see "A thread that is unwound".
+- A bind does not check that the body of the thread still runs. The work of
+  a queue that is bound to a thread whose body was over already waits for a
+  kick that comes once the task has exited, and the binding stays until the
+  unbind.
