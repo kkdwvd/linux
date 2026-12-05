@@ -4643,8 +4643,12 @@ __bpf_kfunc void bpf_nvme_tcp_drop(struct bpf_nvme_tcp_cont *cont)
  * @ctrl: the instance of the controller that the extension is attached to
  * @qid: the I/O queue
  *
- * Return: the number, which is a snapshot. -ENOENT if no extension is attached to the
- * controller, or if it has no such I/O queue.
+ * A stalled queue answers apart from an empty one, so that the thread that serves it knows to
+ * ask: the queue takes no request until a program calls bpf_nvme_tcp_dequeue() for it, see
+ * bpf_nvme_tcp_hold(). It may still have requests then, whose leases have not run out.
+ *
+ * Return: the number, which is a snapshot. -ETIMEDOUT if the queue is stalled. -ENOENT if no
+ * extension is attached to the controller, or if it has no such I/O queue.
  */
 __bpf_kfunc int bpf_nvme_tcp_held(u32 ctrl, u32 qid)
 {
@@ -4654,7 +4658,7 @@ __bpf_kfunc int bpf_nvme_tcp_held(u32 ctrl, u32 qid)
 	rcu_read_lock();
 	inst = nvme_tcp_held_of(ctrl, qid);
 	if (inst)
-		ret = bpf_coro_instance_pending(inst);
+		ret = bpf_coro_instance_stalled(inst) ? -ETIMEDOUT : bpf_coro_instance_pending(inst);
 	rcu_read_unlock();
 	return ret;
 }
