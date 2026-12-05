@@ -33,12 +33,15 @@
 enum { BPF_RECLAIM_KSWAPD, BPF_RECLAIM_DIRECT, BPF_RECLAIM_MEMCG, BPF_RECLAIM_PROACTIVE,
        BPF_RECLAIM_OTHER };
 enum { BPF_RECLAIM_NOT_WRITTEN, BPF_RECLAIM_STORED, BPF_RECLAIM_WRITTEN, BPF_RECLAIM_REFUSED };
+#define BPF_RECLAIM_KEYS 64
 /* And the modes of progs/reclaim_ext.c. */
 enum {
 	MODE_NATIVE, MODE_KEEP, MODE_ACTIVATE, MODE_THROW, MODE_DIVES, MODE_SLOW, MODE_FLUSH,
 	MODE_FLUSH_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_GATHER,
 	MODE_GATHER_WRITE, MODE_GATHER_KEEP,
 };
+/* What exec_run() does with a continuation. */
+enum { EXEC_RUN, EXEC_DROP, EXEC_NO_ROUND };
 
 static char log_buf[1 << 20];
 static struct reclaim_ext *skel;
@@ -265,6 +268,8 @@ enum {
  * whether the workers touch the memory that is reclaimed.
  */
 #define MAX_WORKERS 15
+/* The workers that a child starts, if the machine has the CPUs. */
+static int child_workers = MAX_WORKERS;
 struct work_shared {
 	volatile __u64 ops[MAX_WORKERS];
 	volatile __u64 touches[MAX_WORKERS];
@@ -363,13 +368,15 @@ static void *toucher(void *arg)
 	return NULL;
 }
 
-/* It runs and touches no memory, so the address space of the child stays on its CPU. */
+/*
+ * It runs and touches no memory, so the address space of the child stays on its CPU. Its
+ * stack is memory of the cgroup too: a counter there faults on the page when reclaim has
+ * unmapped it, and the fault holds the folio that reclaim is about to write.
+ */
 static void *spinner(void *arg)
 {
-	volatile unsigned long n = 0;
-
 	for (;;)
-		n++;
+		__asm__ __volatile__("");
 	return NULL;
 }
 
@@ -480,11 +487,11 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 				_exit(1);
 			break;
 		case CHILD_WORK: {
-			/* A worker on every CPU but that of the test. */
+			/* A worker on every CPU but that of the test, or on the first of them. */
 			static struct worker_arg args[MAX_WORKERS];
 			int i;
 
-			for (i = 0; i < nr_cpus - 1 && i < MAX_WORKERS; i++) {
+			for (i = 0; i < nr_cpus - 1 && i < child_workers; i++) {
 				args[i] = (struct worker_arg){ i, p, size };
 				if (pthread_create(&t, NULL, worker, &args[i]))
 					_exit(1);
@@ -575,6 +582,9 @@ static void counts_reset(int mode)
 	memset(skel->bss->outcome, 0, sizeof(skel->bss->outcome));
 	skel->bss->gather_took = skel->bss->gather_declined = 0;
 	skel->bss->gather_resumed = skel->bss->gather_no_frame = 0;
+	skel->bss->exec_enqueued = skel->bss->exec_declined = 0;
+	skel->bss->exec_ran = skel->bss->exec_dropped = skel->bss->exec_no_round = 0;
+	memset(skel->bss->exec_outcome, 0, sizeof(skel->bss->exec_outcome));
 }
 
 static int run_prog(struct bpf_program *prog, void *args, size_t size)
@@ -1186,6 +1196,188 @@ static void test_scan(void)
 }
 
 /*
+ * Executors: threads of the test that run exec_run() in a loop, each on a CPU of its own
+ * next to the CPU of the test. A round takes what the queue has, and the thread rests for a
+ * moment when it had nothing.
+ */
+#define EXEC_MAX 4
+static pthread_t exec_threads[EXEC_MAX];
+static int exec_nr;
+static bool exec_stop;
+static __u64 exec_rounds, exec_failed;
+/* For a measurement: the executors are on the last CPUs, and ask again without a rest. */
+static bool exec_busy;
+
+static void *executor(void *arg)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int fd = bpf_program__fd(skel->progs.exec_run);
+
+	pin(exec_busy ? nr_cpus - 1 - (long)arg : 1 + (long)arg);
+	while (!exec_stop) {
+		if (bpf_prog_test_run_opts(fd, &opts) || (int)opts.retval < 0)
+			__sync_fetch_and_add(&exec_failed, 1);
+		else if (opts.retval)
+			__sync_fetch_and_add(&exec_rounds, 1);
+		else if (!exec_busy)
+			usleep(50);
+	}
+	return NULL;
+}
+
+static bool executors_start(int nr, int mode)
+{
+	long i;
+
+	skel->bss->exec_mode = mode;
+	exec_stop = false;
+	exec_rounds = exec_failed = 0;
+	for (i = 0; i < nr; i++) {
+		if (!ASSERT_OK(pthread_create(&exec_threads[i], NULL, executor, (void *)i),
+			       "pthread_create"))
+			break;
+		exec_nr++;
+	}
+	return exec_nr == nr;
+}
+
+static void executors_stop(void)
+{
+	exec_stop = true;
+	while (exec_nr)
+		pthread_join(exec_threads[--exec_nr], NULL);
+}
+
+/*
+ * Reclaim a child through folio_exec() with @nr executors that do @mode, and with the key
+ * @key. Every folio that came has gone to the swap, whoever wrote it: an executor, or the
+ * scan for a folio that it took back at its join, that came back from the queue after 20
+ * ms, that an executor dropped, or that the queue declined.
+ */
+static void exec_one(int nr, int mode, __u32 key, const char *name)
+{
+	__u64 *out = skel->bss->exec_outcome;
+	typeof(*ext_stats()) *st;
+	__u64 enqueued, lost, back;
+	struct stats d;
+	int err;
+
+	skel->bss->gather_k = 64;
+	skel->bss->exec_key = key;
+	if (!executors_start(nr, mode))
+		goto out;
+	err = reclaim_child_of(skel->maps.reclaim_ext_exec, MODE_NATIVE, &d, CHILD_SIZE, true);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	executors_stop();
+	st = ext_stats();
+	enqueued = skel->bss->exec_enqueued;
+	lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+	back = st->dequeued + st->taken_back + st->expired;
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(exec_failed, 0, name);
+	ASSERT_EQ(st->enqueued, enqueued, name);
+	ASSERT_EQ(st->enqueue_declined, skel->bss->exec_declined, name);
+	ASSERT_EQ(enqueued + skel->bss->exec_declined, st->resumed, name);
+	/* Every folio that went into the queue came out of it one way. */
+	ASSERT_EQ(back, enqueued, name);
+	ASSERT_EQ(skel->bss->exec_ran + skel->bss->exec_dropped, st->dequeued, name);
+	ASSERT_EQ(st->dropped, skel->bss->exec_dropped, name);
+	ASSERT_EQ(skel->bss->exec_no_round, 0, name);
+	/* An executor writes and the scan frees: both count what they did. */
+	ASSERT_EQ(st->written, skel->bss->exec_ran + skel->bss->exec_declined, name);
+	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	/* The scan wrote what the code of the extension did not get to write. */
+	ASSERT_EQ(seen() - lost - out[BPF_RECLAIM_NOT_WRITTEN] - out[BPF_RECLAIM_REFUSED],
+		  swapped(&d), name);
+	switch (mode) {
+	case EXEC_RUN:
+		if (nr && key < BPF_RECLAIM_KEYS)
+			ASSERT_GT(skel->bss->exec_ran, 0, name);
+		else
+			ASSERT_EQ(st->dequeued, 0, name);
+		break;
+	case EXEC_DROP:
+		ASSERT_EQ(skel->bss->exec_ran, 0, name);
+		ASSERT_GT(st->dropped, 0, name);
+		break;
+	case EXEC_NO_ROUND:
+		ASSERT_EQ(st->dequeued, 0, name);
+		break;
+	}
+	if (key >= BPF_RECLAIM_KEYS)
+		ASSERT_EQ(enqueued, 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu enqueued %llu declined, %llu dequeued "
+			"(%llu ran %llu dropped), %llu taken back, %llu expired, %llu rounds, "
+			"%lld swapped\n", name, skel->bss->entries, enqueued,
+			skel->bss->exec_declined, st->dequeued, skel->bss->exec_ran,
+			skel->bss->exec_dropped, st->taken_back, st->expired, exec_rounds,
+			swapped(&d));
+out:
+	executors_stop();
+}
+
+/* Executors write, and the scan takes back what they did not get to. */
+static void test_exec(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_RUN, 0, "one executor");
+	exec_one(2, EXEC_RUN, 63, "two executors");
+}
+
+/* No executor serves the key: the scan gets every folio back and writes it. */
+static void test_exec_none(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	exec_one(0, EXEC_RUN, 1, "no executor");
+	exec_one(1, EXEC_NO_ROUND, 1, "an executor without a round");
+	exec_one(1, EXEC_RUN, BPF_RECLAIM_KEYS, "a key out of range");
+}
+
+/*
+ * A folio waits in the queue for 20 ms at most. The scanning task is held up for 30 ms
+ * after it gave its first folio away, and no executor comes: the keeper gives the folios
+ * back to the scan, and the queue declines the next ones.
+ */
+static void test_exec_lease(void)
+{
+	typeof(*ext_stats()) *st;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	skel->bss->exec_stall_ns = 30 * 1000 * 1000;
+	exec_one(0, EXEC_RUN, 3, "no executor for 30 ms");
+	st = ext_stats();
+	ASSERT_GT(st->expired, 0, "expired");
+	ASSERT_GT(st->enqueue_declined, 0, "declined after");
+	ASSERT_EQ(skel->bss->exec_stall_ns, 0, "stalled");
+}
+
+/* An executor gives every continuation back: the scan writes the folios. */
+static void test_exec_drop(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_DROP, 2, "an executor that drops");
+}
+
+/* A task has one round, and no request to scan runs in it. */
+static void test_round(void)
+{
+	ASSERT_EQ(run_prog(skel->progs.round_rules, NULL, 0), 0, "round_rules");
+}
+
+/*
  * A folio() that may sleep takes the whole path in the scanning task: it flushes, writes,
  * and gives the folio to the kernel, which frees it. Every folio that came went to the
  * swap, and the counters are those of a run without the extension.
@@ -1406,6 +1598,14 @@ static const struct {
 	{ "case_cont_flushes",
 	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
 	{ "case_cont_leak", "Unreleased reference" },
+	{ "case_ok_enqueue" },
+	{ "case_ok_gather_enqueue" },
+	{ "case_enqueue_unmapped",
+	  "kfunc bpf_reclaim_enqueue cannot suspend the invocation at node unmapped of path reclaim_folio" },
+	{ "case_enqueue_again",
+	  "kfunc bpf_reclaim_enqueue needs a context with self, but this code runs in a context with task" },
+	{ "case_exec_cont_leak", "Unreleased reference" },
+	{ "case_dequeue_in_folio", "calling kernel function bpf_reclaim_dequeue is not allowed" },
 	{ "ok_scan" },
 	{ "scan_leak", "Unreleased reference" },
 	{ "scan_twice",
@@ -1413,6 +1613,12 @@ static const struct {
 	{ "scan_read_after", "invalid mem access 'scalar'" },
 	{ "scan_stores", "only read is supported" },
 	{ "scan_no_sleep", "calling kernel function bpf_reclaim_request is not allowed" },
+	{ "ok_executor" },
+	{ "exec_leak", "Unreleased reference" },
+	{ "round_end_in_hand", "cannot sleep with a continuation of queue exec" },
+	{ "round_leak", "Unreleased reference" },
+	{ "round_twice", "R1 type=scalar expected=" },
+	{ "round_no_sleep", "calling kernel function bpf_reclaim_round_begin is not allowed" },
 };
 
 static void refused(const char *name, const char *msg)
@@ -1580,6 +1786,7 @@ static __u64 work_max(volatile __u64 *v)
 struct batch_run {
 	double mb, secs, cpu, ipis, work_pct, k_eff, touch_us, touch_max_us;
 	__u64 touches, gathered, flushes, lost_lock, lost_mapped, lost_kept, resumed;
+	__u64 dequeued, taken_back;
 };
 
 static size_t batch_warm_size, batch_target;
@@ -1662,6 +1869,8 @@ static bool batch_one(struct bpf_map *map, int k, __u32 list, int warm_us, size_
 		r->lost_mapped = st->relock_mapped;
 		r->lost_kept = st->relock_kept;
 		r->resumed = st->resumed;
+		r->dequeued = st->dequeued;
+		r->taken_back = st->taken_back;
 	}
 	ok = r->mb > 0;
 out:
@@ -1678,11 +1887,12 @@ static void batch_line(FILE *f, const char *load, const char *arm, int k, __u32 
 		       const struct batch_run *r)
 {
 	fprintf(f, "%s\t%s\t%d\t%u\t%d\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.2f\t%llu\t%llu\t"
-		"%llu\t%llu\t%llu\t%llu\t%llu\t%.1f\t%.0f\n", load, arm,
+		"%llu\t%llu\t%llu\t%llu\t%llu\t%.1f\t%.0f\t%llu\t%llu\n", load, arm,
 		strcmp(arm, "none") ? k : 1, list, round, r->mb, r->mb / r->secs,
 		r->cpu > 0 ? r->mb / r->cpu : 0,
 		r->ipis, r->work_pct, r->k_eff, r->gathered, r->flushes, r->resumed, r->lost_lock,
-		r->lost_mapped, r->lost_kept, r->touches, r->touch_us, r->touch_max_us);
+		r->lost_mapped, r->lost_kept, r->touches, r->touch_us, r->touch_max_us,
+		r->dequeued, r->taken_back);
 	fflush(f);
 }
 
@@ -1728,12 +1938,66 @@ static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const c
 	}
 }
 
+/*
+ * What executors add to the constant policy. "none" is the kernel alone, and "policy" the
+ * extension that gathers RECLAIM_EXT_K folios and writes in the scanning task. The arms
+ * "exec0" to "exec4" give each folio to the executors after the flush of its batch, with
+ * that many executors: with none, the scan takes every folio back at its join. Executors
+ * are on the last EXEC_MAX CPUs and the child has no workers there, in every arm. The scan
+ * takes RECLAIM_EXT_LIST folios off the LRU at a time.
+ */
+static void batch_exec(FILE *f, int rounds, int warm_us, size_t size, const char *loads)
+{
+	static const struct {
+		const char *arm;
+		int execs;
+	} arms[] = {
+		{ "none", -1 }, { "policy", -1 }, { "exec0", 0 }, { "exec1", 1 }, { "exec2", 2 },
+		{ "exec4", 4 },
+	};
+	static const char * const names[] = { "cold", "warm" };
+	int k = getenv("RECLAIM_EXT_K") ? atoi(getenv("RECLAIM_EXT_K")) : 64;
+	__u32 list = getenv("RECLAIM_EXT_LIST") ? atoi(getenv("RECLAIM_EXT_LIST")) : 0;
+	const char *only = getenv("RECLAIM_EXT_ARMS");
+	struct bpf_map *map;
+	struct batch_run r;
+	int load, round, a;
+	bool ok;
+
+	if (!ASSERT_GT(nr_cpus, EXEC_MAX + 2, "CPUs for the executors"))
+		return;
+	child_workers = nr_cpus - 1 - EXEC_MAX;
+	exec_busy = true;
+	skel->bss->exec_key = 0;
+	for (load = 0; load < ARRAY_SIZE(names); load++) {
+		if (!strstr(loads ?: "cold", names[load]))
+			continue;
+		for (round = 0; round < rounds; round++) {
+			for (a = 0; a < ARRAY_SIZE(arms); a++) {
+				if (only && !strstr(only, arms[a].arm))
+					continue;
+				map = !a ? NULL : arms[a].execs < 0 ? skel->maps.reclaim_policy :
+				      skel->maps.reclaim_policy_exec;
+				if (arms[a].execs > 0 && !executors_start(arms[a].execs, EXEC_RUN))
+					break;
+				ok = batch_one(map, k, list, load ? warm_us : 0, size, false, &r);
+				executors_stop();
+				if (ASSERT_TRUE(ok, arms[a].arm))
+					batch_line(f, names[load], arms[a].arm, k, list, round, &r);
+			}
+		}
+	}
+	child_workers = MAX_WORKERS;
+	exec_busy = false;
+}
+
 static void test_batch_cost(void)
 {
 	static const int ks[] = { 1, 8, 32, 64, 128, 256, 512 };
 	static const __u32 lists[] = { 0, 128, 256, 512 };
 	const char *what = getenv("RECLAIM_EXT_BATCH") ?: "";
 	bool full = !strcmp(what, "full"), compare = !strcmp(what, "compare");
+	bool exec = !strcmp(what, "exec");
 	struct bpf_map *gather = skel->maps.reclaim_policy;
 	int rounds = getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 1;
 	int warm_us = getenv("RECLAIM_EXT_WARM_US") ? atoi(getenv("RECLAIM_EXT_WARM_US")) : 400;
@@ -1755,12 +2019,12 @@ static void test_batch_cost(void)
 		f = stderr;
 	fprintf(f, "load\text\tK\tS\tround\tMB\tMB/s\tMB/cpu-s\tIPIs/MB\twork%%\tK_eff\t"
 		"gathered\tflushes\tresumed\tlost_lock\tlost_mapped\tlost_kept\ttouches\t"
-		"touch_us\ttouch_max_us\n");
+		"touch_us\ttouch_max_us\tdequeued\ttaken_back\n");
 	if (getenv("RECLAIM_EXT_WARM_MB"))
 		batch_warm_size = atoi(getenv("RECLAIM_EXT_WARM_MB")) * MB;
 	if (getenv("RECLAIM_EXT_TARGET_MB"))
 		batch_target = atoi(getenv("RECLAIM_EXT_TARGET_MB")) * MB;
-	for (warm = 0; warm < (full ? 2 : 1) && !compare; warm++) {
+	for (warm = 0; warm < (full ? 2 : 1) && !compare && !exec; warm++) {
 		const char *load = warm ? "warm" : "cold";
 
 		if (full && loads && strcmp(loads, load))
@@ -1797,6 +2061,8 @@ static void test_batch_cost(void)
 	}
 	if (compare)
 		batch_compare(f, rounds, warm_us, size, loads);
+	if (exec)
+		batch_exec(f, rounds, warm_us, size, loads);
 	if (f != stderr)
 		fclose(f);
 	munmap(work, sizeof(*work));
@@ -1882,6 +2148,7 @@ static void test_cost(void)
 
 void serial_test_reclaim_ext(void)
 {
+	int exec_fds[2];
 	cpu_set_t was;
 
 	page_size = sysconf(_SC_PAGESIZE);
@@ -1899,8 +2166,21 @@ void serial_test_reclaim_ext(void)
 	cg_fd = create_and_get_cgroup(CG);
 	if (!ASSERT_OK_FD(cg_fd, "create_and_get_cgroup"))
 		goto out;
-	skel = reclaim_ext__open_and_load();
-	if (!ASSERT_OK_PTR(skel, "reclaim_ext__open_and_load"))
+	skel = reclaim_ext__open();
+	if (!ASSERT_OK_PTR(skel, "reclaim_ext__open"))
+		goto out;
+	/*
+	 * An executor's program calls the continuations of folio_exec() and of
+	 * folio_policy_exec(), so it is bound to those programs, which are loaded first.
+	 */
+	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.exec_run,
+						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
+	    !ASSERT_OK(reclaim_ext__load(skel), "reclaim_ext__load"))
+		goto out;
+	exec_fds[0] = bpf_program__fd(skel->progs.folio_exec);
+	exec_fds[1] = bpf_program__fd(skel->progs.folio_policy_exec);
+	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.exec_run, exec_fds, 2), "bind") ||
+	    !ASSERT_OK(bpf_program__load(skel->progs.exec_run), "load exec_run"))
 		goto out;
 	skel->bss->cgid = get_cgroup_id(CG);
 
@@ -1928,6 +2208,16 @@ void serial_test_reclaim_ext(void)
 		test_batch();
 	if (test__start_subtest("scan"))
 		test_scan();
+	if (test__start_subtest("exec"))
+		test_exec();
+	if (test__start_subtest("exec_none"))
+		test_exec_none();
+	if (test__start_subtest("exec_drop"))
+		test_exec_drop();
+	if (test__start_subtest("exec_lease"))
+		test_exec_lease();
+	if (test__start_subtest("round"))
+		test_round();
 	if (test__start_subtest("write"))
 		test_write();
 	if (test__start_subtest("written_keep"))
