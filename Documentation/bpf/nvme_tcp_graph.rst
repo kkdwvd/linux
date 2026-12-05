@@ -155,7 +155,10 @@ kfunc                      Kind             Nodes          Context
 ``int bpf_nvme_tcp_held(u32 ctrl, u32 qid)``
   No edge either. Returns how many requests wait in the queue ``held`` of that
   I/O queue, as a snapshot. A request whose continuation a program took out
-  does not count. Returns ``-ENOENT`` if no extension is attached to the
+  does not count. Returns ``-ETIMEDOUT`` if the queue is stalled, see "The
+  queue held": the thread that serves it asks it for a continuation then,
+  which ends the stall. A stalled queue may still have requests, whose leases
+  have not run out. Returns ``-ENOENT`` if no extension is attached to the
   controller, or if it has no such I/O queue.
 
 1.4 The queue ``held``
@@ -450,8 +453,6 @@ As on every path, no program of this one makes a tail call.
   elevator has one. Every other request goes when it arrives.
 - The bounds of ``held`` are fixed: 256 requests for each I/O queue, 4 levels
   and a lease of 1 s. A shorter bound is a timer of the extension.
-- ``bpf_nvme_tcp_held()`` does not tell a queue that takes no request after a
-  lease ran out from one that is empty.
 - No code of the extension runs for a request that the kernel takes back or
   that a program drops. A count that the extension keeps where it sends
   misses these.
