@@ -95,10 +95,18 @@
  *
  * requested
  *	A program has made the request with bpf_reclaim_request(), which says how many
- *	pages to reclaim and how many folios a list has. The request holds nothing.
+ *	pages to reclaim and how many folios a list has. Or the kernel has made it for a
+ *	memcg that is over memory.high, see reclaim_ext_request() in mm/bpf_reclaim.c, and
+ *	enters bpf_reclaim_ops.scan() with it, in the task that charged. The request holds
+ *	nothing.
  *	- bpf_reclaim_scan_run() runs the kernel's scan in the calling task, and moves the
  *	  request to "scanned". It sleeps. It declines in a task that is reclaiming.
- *	- bpf_reclaim_scan_done() ends the request.
+ *	- bpf_reclaim_scan_enqueue() suspends the frame of the request into the queue
+ *	  "scan" of a key. A worker takes the continuation out and calls it at
+ *	  "requested", where it runs the scan. It declines for a key out of range, and
+ *	  while no extension is attached.
+ *	- bpf_reclaim_scan_done() ends the request. A request of the kernel that ends here
+ *	  is handed back: the task reclaims as it does without a policy.
  *
  * isolated
  *	Kernel only, inside bpf_reclaim_scan_run(): the scan has a list off the LRU, and
@@ -107,6 +115,19 @@
  * scanned
  *	The scan has run. The request says what it reclaimed and counted.
  *	- bpf_reclaim_scan_done() ends the request.
+ *
+ * bpf_coro_frame_alloc_scan() gives the request a coroutine frame at every node.
+ *
+ * The queue "scan" is the way of a request to another task, which reclaims for the memcg.
+ * The keeper of the kernel keeps it, see <linux/bpf_coro_queue.h>, with one instance for
+ * each key from 0 to BPF_RECLAIM_KEYS - 1. A worker is a task that runs a syscall program
+ * which is bound to the program of the request: it takes continuations out with
+ * bpf_reclaim_scan_dequeue() and calls them. The queue folds: one request waits for a memcg
+ * in a key, and the next request for that memcg becomes part of it, with its pages added.
+ * A request holds nothing, so it waits for as long as it takes. A request that a worker
+ * drops with bpf_reclaim_scan_drop(), and one that waits when the extension goes away, are
+ * handed back: the kernel frees them, and its own enforcement of memory.high holds for the
+ * memcg again.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graphs, see scripts/Makefile.computation_graph.
@@ -241,6 +262,11 @@ enum {
 	S_R_ISOLATED,
 };
 
+/* queues of "reclaim_scan" */
+enum {
+	S_Q_SCAN,
+};
+
 static const char *const reclaim_scan_nodes[] = {
 	[S_REQUESTED] = "requested",
 	[S_ISOLATED] = "isolated",
@@ -252,8 +278,24 @@ static const struct bpf_compute_resource reclaim_scan_res[] = {
 	[S_R_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 20 * RECLAIM_MS),
 };
 
+static const struct bpf_compute_queue reclaim_scan_queues[] = {
+	/*
+	 * The workers: one instance for each key, and one request for each memcg in it.
+	 * Syscall programs serve it, in a task, where the scan sleeps.
+	 */
+	[S_Q_SCAN] = BPF_COMPUTE_PROG_QUEUE("scan", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
+			"bpf_reclaim_scan_cont",
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1,
+			.full = BPF_COMPUTE_FOLD, .drop = BPF_COMPUTE_HANDBACK),
+};
+
 static const struct bpf_compute_edge reclaim_scan_edges[] = {
 	BPF_COMPUTE_OPEN("bpf_reclaim_request", S_REQUESTED, .ctx = BPF_COMPUTE_CTX_TASK),
+	/* To a worker, which runs the scan. */
+	BPF_COMPUTE_ENQ("bpf_reclaim_scan_enqueue", S_REQUESTED, S_REQUESTED, S_Q_SCAN,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_reclaim_scan_dequeue", S_Q_SCAN, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_reclaim_scan_drop", S_Q_SCAN),
 	/* The kernel's scan, from the LRU to the last list put back. It sleeps. */
 	BPF_COMPUTE_OP("bpf_reclaim_scan_run", S_REQUESTED, S_SCANNED,
 		       .ctx = BPF_COMPUTE_CTX_TASK, .flags = BPF_COMPUTE_E_DECLINES),
@@ -266,6 +308,11 @@ static const struct bpf_compute_edge reclaim_scan_edges[] = {
 	BPF_COMPUTE_OP(NULL, S_REQUESTED, S_ISOLATED, .acq = BIT(S_R_ISOLATED)),
 	BPF_COMPUTE_OP(NULL, S_ISOLATED, S_REQUESTED, .rel = BIT(S_R_ISOLATED)),
 	BPF_COMPUTE_END("bpf_reclaim_scan_done", BPF_COMPUTE_ANY),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_scan"),
+};
+
+static const struct bpf_compute_entry reclaim_scan_entries[] = {
+	BPF_COMPUTE_ENTRY("bpf_reclaim_ops", "scan", S_REQUESTED, BPF_COMPUTE_CTX_TASK),
 };
 
 static const struct bpf_compute_spawn reclaim_scan_spawns[] = {
@@ -279,7 +326,9 @@ static struct bpf_computation_graph reclaim_scan_graph = {
 	.obj = "bpf_reclaim_scan",
 	BPF_COMPUTE_NODES(reclaim_scan_nodes),
 	BPF_COMPUTE_RESOURCES(reclaim_scan_res),
+	BPF_COMPUTE_QUEUES(reclaim_scan_queues),
 	BPF_COMPUTE_EDGES(reclaim_scan_edges),
+	BPF_COMPUTE_ENTRIES(reclaim_scan_entries),
 	BPF_COMPUTE_SPAWNS(reclaim_scan_spawns),
 };
 
