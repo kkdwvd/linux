@@ -41,6 +41,16 @@ struct server_args {
 	__u32 idx;
 };
 
+/* enum bpf_coro_queue_cause of <linux/bpf_coro_queue.h> */
+enum {
+	BPF_CORO_QUEUE_LEASE,
+	BPF_CORO_QUEUE_CLOSE,
+	BPF_CORO_QUEUE_DROP,
+	BPF_CORO_QUEUE_REFUSED,
+	BPF_CORO_QUEUE_SERVER,
+	BPF_CORO_QUEUE_CAUSES,
+};
+
 /* test_kmods/bpf_testmod_item_graph.h */
 #define ITEM_SHELF_CAP	4
 #define ITEM_DESK_CAP	2
@@ -553,12 +563,17 @@ static __u64 now_ms(void)
 static void test_lease(struct coro_queue *skel)
 {
 	__u64 destroyed = skel->bss->destroyed, start = now_ms();
+	__u64 leases = skel->bss->back[BPF_CORO_QUEUE_LEASE];
 
 	skel->bss->nr_resumed = 0;
 	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 0), "run_item"))
 		return;
 	ASSERT_EQ(wait_result(skel, 0), HANDED_BACK | BPF_TESTMOD_ITEM_LEASE, "result");
 	ASSERT_GE(now_ms() - start, ITEM_LOAN_MS - 1, "not before the lease ran out");
+	/* The keeper said that a lease ran out, and in which queue of which path. */
+	ASSERT_EQ(skel->bss->back[BPF_CORO_QUEUE_LEASE], leases + 1, "back lease");
+	ASSERT_STREQ(skel->bss->back_graph, "testmod_item", "back graph");
+	ASSERT_STREQ(skel->bss->back_queue, "batch", "back queue");
 	ASSERT_EQ(skel->bss->destroyed, destroyed + 1, "destroyed");
 	ASSERT_EQ(waiting(skel, BATCH, 0), 0, "waiting");
 
@@ -958,6 +973,78 @@ static void test_server_close(struct coro_queue *skel)
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
 
+/*
+ * The keeper says when it gives an item back: the tracepoint fires once for each item, with
+ * the cause, and names the path and the queue. It does not fire for an item that a program
+ * resumes, that the module takes back by its object, or that a queue declines.
+ */
+static void test_back(struct coro_queue *skel)
+{
+	__u64 back[BPF_CORO_QUEUE_CAUSES], bad = skel->bss->back_bad;
+	int i;
+
+	for (i = 0; i < BPF_CORO_QUEUE_CAUSES; i++)
+		back[i] = skel->bss->back[i];
+	skel->bss->back_queue[0] = 0;
+
+	/* Resumed, taken back by its object, and declined: the keeper gives nothing back. */
+	if (ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item resumed"))
+		ASSERT_EQ(take(skel, skel->progs.take_shelf, 0), 0, "take_shelf");
+	if (ASSERT_OK(run_item(skel, WAY_SHELF, 1), "run_item taken back")) {
+		skel->bss->item_id = 1;
+		ASSERT_EQ(run(skel->progs.take_back_item), 1, "take_back_item");
+	}
+	ASSERT_OK(run_item(skel, WAY_SHELF, 3), "run_item declined");
+	ASSERT_EQ(item_result(skel, 3), ABANDONED, "result declined");
+	ASSERT_STREQ(skel->bss->back_queue, "", "back queue of none");
+
+	/* A program drops a continuation. */
+	skel->bss->drop_it = true;
+	if (ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item drop")) {
+		ASSERT_EQ(take(skel, skel->progs.take_shelf, 0), 0, "take_shelf drop");
+		ASSERT_EQ(wait_result(skel, 0), COMPLETED | BPF_TESTMOD_ITEM_DROP, "result drop");
+		ASSERT_STREQ(skel->bss->back_queue, "shelf", "back queue drop");
+	}
+	skel->bss->drop_it = false;
+	ASSERT_EQ(skel->bss->back[BPF_CORO_QUEUE_DROP], back[BPF_CORO_QUEUE_DROP] + 1, "back drop");
+
+	/* The thread that serves a batch ends. */
+	if (start_server(skel, 0, 0)) {
+		if (ASSERT_OK(run_item(skel, WAY_BATCH, 1), "run_item server"))
+			skel->bss->server_end[0] = END_RETURN;
+		ASSERT_EQ(wait_result(skel, 1), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER,
+			  "result server");
+		ASSERT_STREQ(skel->bss->back_queue, "batch", "back queue server");
+		skel->bss->server_end[0] = END_RETURN;
+		ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	}
+	ASSERT_EQ(skel->bss->back[BPF_CORO_QUEUE_SERVER], back[BPF_CORO_QUEUE_SERVER] + 1,
+		  "back server");
+
+	/* The batch is stalled, and the keeper refuses the next item. */
+	if (ASSERT_OK(run_item(skel, WAY_BATCH, 2), "run_item refused"))
+		ASSERT_EQ(wait_result(skel, 2), HANDED_BACK | BPF_TESTMOD_ITEM_REFUSED,
+			  "result refused");
+	ASSERT_EQ(skel->bss->back[BPF_CORO_QUEUE_REFUSED], back[BPF_CORO_QUEUE_REFUSED] + 1,
+		  "back refused");
+	take(skel, skel->progs.take_batch, 0);
+
+	/* The queues close with two items at a desk. */
+	if (ASSERT_OK(run_item(skel, WAY_DESK, 4), "run_item close") &&
+	    ASSERT_OK(run_item(skel, WAY_DESK_HOSTED, 5), "run_item close hosted")) {
+		close_queues(skel);
+		ASSERT_STREQ(skel->bss->back_queue, "desk", "back queue close");
+	}
+	run(skel->progs.open_queues);
+	ASSERT_EQ(skel->bss->back[BPF_CORO_QUEUE_CLOSE], back[BPF_CORO_QUEUE_CLOSE] + 2,
+		  "back close");
+
+	ASSERT_EQ(skel->bss->back[BPF_CORO_QUEUE_LEASE], back[BPF_CORO_QUEUE_LEASE], "back lease");
+	ASSERT_STREQ(skel->bss->back_graph, "testmod_item", "back graph");
+	ASSERT_EQ(skel->bss->back_bad, bad, "back bad");
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
 void test_coro_queue(void)
 {
 	static const char * const bound_names[] = {
@@ -965,7 +1052,7 @@ void test_coro_queue(void)
 		"close_with_batch_handle", "close_with_desk_handle", "start_server",
 	};
 	struct bpf_program *bound[ARRAY_SIZE(bound_names)];
-	struct bpf_link *link = NULL;
+	struct bpf_link *link = NULL, *back = NULL;
 	struct coro_queue *skel;
 	int i;
 
@@ -988,6 +1075,10 @@ void test_coro_queue(void)
 			goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.item_ops);
 	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	/* The keeper says what it gives back, for every subtest. */
+	back = bpf_program__attach(skel->progs.item_back);
+	if (!ASSERT_OK_PTR(back, "attach item_back"))
 		goto out;
 	if (test__start_subtest("levels"))
 		test_levels(skel);
@@ -1027,6 +1118,8 @@ void test_coro_queue(void)
 		test_server_other(skel);
 	if (test__start_subtest("server_close"))
 		test_server_close(skel);
+	if (test__start_subtest("back"))
+		test_back(skel);
 	if (test__start_subtest("detach"))
 		test_detach(skel, &link);
 	/*
@@ -1037,6 +1130,7 @@ void test_coro_queue(void)
 	ASSERT_EQ(skel->bss->busy_at_start, 0, "busy_at_start");
 	ASSERT_EQ(skel->bss->idle_in_frame, 0, "idle_in_frame");
 out:
+	bpf_link__destroy(back);
 	bpf_link__destroy(link);
 	coro_queue__destroy(skel);
 }
