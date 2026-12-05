@@ -13,7 +13,7 @@
  * the lease of the queue, and that is pending when the extension goes away. Nobody pushes for
  * a take whose subflow leaves its connection, and the subflow does not leave while a thread
  * has its take. A take that a thread ended pushes nothing once its subflow has left. A plain
- * TCP connection cannot ask.
+ * TCP connection cannot ask. A task without CAP_NET_ADMIN loads no program of the extension.
  *
  * The programs of progs/mptcp_take_fail.c leave the graph of the take, and the verifier does
  * not load them.
@@ -22,6 +22,7 @@
  */
 #include <pthread.h>
 #include <test_progs.h>
+#include "cap_helpers.h"
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 #include "mptcp_take.skel.h"
@@ -630,6 +631,56 @@ static void test_detach(struct take_test *t, struct bpf_link **link)
 	ASSERT_EQ(bss->entered, entered, "entered");
 }
 
+static char cap_log[16 * 1024];
+
+/*
+ * Load the program @name of progs/mptcp_take.c alone, as a task without CAP_NET_ADMIN. The
+ * member is loaded with its struct_ops map. The load fails with @err, and with @msg in the log
+ * of the program.
+ */
+static void load_without_cap(const char *name, int err, const char *msg)
+{
+	struct mptcp_take *skel = mptcp_take__open();
+	struct bpf_program *prog, *other;
+	__u64 caps = 0;
+	int ret;
+
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	prog = bpf_object__find_program_by_name(skel->obj, name);
+	if (!ASSERT_OK_PTR(prog, name))
+		goto out;
+	bpf_object__for_each_program(other, skel->obj)
+		bpf_program__set_autoload(other, other == prog);
+	bpf_map__set_autocreate(skel->maps.take_ops, prog == skel->progs.take_place);
+	cap_log[0] = '\0';
+	bpf_program__set_log_buf(prog, cap_log, sizeof(cap_log));
+	if (!ASSERT_OK(cap_disable_effective(1ULL << CAP_NET_ADMIN, &caps), "drop CAP_NET_ADMIN"))
+		goto out;
+	ret = mptcp_take__load(skel);
+	ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_NET_ADMIN");
+	if (ASSERT_EQ(ret, err, name))
+		ASSERT_HAS_SUBSTR(cap_log, msg, "log");
+out:
+	mptcp_take__destroy(skel);
+}
+
+/*
+ * The graph of the take states CAP_NET_ADMIN. A task without it loads no program that takes
+ * part in the path: the member, the program whose threads take the takes out, which is never
+ * attached, and the sockops program. The kfunc of the sockops program is no edge. The graph
+ * lists it.
+ */
+static void test_capability(void)
+{
+	load_without_cap("take_place", -EPERM,
+			 "the program is an entry of path mptcp_take, which needs capability 12");
+	load_without_cap("create_worker", -EPERM,
+			 "the program calls a kfunc of path mptcp_take, which needs capability 12");
+	load_without_cap("take_sock", -EPERM,
+			 "the program calls a kfunc of path mptcp_take, which needs capability 12");
+}
+
 void serial_test_mptcp_take(void)
 {
 	struct network_helper_opts mptcp_opts = { .proto = IPPROTO_MPTCP };
@@ -641,6 +692,8 @@ void serial_test_mptcp_take(void)
 	struct mptcp_take *skel;
 
 	RUN_TESTS(mptcp_take_fail);
+	if (test__start_subtest("capability"))
+		test_capability();
 
 	t.buf = malloc(TOTAL);
 	if (!ASSERT_OK_PTR(t.buf, "malloc"))
