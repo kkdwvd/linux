@@ -98,6 +98,14 @@ enum linux_mptcp_mib_field {
 	MPTCP_MIB_BACKLOGDROP,		/* Backlog over memory limit */
 	MPTCP_MIB_RCVPRUNED,		/* Dropped due to memory constraints */
 	MPTCP_MIB_OFOPRUNED,		/* MPTCP-level OoO queue pruned */
+	MPTCP_MIB_TAKEQUEUED,		/* A take suspended into a queue for a BPF thread */
+	MPTCP_MIB_TAKERUN,		/* A subflow's push run by a take */
+	MPTCP_MIB_TAKEWAITNS,		/* ns takes waited from their suspension to their end at a thread */
+	MPTCP_MIB_TAKEDEFERRED,		/* A take that found the connection or the subflow busy */
+	MPTCP_MIB_TAKEHERE,		/* A push the sender did, a take being left to it */
+	MPTCP_MIB_TAKELOCKWAIT,		/* The sender found the data lock held by a take */
+	MPTCP_MIB_TAKELOCKWAITNS,	/* ns the sender waited for it */
+	MPTCP_MIB_TAKEBACK,		/* A take handed back: the kernel ran it for the threads */
 	MPTCP_MIB_COPYRUNS,		/* Runs of a split copy */
 	MPTCP_MIB_COPYWAITNS,		/* ns the sender waited for copy threads after its piece */
 	MPTCP_MIB_COPYTAKEN,		/* Pieces the sender took back from a copy queue */

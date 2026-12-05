@@ -13,3 +13,9 @@ mptcp_token_test-objs := token_test.o
 obj-$(CONFIG_MPTCP_KUNIT_TEST) += mptcp_crypto_test.o mptcp_token_test.o
 
 obj-$(CONFIG_BPF_SYSCALL) += bpf.o
+obj-$(CONFIG_BPF_SYSCALL) += take.o
+# The build checks the computation graph of this directory on the host.
+ifdef CONFIG_BPF_SYSCALL
+computation-graphs := take_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
+endif
