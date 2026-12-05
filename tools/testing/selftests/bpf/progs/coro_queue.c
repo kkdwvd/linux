@@ -683,3 +683,44 @@ int BPF_PROG(item_back, const struct bpf_coro_queue *q, const struct bpf_coro_in
 		back[cause]++;
 	return 0;
 }
+
+/*
+ * What a subsystem reads of an instance, see bpf_coro_instance_age() and
+ * bpf_coro_instance_stalled(): for how long the oldest item of a batch has waited, and
+ * whether an instance is stalled.
+ */
+__u64 age, age_before, age_after;
+
+SEC("syscall")
+int batch_age(void *ctx)
+{
+	age = bpf_testmod_item_batch_age(key);
+	return 0;
+}
+
+/*
+ * Take the oldest item out of the batch of @key and resume it, and read the age of the batch
+ * before and after, in one run. Returns 1 if the batch has nothing.
+ */
+SEC("syscall")
+int take_batch_aged(void *ctx)
+{
+	struct bpf_testmod_item_in_batch *cont;
+
+	age_before = bpf_testmod_item_batch_age(key);
+	cont = bpf_testmod_item_batch_next(key);
+	if (!cont)
+		return 1;
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	age_after = bpf_testmod_item_batch_age(key);
+	return 0;
+}
+
+/* Is the instance of @queue for @key stalled? */
+SEC("syscall")
+int queue_stalled(void *ctx)
+{
+	return bpf_testmod_item_stalled(queue, key);
+}
