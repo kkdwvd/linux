@@ -10,6 +10,7 @@
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 #include "napi_ext.h"
@@ -260,3 +261,42 @@ SEC(".struct_ops.link")
 struct bpf_napi_ops napi_ext = {
 	.schedule = (void *)schedule,
 };
+
+/*
+ * The polls that the keeper gave back out of the queue "thread" of the NAPI that the servers
+ * serve, by cause: the tracepoint of kernel/bpf/coro_queue.c. The test attaches the program
+ * where it asks why a poll came back.
+ */
+__u64 back_lease, back_close, back_server, back_other;
+
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(given_back, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char path[] = "napi";
+	const struct napi_bpf_thread *t;
+	char graph[8];
+
+	/* Other paths have queues of their own, and the keeper says the same for them. */
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0 ||
+	    bpf_strncmp(graph, sizeof(path), path))
+		return 0;
+	/* The instance is in what its NAPI keeps for a thread. */
+	t = container_of(inst, struct napi_bpf_thread, inst);
+	if (BPF_CORE_READ(t, napi, napi_id) != server_napi_id)
+		return 0;
+	switch (cause) {
+	case BPF_CORO_QUEUE_LEASE:
+		__sync_fetch_and_add(&back_lease, 1);
+		break;
+	case BPF_CORO_QUEUE_CLOSE:
+		__sync_fetch_and_add(&back_close, 1);
+		break;
+	case BPF_CORO_QUEUE_SERVER:
+		__sync_fetch_and_add(&back_server, 1);
+		break;
+	default:
+		__sync_fetch_and_add(&back_other, 1);
+	}
+	return 0;
+}
