@@ -99,10 +99,13 @@ static struct bpf_testmod_item *bpf_testmod_item_of(struct bpf_coro_link *link)
 	return container_of(link, struct bpf_testmod_item, host.link);
 }
 
-/* The link of a frame that is in an item. */
+/*
+ * The link of a frame that is in an item. The test host has room for a header in front of
+ * every frame, also of a bare one, so one way finds the host of both.
+ */
 static struct bpf_coro_link *bpf_testmod_item_frame_link(void *frame)
 {
-	return &container_of(frame, struct bpf_coro_test_host, frame)->link;
+	return &bpf_coro_frame_host(frame, struct bpf_coro_test_host, hdr)->link;
 }
 
 static void bpf_testmod_item_set_queued(struct bpf_testmod_item *item, bool queued)
