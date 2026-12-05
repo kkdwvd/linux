@@ -350,6 +350,8 @@ static struct bpf_computation_graph reclaim_scan_graph = {
 	BPF_COMPUTE_EDGES(reclaim_scan_edges),
 	BPF_COMPUTE_ENTRIES(reclaim_scan_entries),
 	BPF_COMPUTE_SPAWNS(reclaim_scan_spawns),
+	/* mm/vmscan.c asks the key where the scan of a request differs from another scan. */
+	BPF_COMPUTE_KEY(reclaim_scan),
 };
 
 /* The child path first. */

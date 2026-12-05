@@ -6,6 +6,7 @@
 #ifndef _LINUX_BPF_RECLAIM_H
 #define _LINUX_BPF_RECLAIM_H
 
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/jump_label.h>
 #include <linux/types.h>
@@ -175,7 +176,9 @@ enum bpf_reclaim_stat {
  * @list: the number of folios that the scan takes off the LRU at a time, up to
  *	BPF_RECLAIM_LIST_MAX. 0 is the default of the LRU: 32, or 64 with MGLRU. A staged
  *	batch cannot have more folios than a list, so this bounds what bpf_reclaim_gather()
- *	can ask for.
+ *	can ask for. A list is also no longer than what the request has left to reclaim:
+ *	the scan ends where it has reclaimed @nr_to_reclaim pages, and takes no list behind
+ *	that. A large folio in the last list can take it above by less than its size.
  * @stat: the counters of enum bpf_reclaim_stat, for the scans of this request alone
  *
  * The request is the invocation of the path "reclaim_scan", see mm/bpf_reclaim_graph.h.
@@ -331,6 +334,18 @@ DECLARE_STATIC_KEY_FALSE(reclaim_ext_key);
 static inline bool reclaim_ext_on(void)
 {
 	return RECLAIM_EXT && static_branch_unlikely(&reclaim_ext_key);
+}
+
+/*
+ * The key of the path "reclaim_scan". The core has it on while a program is loaded that makes
+ * a request to scan or serves one.
+ */
+DECLARE_BPF_COMPUTE_KEY(reclaim_scan);
+
+/* Can a scan run for a request? */
+static inline bool reclaim_scan_on(void)
+{
+	return RECLAIM_EXT && bpf_compute_path_active(reclaim_scan);
 }
 
 /* @batch of the extension that is attached, or 0. */

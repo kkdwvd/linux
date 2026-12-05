@@ -107,6 +107,8 @@
 #include "bpf_reclaim_graph.h"
 
 DEFINE_STATIC_KEY_FALSE(reclaim_ext_key);
+/* The key of the path "reclaim_scan": what mm/vmscan.c does for the scan of a request. */
+DEFINE_BPF_COMPUTE_KEY(reclaim_scan);
 /* The kernel calls folio() directly, not through the trampoline of the struct_ops member. */
 static DEFINE_STATIC_KEY_FALSE(reclaim_ext_direct_key);
 /* folio() of the extension that is attached may sleep. */

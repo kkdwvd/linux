@@ -101,15 +101,12 @@ struct scan_control {
 
 	/*
 	 * The request of an extension that this scan runs for, see
-	 * mm/bpf_reclaim.c. NULL for every other scan.
+	 * mm/bpf_reclaim.c. It says how long the lists of the scan are, and
+	 * the scan ends where the request has what it asked for. NULL for
+	 * every other scan. Read it behind a key: with sc_request(), or where
+	 * an extension is attached.
 	 */
 	struct bpf_reclaim_scan *ext_scan;
-
-	/*
-	 * The number of folios that one list off the LRU has at most. 0 is the
-	 * default of the LRU. Always use sc_list_size()!
-	 */
-	unsigned int list_size;
 
 	/* Can active folios be deactivated as part of reclaim? */
 #define DEACTIVATE_ANON 1
@@ -241,14 +238,74 @@ static int sc_swappiness(struct scan_control *sc, struct mem_cgroup *memcg)
 }
 
 /*
- * The number of folios that the scan takes off the LRU at a time. @def is the
- * number of the LRU: SWAP_CLUSTER_MAX, or MIN_LRU_BATCH with MGLRU. Everything
- * that works on what a scan isolated at once is bounded by it: the staged
- * batch of shrink_folio_list(), and the time that the folios are off the LRU.
+ * The request of an extension that the scan runs for, or NULL. Only a program
+ * of the path "reclaim_scan" makes a request or runs its scan, and the key of
+ * the path is on while one is loaded. So a scan on a kernel without such a
+ * program runs a NOP here, and does not read sc->ext_scan.
  */
-static unsigned long sc_list_size(struct scan_control *sc, unsigned long def)
+static __always_inline struct bpf_reclaim_scan *sc_request(struct scan_control *sc)
 {
-	return sc->list_size ?: def;
+	return reclaim_scan_on() ? sc->ext_scan : NULL;
+}
+
+/*
+ * What the request of the scan has left to reclaim. @nr_reclaimed is what the
+ * scan has reclaimed and not yet added to sc->nr_reclaimed. sc->nr_to_reclaim
+ * of such a scan is what the request asks for, see reclaim_ext_scan_run().
+ */
+static __always_inline unsigned long sc_request_left(struct scan_control *sc,
+						     unsigned long nr_reclaimed)
+{
+	nr_reclaimed += sc->nr_reclaimed;
+	return nr_reclaimed < sc->nr_to_reclaim ? sc->nr_to_reclaim - nr_reclaimed : 0;
+}
+
+/*
+ * The number of folios that the scan takes off the LRU at a time. The caller
+ * has put the number of the LRU in *@size: SWAP_CLUSTER_MAX, or MIN_LRU_BATCH
+ * with MGLRU. It stays, but for the scan of a request: its next list has what
+ * the request asks for, or the number of the LRU if it asks for none, and no
+ * more than the pages that the request has left to reclaim. Everything that
+ * works on what a scan isolated at once is bounded by the size: the staged
+ * batch of shrink_folio_list(), and the time that the folios are off the LRU.
+ *
+ * Returns false if the scan takes no list any more: the request has what it
+ * asked for. So a request ends there, and not a list of the LRU behind it for
+ * each LRU, node and memcg that the scan still walks.
+ *
+ * The block of a request computes here and calls nothing, and so does that of
+ * sc_scan_target(). With a call in it, the compiler kept the registers of
+ * shrink_node() differently around the loop over the memcgs, and every scan
+ * paid two or three moves more for each memcg, with no program loaded and the
+ * key off.
+ */
+static __always_inline bool sc_list_size(struct scan_control *sc, unsigned long *size,
+					 unsigned long nr_reclaimed)
+{
+	struct bpf_reclaim_scan *scan = sc_request(sc);
+
+	if (scan) {
+		*size = min(scan->list ?: *size, sc_request_left(sc, nr_reclaimed));
+		return *size;
+	}
+	return true;
+}
+
+/*
+ * What the scan of a request takes from an LRU of @size folios at least: one
+ * list, if the request has a list size of its own. The priority of the scan
+ * says @target, which is below a long list for a small LRU.
+ *
+ * @target stays for every other scan.
+ */
+static __always_inline unsigned long sc_scan_target(struct scan_control *sc, unsigned long target,
+						    unsigned long size)
+{
+	struct bpf_reclaim_scan *scan = sc_request(sc);
+
+	if (scan && scan->list)
+		target = max(target, min3(size, (unsigned long)scan->list, sc_request_left(sc, 0)));
+	return target;
 }
 
 #ifdef CONFIG_MEMCG
@@ -3230,9 +3287,7 @@ out:
 			scan = min(lruvec_size, SWAP_CLUSTER_MAX);
 
 		/* A scan with a list size of its own takes one list at least. */
-		if (sc->list_size)
-			scan = max(scan, min(lruvec_size,
-					     (unsigned long)sc->list_size));
+		scan = sc_scan_target(sc, scan, lruvec_size);
 
 		switch (scan_balance) {
 		case SCAN_EQUAL:
@@ -5381,7 +5436,8 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int isolated = 0;
 	int skipped = 0;
 	unsigned long remaining = nr_to_scan;
-	unsigned long batch = sc_list_size(sc, MIN_LRU_BATCH);
+	/* The scan of a request has sized @nr_to_scan, see try_to_shrink_lruvec(). */
+	unsigned long batch = sc_request(sc) ? nr_to_scan : MIN_LRU_BATCH;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 
 	VM_WARN_ON_ONCE(nr_to_scan > MAX_LRU_BATCH);
@@ -5687,9 +5743,7 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 	nr_to_scan >>= sc->priority;
 
 	/* A scan with a list size of its own takes one list at least. */
-	if (sc->list_size)
-		nr_to_scan = max(nr_to_scan,
-				 min(evictable, (unsigned long)sc->list_size));
+	nr_to_scan = sc_scan_target(sc, nr_to_scan, evictable);
 
 	return nr_to_scan;
 }
@@ -5738,8 +5792,13 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	nr_to_scan = get_nr_to_scan(lruvec, sc, memcg, swappiness);
 	while (nr_to_scan > 0) {
+		unsigned long list = MIN_LRU_BATCH;
 		int delta;
 		DEFINE_MAX_SEQ(lruvec);
+
+		/* The request has what it asked for. */
+		if (!sc_list_size(sc, &list, 0))
+			break;
 
 		if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
 			need_rotate = true;
@@ -5752,7 +5811,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			should_age = true;
 		}
 
-		nr_batch = min(nr_to_scan, sc_list_size(sc, MIN_LRU_BATCH));
+		nr_batch = min(nr_to_scan, list);
 		delta = evict_folios(nr_batch, lruvec, sc, swappiness);
 		if (!delta)
 			break;
@@ -6717,8 +6776,14 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		for_each_evictable_lru(lru) {
 			if (nr[lru]) {
-				nr_to_scan = min(nr[lru],
-						 sc_list_size(sc, SWAP_CLUSTER_MAX));
+				unsigned long list = SWAP_CLUSTER_MAX;
+
+				/* The request has what it asked for. */
+				if (!sc_list_size(sc, &list, nr_reclaimed)) {
+					nr[lru] = 0;
+					continue;
+				}
+				nr_to_scan = min(nr[lru], list);
 				nr[lru] -= nr_to_scan;
 
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
@@ -7511,11 +7576,12 @@ static unsigned long __try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 {
 	unsigned long nr_reclaimed;
 	unsigned int noreclaim_flag;
+	/* A request ends at what it asks for. Another scan reclaims a list of the LRU at least. */
+	unsigned long nr_to_reclaim = unlikely(scan) ? nr_pages : max(nr_pages, SWAP_CLUSTER_MAX);
 	struct scan_control sc = {
-		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
+		.nr_to_reclaim = nr_to_reclaim,
 		.proactive_swappiness = swappiness,
 		.ext_scan = scan,
-		.list_size = scan ? scan->list : 0,
 		.gfp_mask = (current_gfp_context(gfp_mask) & GFP_RECLAIM_MASK) |
 				(GFP_HIGHUSER_MOVABLE & ~GFP_RECLAIM_MASK),
 		.reclaim_idx = MAX_NR_ZONES - 1,
@@ -7559,6 +7625,7 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 /*
  * Run the scan of a request of an extension, in the calling task: what a
  * write to memory.reclaim does for the pages that the request still asks for.
+ * The scan ends where it has reclaimed them, see sc_list_size().
  */
 void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan)
 {
