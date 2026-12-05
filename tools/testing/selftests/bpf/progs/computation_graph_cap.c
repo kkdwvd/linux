@@ -3,7 +3,8 @@
  * The capability of a path. The path "testmod_job" of bpf_testmod states CAP_NET_ADMIN, see
  * test_kmods/bpf_testmod_graph.h. Each program here takes part in the path in one way, and
  * the test loads each with the capability and without it, see
- * prog_tests/computation_graph.c.
+ * prog_tests/computation_graph.c. prog_tests/computation_graph_key.c loads them one at a time
+ * too, and watches the static key of the path.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -79,4 +80,11 @@ SEC("syscall")
 int cap_counts(void *ctx)
 {
 	return bpf_testmod_job_pending();
+}
+
+/* It asks if the static key of the path is on. It takes no part, so it does not count. */
+SEC("syscall")
+int cap_active(void *ctx)
+{
+	return bpf_testmod_job_active();
 }

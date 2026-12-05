@@ -35,6 +35,9 @@
  * it is no edge, and the graph lists it: a program that calls it takes part in the path too.
  * The other kfuncs that take no job only drive the tests, and the graph does not have them.
  *
+ * The path has a static key, which is on while a program that takes part in it is loaded.
+ * bpf_testmod_job_active() tests it.
+ *
  * A second path, "testmod_turn", has one queue whose continuations run with bottom halves
  * off. Its graph is at the end of this file. It states no capability.
  *
@@ -175,6 +178,8 @@ static const char *const bpf_testmod_job_kfuncs[] = {
 	"bpf_testmod_job_flush",
 };
 
+DEFINE_BPF_COMPUTE_KEY(testmod_job);
+
 static struct bpf_computation_graph bpf_testmod_job_graph = {
 	.name = "testmod_job",
 	.obj = "bpf_testmod_job",
@@ -185,6 +190,7 @@ static struct bpf_computation_graph bpf_testmod_job_graph = {
 	BPF_COMPUTE_ENTRIES(bpf_testmod_job_entries),
 	.capability = CAP_NET_ADMIN,
 	BPF_COMPUTE_KFUNCS(bpf_testmod_job_kfuncs),
+	BPF_COMPUTE_KEY(testmod_job),
 };
 
 /*
