@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The push of a TCP socket as a path that an extension steers: the computation graph
+ * "tcp_tx", see net/ipv4/tcp_bpf_tx_graph.h and net/ipv4/tcp_bpf_tx_ext.c.
+ *
+ * A sockops program puts the two ends of a loopback connection in scope. The extension of
+ * progs/tcp_tx_ext.c gets the pushes of the client: it pushes in line, or it suspends the
+ * push into the queue "xmit". A BPF kthread serves the queue, or the task of the test does
+ * with a syscall program. The test checks who pushes, and that every byte arrives: where a
+ * program pushes, and where the kernel takes the push back.
+ *
+ * One extension is attached at a time, and it gets the pushes of every socket with a
+ * label, so the test is serial.
+ */
+#include <test_progs.h>
+#include "cgroup_helpers.h"
+#include "network_helpers.h"
+#include "tcp_tx_ext.skel.h"
+#include "../progs/tcp_tx_ext.h"
+
+#define CG_NAME	"/tcp_tx_ext"
+/* The queue of the test. The label of a socket is the index plus one. */
+#define QUEUE	5
+
+static struct tcp_tx_ext *skel;
+static int client = -1, server = -1;
+
+static int run_queue(struct bpf_program *prog, __u32 queue)
+{
+	struct tcp_tx_ext_args args = { .queue = queue };
+	LIBBPF_OPTS(bpf_test_run_opts, opts,
+		.ctx_in = &args,
+		.ctx_size_in = sizeof(args),
+	);
+	int err;
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (!ASSERT_OK(err, bpf_program__name(prog)))
+		return -1;
+	return (int)opts.retval;
+}
+
+static int run(struct bpf_program *prog)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int err;
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (!ASSERT_OK(err, bpf_program__name(prog)))
+		return -1;
+	return (int)opts.retval;
+}
+
+/* The client sends one byte. Returns 0 if it is in the write queue. */
+static int send_byte(void)
+{
+	char c = 'x';
+
+	return ASSERT_EQ(send(client, &c, 1, 0), 1, "send") ? 0 : -1;
+}
+
+/* Does the server get @n bytes within @timeout_ms? */
+static bool arrives(int n, int timeout_ms)
+{
+	char buf[16];
+	int got = 0, ret;
+
+	if (!ASSERT_OK(settimeo(server, timeout_ms), "settimeo"))
+		return false;
+	while (got < n) {
+		ret = recv(server, buf, n - got, 0);
+		if (ret <= 0)
+			return false;
+		got += ret;
+	}
+	return true;
+}
+
+static void set_mode(__u32 mode, __u32 cont)
+{
+	skel->bss->cont = cont;
+	skel->bss->mode = mode;
+}
+
+/* Wait until a counter of the programs is past @before. A thread counts, and not at once. */
+static bool past(__u64 *counter, __u64 before)
+{
+	int i;
+
+	for (i = 0; i < 1000 && *counter <= before; i++)
+		usleep(1000);
+	return *counter > before;
+}
+
+/*
+ * Start a subtest with an empty queue that is in service. A program that asks the queue
+ * for a continuation ends what a lease of an earlier subtest left behind.
+ */
+static void reset_queue(void)
+{
+	set_mode(MODE_INLINE, CONT_PUSH);
+	while (run_queue(skel->progs.take_resume, QUEUE) > 0)
+		;
+	arrives(1, 10);
+}
+
+/* Start the BPF kthread that serves the queue, and wait until it has looked and found nothing. */
+static bool start_executor(void)
+{
+	__u64 parks = skel->bss->exec_parks;
+
+	return ASSERT_OK(run(skel->progs.start_executor), "start_executor") &&
+	       ASSERT_TRUE(past(&skel->bss->exec_parks, parks), "executor parks");
+}
+
+/* The entry ends the invocation, and the caller pushes. */
+static void test_inline(void)
+{
+	__u64 entries = skel->bss->entries, inlined = skel->bss->inlined;
+	__u64 enqueued = skel->bss->enqueued;
+
+	set_mode(MODE_INLINE, CONT_PUSH);
+	if (!send_byte())
+		ASSERT_TRUE(arrives(1, 300), "arrives");
+	ASSERT_EQ(skel->bss->entries, entries + 1, "entries");
+	ASSERT_EQ(skel->bss->inlined, inlined + 1, "inlined");
+	ASSERT_EQ(skel->bss->enqueued, enqueued, "enqueued");
+	/* The label that the sockops program gave the socket */
+	ASSERT_EQ(skel->bss->label_seen, QUEUE + 1, "label");
+}
+
+/* The entry suspends the push, and a BPF kthread takes it out and pushes. */
+static void test_thread(void)
+{
+	__u64 resumed = skel->bss->resumed;
+	__u64 served = skel->bss->served, enqueued = skel->bss->enqueued;
+
+	if (!start_executor())
+		return;
+	/* The thread waits for a wake, and the entry gives none. The test does. */
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (!send_byte()) {
+		ASSERT_FALSE(arrives(1, 200), "waits");
+		ASSERT_GE(run(skel->progs.wake_executor), 0, "wake_executor");
+		ASSERT_TRUE(arrives(1, 1000), "arrives");
+		ASSERT_TRUE(past(&skel->bss->served, served), "served");
+		ASSERT_EQ(skel->bss->enqueued, enqueued + 1, "enqueued");
+		ASSERT_EQ(skel->bss->resumed, resumed + 1, "resumed");
+		/* The continuation ran in the thread, and not in the task of the test. */
+		ASSERT_NEQ(skel->bss->exec_tid, 0, "tid");
+		ASSERT_NEQ(skel->bss->exec_tid, sys_gettid(), "tid of the test");
+		ASSERT_EQ(skel->bss->resumed_tid, skel->bss->exec_tid, "ran in");
+	}
+
+	/*
+	 * The entry wakes the thread. The thread may get to the socket while the sender has
+	 * it still. It leaves the push to the sender then, which enters once more.
+	 */
+	resumed = skel->bss->resumed;
+	enqueued = skel->bss->enqueued;
+	set_mode(MODE_WAKE, CONT_PUSH);
+	if (!send_byte()) {
+		ASSERT_TRUE(arrives(1, 1000), "arrives, woken by the entry");
+		set_mode(MODE_INLINE, CONT_PUSH);
+		ASSERT_TRUE(past(&skel->bss->resumed, resumed), "resumed, woken by the entry");
+		ASSERT_GE(skel->bss->enqueued, enqueued + 1, "enqueued, woken by the entry");
+	}
+	set_mode(MODE_INLINE, CONT_PUSH);
+	ASSERT_EQ(run(skel->progs.stop_executor), 0, "stop_executor");
+}
+
+/*
+ * One push is pending for a socket. A request that comes while it waits becomes a part of
+ * it: the kernel does not enter the extension, and the one push sends the data of both.
+ */
+static void test_fold(void)
+{
+	__u64 entries = skel->bss->entries, enqueued = skel->bss->enqueued;
+	__u64 resumed = skel->bss->resumed;
+
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (send_byte())
+		goto out;
+	ASSERT_EQ(skel->bss->entries, entries + 1, "entries");
+	ASSERT_EQ(skel->bss->enqueued, enqueued + 1, "enqueued");
+	/* Nobody serves the queue, and the lease has not run out. */
+	ASSERT_FALSE(arrives(1, 200), "waits");
+	if (send_byte())
+		goto out;
+	ASSERT_EQ(skel->bss->entries, entries + 1, "entries after fold");
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 1, "take_resume");
+	ASSERT_TRUE(arrives(2, 300), "arrives");
+	ASSERT_EQ(skel->bss->resumed, resumed + 1, "resumed");
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 0, "take_resume, empty");
+	/* Another queue has nothing either, and one out of range is no queue. */
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE + 1), 0, "take_resume, other");
+	ASSERT_EQ(run_queue(skel->progs.take_resume, 1 << 20), 0, "take_resume, no queue");
+out:
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+/* A program gives the continuation back unresumed. The kernel pushes from a kworker. */
+static void test_drop(void)
+{
+	__u64 resumed = skel->bss->resumed, destroyed = skel->bss->destroyed;
+
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (!send_byte()) {
+		ASSERT_FALSE(arrives(1, 200), "waits");
+		ASSERT_EQ(run_queue(skel->progs.take_drop, QUEUE), 1, "take_drop");
+		ASSERT_TRUE(arrives(1, 2000), "arrives");
+	}
+	/* A program calls the destroy function of the frame, which pushes at "handed". */
+	if (!send_byte()) {
+		ASSERT_FALSE(arrives(1, 200), "waits");
+		ASSERT_EQ(run_queue(skel->progs.take_destroy, QUEUE), 1, "take_destroy");
+		ASSERT_TRUE(arrives(1, 2000), "arrives destroyed");
+		ASSERT_EQ(skel->bss->destroyed, destroyed + 1, "destroyed");
+	}
+	/* The kernel ran no continuation for either, and no destroy function for the drop. */
+	ASSERT_EQ(skel->bss->resumed, resumed, "resumed");
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+/* A program that is not bound to the program of push() gets nothing out of the queue. */
+static void test_unbound(void)
+{
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (!send_byte()) {
+		ASSERT_EQ(run_queue(skel->progs.take_unbound, QUEUE), 0, "take_unbound");
+		ASSERT_FALSE(arrives(1, 200), "waits");
+		ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 1, "take_resume");
+		ASSERT_TRUE(arrives(1, 300), "arrives");
+	}
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+/* The entry names a queue that the path does not have. The caller pushes. */
+static void test_no_queue(void)
+{
+	__u64 enqueued = skel->bss->enqueued;
+
+	skel->bss->bad_queue = true;
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (!send_byte()) {
+		ASSERT_TRUE(arrives(1, 300), "arrives");
+		ASSERT_EQ(skel->bss->enqueued, enqueued + 1, "enqueued");
+		ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 0, "take_resume");
+	}
+	skel->bss->bad_queue = false;
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+/*
+ * Nobody serves the queue. The kernel pushes when the lease of the unsent data runs out,
+ * after a second. The queue takes no push from then on, and the callers push, until a
+ * program asks the queue for a continuation again.
+ */
+static void test_lease(void)
+{
+	__u64 resumed = skel->bss->resumed, enqueued = skel->bss->enqueued;
+
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (send_byte())
+		goto out;
+	ASSERT_FALSE(arrives(1, 300), "waits");
+	ASSERT_TRUE(arrives(1, 5000), "arrives after the lease");
+	ASSERT_EQ(skel->bss->resumed, resumed, "resumed");
+
+	/* The entry suspends as before, and the queue hands the push back at once. */
+	if (send_byte())
+		goto out;
+	ASSERT_TRUE(arrives(1, 300), "arrives while closed");
+	ASSERT_EQ(skel->bss->enqueued, enqueued + 2, "enqueued");
+
+	/* A program looks at the queue. It finds nothing, and the queue is in service again. */
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 0, "take_resume, empty");
+	if (send_byte())
+		goto out;
+	ASSERT_FALSE(arrives(1, 300), "waits again");
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 1, "take_resume");
+	ASSERT_TRUE(arrives(1, 300), "arrives");
+	ASSERT_EQ(skel->bss->resumed, resumed + 1, "resumed after reopen");
+out:
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+/*
+ * The executor finds the socket owned: the sender waits in the entry with it. The executor
+ * leaves the push to the owner, which pushes when it lets the socket go.
+ */
+static void test_owned(void)
+{
+	__u64 deferred = skel->bss->deferred_seen, entries = skel->bss->entries;
+
+	if (libbpf_num_possible_cpus() < 2) {
+		test__skip();
+		return;
+	}
+	if (!start_executor())
+		return;
+	set_mode(MODE_OWNED, CONT_PUSH);
+	if (!send_byte()) {
+		ASSERT_TRUE(arrives(1, 1000), "arrives");
+		ASSERT_EQ(skel->bss->deferred_seen, deferred + 1, "left to the owner");
+		/* The owner entered once more where it let the socket go, and pushed in line. */
+		ASSERT_EQ(skel->bss->entries, entries + 2, "entries");
+	}
+	set_mode(MODE_INLINE, CONT_PUSH);
+	ASSERT_EQ(run(skel->progs.stop_executor), 0, "stop_executor");
+}
+
+/*
+ * The kernel stops the entry with the frame in hand, and the caller pushes. Then it stops a
+ * continuation at the executor: the landing pad of the continuation pushes, and the thread
+ * that called the continuation is unwound with it.
+ */
+static void test_throw(void)
+{
+	__u64 resumed = skel->bss->resumed, served = skel->bss->served;
+	__u64 enqueued = skel->bss->enqueued;
+
+	set_mode(MODE_THROWS, CONT_PUSH);
+	if (!send_byte())
+		ASSERT_TRUE(arrives(1, 300), "arrives, entry stopped");
+	ASSERT_EQ(skel->bss->enqueued, enqueued, "enqueued");
+
+	if (!start_executor())
+		goto out;
+	set_mode(MODE_ENQUEUE, CONT_THROWS);
+	if (!send_byte()) {
+		ASSERT_GE(run(skel->progs.wake_executor), 0, "wake_executor");
+		ASSERT_TRUE(arrives(1, 2000), "arrives, continuation stopped");
+		ASSERT_EQ(skel->bss->resumed, resumed + 1, "resumed");
+		ASSERT_EQ(skel->bss->served, served, "served");
+	}
+	set_mode(MODE_INLINE, CONT_PUSH);
+	ASSERT_EQ(run(skel->progs.stop_executor), -ECANCELED, "stop_executor");
+out:
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+/*
+ * The extension is detached with a push pending. The kernel takes the push back and
+ * pushes. Sockets with a label push for themselves after that: no thread serves the xmit
+ * queue of net/ipv4/tcp_bpf_tx.c.
+ */
+static void test_detach(struct bpf_link **link)
+{
+	__u64 entries, resumed = skel->bss->resumed;
+
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (send_byte())
+		goto out;
+	ASSERT_FALSE(arrives(1, 200), "waits");
+	bpf_link__destroy(*link);
+	*link = NULL;
+	/* The detach took the push back. Its lease has more than half a second left. */
+	ASSERT_TRUE(arrives(1, 500), "arrives after detach");
+	ASSERT_EQ(skel->bss->resumed, resumed, "resumed");
+
+	entries = skel->bss->entries;
+	if (!send_byte())
+		ASSERT_TRUE(arrives(1, 300), "arrives with no extension");
+	ASSERT_EQ(skel->bss->entries, entries, "entries with no extension");
+	/* The queue has nothing left of the extension. */
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 0, "take_resume");
+
+	/* An extension that is attached again gets the pushes, and its queue is open. */
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	*link = bpf_map__attach_struct_ops(skel->maps.tcp_tx_ext);
+	if (!ASSERT_OK_PTR(*link, "attach again"))
+		goto out;
+	if (!send_byte()) {
+		ASSERT_FALSE(arrives(1, 200), "waits again");
+		ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 1, "take_resume again");
+		ASSERT_TRUE(arrives(1, 300), "arrives again");
+	}
+out:
+	set_mode(MODE_INLINE, CONT_PUSH);
+}
+
+static const struct {
+	const char *name;
+	void (*fn)(void);
+} subtests[] = {
+	{ "inline", test_inline },
+	{ "thread", test_thread },
+	{ "fold", test_fold },
+	{ "drop", test_drop },
+	{ "unbound", test_unbound },
+	{ "no_queue", test_no_queue },
+	{ "lease", test_lease },
+	{ "owned", test_owned },
+	{ "throw", test_throw },
+};
+
+/* Bind @prog to the program of push(), whose frames it takes out, and load it. */
+static bool bind_load(struct bpf_program *prog)
+{
+	return ASSERT_OK(bpf_program__set_coro_prog_fd(prog, bpf_program__fd(skel->progs.push)),
+			 "set_coro_prog_fd") &&
+	       ASSERT_OK(bpf_program__load(prog), bpf_program__name(prog));
+}
+
+void serial_test_tcp_tx_ext(void)
+{
+	struct bpf_link *sockops = NULL, *link = NULL, *second;
+	struct bpf_program *bound[4];
+	int cg_fd, listen_fd = -1, i;
+	struct sockaddr_in addr;
+	socklen_t len = sizeof(addr);
+
+	cg_fd = test__join_cgroup(CG_NAME);
+	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
+		return;
+	skel = tcp_tx_ext__open();
+	if (!ASSERT_OK_PTR(skel, "open"))
+		goto out;
+	/*
+	 * These programs call the frames of push(), so they are bound to push(), and loaded
+	 * after it. The body of the executor is code of start_executor().
+	 */
+	bound[0] = skel->progs.start_executor;
+	bound[1] = skel->progs.take_resume;
+	bound[2] = skel->progs.take_drop;
+	bound[3] = skel->progs.take_destroy;
+	for (i = 0; i < ARRAY_SIZE(bound); i++)
+		if (!ASSERT_OK(bpf_program__set_load_strategy(bound[i],
+							      BPF_PROG_LOAD_STRATEGY_MANUAL),
+			       "set_load_strategy"))
+			goto out;
+	skel->bss->label = QUEUE + 1;
+	if (!ASSERT_OK(tcp_tx_ext__load(skel), "load"))
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(bound); i++)
+		if (!bind_load(bound[i]))
+			goto out;
+
+	link = bpf_map__attach_struct_ops(skel->maps.tcp_tx_ext);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	/* One extension at a time. */
+	second = bpf_map__attach_struct_ops(skel->maps.tcp_tx_ext);
+	if (!ASSERT_ERR_PTR(second, "attach twice"))
+		bpf_link__destroy(second);
+
+	sockops = bpf_program__attach_cgroup(skel->progs.assign_sock, cg_fd);
+	if (!ASSERT_OK_PTR(sockops, "attach_sockops"))
+		goto out;
+	listen_fd = start_server(AF_INET, SOCK_STREAM, "127.0.0.1", 0, 0);
+	if (!ASSERT_GE(listen_fd, 0, "start_server"))
+		goto out;
+	client = connect_to_fd(listen_fd, 0);
+	if (!ASSERT_GE(client, 0, "connect"))
+		goto out;
+	server = accept(listen_fd, NULL, NULL);
+	if (!ASSERT_GE(server, 0, "accept"))
+		goto out;
+	ASSERT_EQ(skel->bss->assigned, 2, "socks_assigned");
+	ASSERT_OK(skel->bss->assign_ret, "assign_ret");
+	if (!ASSERT_OK(getsockname(client, (struct sockaddr *)&addr, &len), "getsockname"))
+		goto out;
+	skel->bss->port = ntohs(addr.sin_port);
+
+	for (i = 0; i < ARRAY_SIZE(subtests); i++) {
+		if (!test__start_subtest(subtests[i].name))
+			continue;
+		reset_queue();
+		subtests[i].fn();
+	}
+	if (test__start_subtest("detach")) {
+		reset_queue();
+		test_detach(&link);
+	}
+out:
+	if (skel)
+		set_mode(MODE_INLINE, CONT_PUSH);
+	if (client >= 0)
+		close(client);
+	if (server >= 0)
+		close(server);
+	if (listen_fd >= 0)
+		close(listen_fd);
+	client = server = -1;
+	bpf_link__destroy(sockops);
+	bpf_link__destroy(link);
+	tcp_tx_ext__destroy(skel);
+	skel = NULL;
+	close(cg_fd);
+}
