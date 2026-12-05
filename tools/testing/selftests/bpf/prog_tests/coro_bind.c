@@ -6,6 +6,7 @@
  */
 #include <test_progs.h>
 #include "coro_bind.skel.h"
+#include "coro_bind_cycle.skel.h"
 
 static char log_buf[64 * 1024];
 
@@ -154,6 +155,60 @@ static void test_names(void)
 		ASSERT_EQ(libbpf_get_error(obj), -EINVAL, "a function that is no program");
 }
 
+/* The message that load_refused() waits for, and if libbpf has said it. */
+static const char *refusal;
+static bool refusal_said;
+
+static int note_refusal(enum libbpf_print_level level, const char *format, va_list args)
+{
+	if (level == LIBBPF_WARN && strstr(format, refusal))
+		refusal_said = true;
+	return 0;
+}
+
+/* libbpf does not load @obj: it returns @err and warns with @msg. */
+static void load_refused(struct bpf_object *obj, int err, const char *msg)
+{
+	libbpf_print_fn_t old_print;
+	int ret;
+
+	refusal = msg;
+	refusal_said = false;
+	old_print = libbpf_set_print(note_refusal);
+	ret = bpf_object__load(obj);
+	libbpf_set_print(old_print);
+	ASSERT_EQ(ret, err, "bpf_object__load");
+	ASSERT_TRUE(refusal_said, msg);
+}
+
+/*
+ * A light skeleton loads its programs from a loader program, in the kernel. libbpf has no
+ * descriptor of an owner to pass there, so it refuses a program whose source names one.
+ */
+static void test_light_skeleton(void)
+{
+	LIBBPF_OPTS(gen_loader_opts, gopts);
+	struct coro_bind *skel = open_bind();
+
+	if (!skel)
+		return;
+	if (ASSERT_OK(bpf_object__gen_loader(skel->obj, &gopts), "gen_loader"))
+		load_refused(skel->obj, -EOPNOTSUPP,
+			     "a light skeleton cannot bind a program to another one's coroutines");
+	coro_bind__destroy(skel);
+}
+
+/* Two programs that name each other: neither can be loaded first. */
+static void test_cycle(void)
+{
+	struct coro_bind_cycle *skel = coro_bind_cycle__open();
+
+	if (!ASSERT_OK_PTR(skel, "coro_bind_cycle__open"))
+		return;
+	load_refused(skel->obj, -EINVAL, "bound to itself by way of other programs");
+	coro_bind_cycle__destroy(skel);
+}
+
 void test_coro_bind(void)
 {
 	if (test__start_subtest("declared"))
@@ -166,4 +221,8 @@ void test_coro_bind(void)
 		test_owner_not_loaded();
 	if (test__start_subtest("names"))
 		test_names();
+	if (test__start_subtest("light_skeleton"))
+		test_light_skeleton();
+	if (test__start_subtest("cycle"))
+		test_cycle();
 }
