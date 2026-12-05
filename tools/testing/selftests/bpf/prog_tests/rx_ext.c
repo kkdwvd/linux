@@ -10,6 +10,7 @@
  */
 #include <net/if.h>
 #include <test_progs.h>
+#include "cap_helpers.h"
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
 #include "../progs/rx_ext.h"
@@ -683,6 +684,34 @@ out:
 	drv = NULL;
 }
 
+/*
+ * The path "rx" states CAP_NET_ADMIN, see net/core/napi_graph.h. A loader without the
+ * capability gets no entry of the path loaded, and the verifier says which path asks. The
+ * other subtests load the entries with the capability.
+ */
+static void test_capability(void)
+{
+	static char log[16 * 1024];
+	struct rx_ext *obj = rx_ext__open();
+	struct bpf_program *prog;
+	__u64 caps = 0;
+	int err;
+
+	if (!ASSERT_OK_PTR(obj, "rx_ext__open"))
+		return;
+	bpf_object__for_each_program(prog, obj->obj)
+		bpf_program__set_log_buf(prog, log, sizeof(log));
+	if (ASSERT_OK(cap_disable_effective(1ULL << CAP_NET_ADMIN, &caps), "drop CAP_NET_ADMIN")) {
+		err = rx_ext__load(obj);
+		ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_NET_ADMIN");
+		ASSERT_EQ(err, -EPERM, "the entries, no CAP_NET_ADMIN");
+		ASSERT_HAS_SUBSTR(log,
+				  "the program is an entry of path rx, which needs capability 12",
+				  "log of an entry");
+	}
+	rx_ext__destroy(obj);
+}
+
 void test_rx_ext(void)
 {
 	/* the programs that the graph refuses, each as a subtest of its name */
@@ -691,4 +720,6 @@ void test_rx_ext(void)
 		test_path();
 	if (test__start_subtest("cost"))
 		test_cost();
+	if (test__start_subtest("capability"))
+		test_capability();
 }
