@@ -20,6 +20,9 @@
  *   task, between the turns of the queue.
  * - park: such a thread parks when it has nothing to do. The kernel does not wake it for the
  *   requests that its continuations send.
+ * - own: the kernel does not wake it either for a request that it drops or that a destroy
+ *   function sends. A look at the queue tells the thread that the queue is owed, and a
+ *   thread that parks without the look sleeps on its requests.
  * - unwound: the kernel unwinds such a thread while it has a continuation in its hands. The
  *   landing pad drops the continuation, and the kernel sends the request.
  * - drops: a program drops a continuation, or calls the destroy function of its frame. The
@@ -930,6 +933,8 @@ static void reset_exec_counts(void)
 	b->batched = 0;
 	b->owed_after = 0;
 	b->empty_wakes = 0;
+	b->late_parks = 0;
+	b->late_timeouts = 0;
 }
 
 /*
@@ -1021,6 +1026,90 @@ static void subtest_park(void)
 		printf("woken for nothing %llu, kicks %llu\n", b->empty_wakes, b->kicks);
 	}
 out:
+	bpf_link__destroy(skel->links.count_kick);
+	bpf_link__destroy(skel->links.count_wake);
+	skel->links.count_kick = NULL;
+	skel->links.count_wake = NULL;
+	bpf_link__destroy(link);
+}
+
+/*
+ * The kicks that a thread gives its own queue. The executor takes what is held after the turns
+ * of a pass, so the requests that it lets go make the queue owed after its last round. The
+ * kernel does not wake the thread for that, whichever way a request goes: its continuation
+ * sends it, its destroy function sends it, or the thread drops the continuation. The thread
+ * looks at the queue before it parks, as bpf_nvme_tcp_bind() says, and the turn that it runs
+ * then sends the requests.
+ *
+ * A thread that parks without that look sleeps on its requests until the park times out: no
+ * kick wakes it for a queue that is owed already.
+ */
+static void subtest_own(void)
+{
+	static const int takes[] = { TAKE_RESUME, TAKE_DESTROY, TAKE_DROP };
+	struct nvme_tcp_held__bss *b = skel->bss;
+	struct bpf_link *link = attach();
+	struct io r[4], one;
+	int i, n, t;
+
+	if (!link)
+		return;
+	skel->links.count_kick = bpf_program__attach(skel->progs.count_kick);
+	skel->links.count_wake = bpf_program__attach(skel->progs.count_wake);
+	ASSERT_OK_PTR(skel->links.count_kick, "attach count_kick");
+	ASSERT_OK_PTR(skel->links.count_wake, "attach count_wake");
+	for (t = 0; t < ARRAY_SIZE(takes); t++) {
+		reset_exec_counts();
+		reset_counts(MODE_HOLD);
+		b->kicks = 0;
+		b->self_wakes = 0;
+		b->exec_take = takes[t];
+		if (!bind_exec(EXEC_OWED))
+			goto out;
+		for (n = 0; n < 8; n++) {
+			for (i = 0; i < 4; i++)
+				io_start(&r[i], false, REGION_B + i, 0xb);
+			ASSERT_OK(io_join(r, 4), "reads that the executor lets go");
+		}
+		unbind_exec();
+		ASSERT_EQ(b->held, 32, "held");
+		ASSERT_EQ(b->batched, b->held, "the executor took every held one out");
+		ASSERT_EQ(b->resumed, takes[t] == TAKE_RESUME ? b->held : 0, "resumed");
+		ASSERT_EQ(b->destroyed, takes[t] == TAKE_DESTROY ? b->held : 0, "destroyed");
+		ASSERT_GT(b->parks, 0, "parks");
+		ASSERT_GE(b->kicks, b->batched, "kicks");
+		ASSERT_EQ(b->owed_after, b->batches, "the queue is owed a turn after every batch");
+		ASSERT_EQ(b->self_wakes, 0, "wakes of the executor by its own kicks");
+		if (env.verbosity > VERBOSE_NONE)
+			printf("take %d: batches %llu (%llu requests), turns %llu, parks %llu\n",
+			       takes[t], b->batches, b->batched, b->turns, b->parks);
+	}
+
+	/* The executor parks without a look at the queue. One read at a time waits for it. */
+	reset_exec_counts();
+	reset_counts(MODE_HOLD);
+	b->self_wakes = 0;
+	b->exec_take = TAKE_RESUME;
+	if (!bind_exec(EXEC_LATE))
+		goto out;
+	for (n = 0; n < 3; n++) {
+		__u64 late = b->late_timeouts;
+
+		io_start(&one, false, REGION_B, 0xb);
+		ASSERT_OK(io_join(&one, 1), "read that the executor sleeps on");
+		if (b->late_timeouts > late)
+			ASSERT_GE(one.ns, LATE_PARK_MS * 1000000ULL, "waited for the park");
+	}
+	unbind_exec();
+	ASSERT_EQ(b->resumed, 3, "resumed by the executor that sleeps");
+	ASSERT_GT(b->late_parks, 0, "parks with the queue owed");
+	ASSERT_GT(b->late_timeouts, 0, "parks with the queue owed that no kick ended");
+	ASSERT_EQ(b->self_wakes, 0, "wakes of the executor that sleeps by its own kicks");
+	if (env.verbosity > VERBOSE_NONE)
+		printf("late: parks with the queue owed %llu, ended by the time %llu\n",
+		       b->late_parks, b->late_timeouts);
+out:
+	b->exec_take = TAKE_RESUME;
 	bpf_link__destroy(skel->links.count_kick);
 	bpf_link__destroy(skel->links.count_wake);
 	skel->links.count_kick = NULL;
@@ -1198,6 +1287,10 @@ void test_nvme_tcp_held(void)
 	if (test__start_subtest("park")) {
 		subtest_park();
 		ASSERT_EQ(in_flight(), 0, "in flight after park");
+	}
+	if (test__start_subtest("own")) {
+		subtest_own();
+		ASSERT_EQ(in_flight(), 0, "in flight after own");
 	}
 	if (test__start_subtest("unwound")) {
 		subtest_unwound(&executor);

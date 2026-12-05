@@ -26,6 +26,7 @@ char _license[] SEC("license") = "GPL";
 #define LOOP_BOUND	(1 << 23)
 #define PARK_NS		(10ULL * 1000 * 1000 * 1000)
 #define SHORT_PARK_NS	(200 * 1000)
+#define LATE_PARK_NS	(LATE_PARK_MS * 1000ULL * 1000)
 #define HAND_NS		(2 * 1000 * 1000)
 #define HAND_MAX_NS	(1000 * 1000 * 1000)
 #define PATTERN		0x5a5aa5a5c3c33c3cULL
@@ -45,6 +46,8 @@ int again;
 __u32 level_base;
 __u32 ctrl, qid;
 int exec_mode;
+/* What the executor does with a continuation that it took out. */
+int exec_take;
 
 /* The bounds of the queue "held" and HZ of the kernel, by read_bounds(). */
 __u32 held_levels, held_max, held_ms, hz;
@@ -71,6 +74,8 @@ __u64 destroyed;
 __u64 turns, parks, batches, batched;
 /* Batches after which the queue was owed a turn, and parks that a wake ended for nothing. */
 __u64 owed_after, empty_wakes;
+/* Parks of EXEC_LATE with the queue owed, and those of them that nothing ended but the time. */
+__u64 late_parks, late_timeouts;
 int last_err;
 
 /*
@@ -385,8 +390,9 @@ static __always_inline int serve(void)
 }
 
 /*
- * Resume a batch of what is held, in one region with bottom halves off. Each continuation
- * sends its request, which makes the queue owed a turn. Returns the size of the batch.
+ * Take a batch of what is held, in one region with bottom halves off. The thread resumes each
+ * continuation, or it calls its destroy function or drops it, as exec_take says. Each way the
+ * request goes to its queue, which makes the queue owed a turn. Returns the size of the batch.
  */
 static __always_inline int resume_batch(void)
 {
@@ -402,7 +408,12 @@ static __always_inline int resume_batch(void)
 		if (!cont)
 			break;
 		exec_cpu = bpf_get_smp_processor_id();
-		coro_resume(cont);
+		if (exec_take == TAKE_DROP)
+			bpf_nvme_tcp_drop(cont);
+		else if (exec_take == TAKE_DESTROY)
+			coro_destroy(cont);
+		else
+			coro_resume(cont);
 		n++;
 	}
 	bpf_local_bh_enable();
@@ -446,13 +457,37 @@ static __always_inline void throw_in_hand(void)
 }
 
 /*
+ * A thread that parks by the wrong rule: after a pass in which no round ran a turn, without
+ * a look at the queue. It took a batch after the rounds of the pass, so the queue is owed by
+ * its own kicks, for which the kernel wakes nobody. A kick from elsewhere finds the queue
+ * owed and wakes nobody either. So the requests of the batch wait until the park times out.
+ *
+ * A wake from before the batch would end the park at once, so the thread takes it first. One
+ * that comes between that and the batch still ends the park, and the test allows for it.
+ */
+static __always_inline void park_late(void)
+{
+	bool owed = bpf_nvme_tcp_owed(ctrl, qid) == 1;
+	int ret;
+
+	if (owed)
+		__sync_fetch_and_add(&late_parks, 1);
+	ret = bpf_task_park(LATE_PARK_NS, 0);
+	if (owed && ret == -ETIMEDOUT)
+		__sync_fetch_and_add(&late_timeouts, 1);
+}
+
+/*
  * The body of the executor. A pass runs the turns that the queue is owed, and resumes what
  * is held if the test wants that. The thread parks after a pass that found nothing to do,
  * as bpf_nvme_tcp_bind() says: the kernel does not wake it for what it makes owed itself.
+ *
+ * With EXEC_OWED the batch does not count as something done. Only bpf_nvme_tcp_owed() tells
+ * the thread that the requests of the batch want a turn.
  */
 static int executor(__u64 arg)
 {
-	int n, m;
+	int n, m, k;
 
 	exec_pid = (__u32)bpf_get_current_pid_tgid();
 	bpf_repeat(LOOP_BOUND) {
@@ -461,10 +496,19 @@ static int executor(__u64 arg)
 				return 0;
 			m = exec_mode;
 			n = serve();
-			if (m == EXEC_THROW)
+			if (m == EXEC_THROW) {
 				throw_in_hand();
-			else if (m != EXEC_SERVE)
+			} else if (m == EXEC_OWED || m == EXEC_LATE) {
+				if (m == EXEC_LATE && !n)
+					bpf_task_park(0, 0);
+				k = resume_batch();
+				if (m == EXEC_LATE && !n && k) {
+					park_late();
+					continue;
+				}
+			} else if (m != EXEC_SERVE) {
 				n += resume_batch();
+			}
 			if (n || m == EXEC_RESUME || bpf_nvme_tcp_owed(ctrl, qid) == 1)
 				continue;
 			__sync_fetch_and_add(&parks, 1);
