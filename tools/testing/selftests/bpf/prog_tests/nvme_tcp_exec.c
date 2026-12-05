@@ -13,8 +13,11 @@
  * owed, and those in which the turn of the READ queue ran first.
  *
  * The test also binds a queue to its own task, which is no BPF kernel thread, and runs the
- * turns itself. It checks the refusals of a binding, I/O through io_work once the thread has
- * exited, and I/O through io_work once the queues are unbound.
+ * turns itself. It checks the refusals of a binding and I/O through io_work once the queues
+ * are unbound.
+ *
+ * The thread ends under load with both queues bound and without an unbind. The bindings end
+ * with its body, and the I/O goes on through io_work.
  *
  * The queues of a controller go while they are bound, under load: at a reset, after which the
  * new queues are bound again, and at the deletion of the controller. The bindings end with
@@ -293,6 +296,51 @@ static void reset_bound(struct nvme_tcp_exec *skel, int ctrl, const char *dev)
 	ASSERT_EQ(skel->bss->last_err, 0, "turn errors after the reset");
 }
 
+/*
+ * Wait until the queue has no binding. The end of a thread's body ends its bindings soon
+ * after it. The test only looks: it runs no turn of the queue.
+ */
+static bool wait_unbound(struct nvme_tcp_exec *skel, int ctrl, __u32 qid)
+{
+	int i;
+
+	for (i = 0; i < 5000; i++) {
+		if (run_prog(skel->progs.owed_queue, ctrl, qid) == -ENOENT)
+			return true;
+		usleep(1000);
+	}
+	return false;
+}
+
+/*
+ * The thread ends under load with both queues bound to it, and nothing unbinds them. The
+ * bindings end with the body of the thread: io_work runs the work of the queues again, also
+ * what they were owed when the thread ended, and an unbind finds nothing. No I/O fails, and
+ * reads and writes complete after the end.
+ */
+static void end_bound(struct nvme_tcp_exec *skel, int ctrl, const char *dev)
+{
+	long reads, writes;
+	struct loaders ld;
+
+	load_start(&ld, dev);
+	usleep(200 * 1000);
+	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), 0, "stop_executor");
+	ASSERT_TRUE(wait_unbound(skel, ctrl, L_QID), "the end of the thread ended the binding of L");
+	ASSERT_TRUE(wait_unbound(skel, ctrl, T_QID), "the end of the thread ended the binding of T");
+	reads = ld.l.ops;
+	writes = ld.t[0].ops + ld.t[1].ops;
+	usleep(300 * 1000);
+	load_stop(&ld);
+	ASSERT_EQ(ld.t[0].errors + ld.t[1].errors + ld.l.errors, 0, "I/O errors across the end");
+	ASSERT_GT(reads, 0, "reads before the thread ended");
+	ASSERT_GT(writes, 0, "writes before the thread ended");
+	ASSERT_GT(ld.l.ops, reads, "reads after the thread ended");
+	ASSERT_GT(ld.t[0].ops + ld.t[1].ops, writes, "writes after the thread ended");
+	ASSERT_EQ(run_prog(skel->progs.unbind_queue, ctrl, L_QID), -ENOENT, "nothing to unbind at L");
+	ASSERT_EQ(run_prog(skel->progs.unbind_queue, ctrl, T_QID), -ENOENT, "nothing to unbind at T");
+}
+
 /* One read of 4 KiB, which goes through the L queue. */
 static void *read_once(void *arg)
 {
@@ -423,14 +471,7 @@ void test_nvme_tcp_exec(void)
 
 	reset_bound(skel, ctrl, dev);
 
-	/* The thread exits with its queues bound. A kick queues io_work from then on. */
-	executor = false;
-	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), 0, "stop_executor");
-	run_load(dev, 300, t, &l);
-	ASSERT_EQ(t[0].errors + t[1].errors + l.errors, 0, "I/O errors after the thread exited");
-	ASSERT_GT(l.ops, 0, "reads after the thread exited");
-	ASSERT_GT(t[0].ops + t[1].ops, 0, "writes after the thread exited");
-
+	/* An unbind gives the work back to io_work while the thread lives. */
 	ASSERT_EQ(run_prog(skel->progs.unbind_queue, ctrl, L_QID), 0, "unbind L");
 	ASSERT_EQ(run_prog(skel->progs.unbind_queue, ctrl, T_QID), 0, "unbind T");
 	ASSERT_EQ(run_prog(skel->progs.round_queue, ctrl, T_QID), -ENOENT, "turn of an unbound queue");
@@ -438,6 +479,12 @@ void test_nvme_tcp_exec(void)
 	ASSERT_EQ(t[0].errors + t[1].errors + l.errors, 0, "I/O errors through io_work");
 	ASSERT_GT(l.ops, 0, "reads through io_work");
 	ASSERT_GT(t[0].ops + t[1].ops, 0, "writes through io_work");
+
+	if (!ASSERT_EQ(run_prog(skel->progs.bind_queue, ctrl, L_QID), 0, "bind L once more") ||
+	    !ASSERT_EQ(run_prog(skel->progs.bind_queue, ctrl, T_QID), 0, "bind T once more"))
+		goto out;
+	executor = false;
+	end_bound(skel, ctrl, dev);
 
 	/*
 	 * The deletion of the controller under load, with both queues bound to a new thread. The

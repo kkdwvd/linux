@@ -191,3 +191,10 @@ int round_queue(struct exec_args *args)
 {
 	return bpf_nvme_tcp_round(args->ctrl, args->qid, 0);
 }
+
+/* Whether the queue is owed a turn, or -ENOENT if it is not bound. It runs no turn. */
+SEC("syscall")
+int owed_queue(struct exec_args *args)
+{
+	return bpf_nvme_tcp_owed(args->ctrl, args->qid);
+}
