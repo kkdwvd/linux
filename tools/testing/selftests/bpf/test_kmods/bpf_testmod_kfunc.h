@@ -476,6 +476,9 @@ extern int bpf_testmod_item_take_back(__u32 id) __weak __ksym;
 extern __u64 bpf_testmod_item_batch_age(__u32 key) __weak __ksym;
 extern int bpf_testmod_item_stalled(__u32 queue, __u32 key) __weak __ksym;
 extern int bpf_testmod_item_look(__u32 queue, __u32 key) __weak __ksym;
+extern void bpf_testmod_item_many_ask(__u32 nr) __weak __ksym;
+extern int bpf_testmod_item_many_close(__u32 nr, __u32 how) __weak __ksym;
+extern __u64 bpf_testmod_item_many_ns(void) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;
