@@ -972,8 +972,10 @@ Closing many instances.
   what the subsystem keeps for the instance. And a BPF kthread whose body
   ends looks at the instances that have a server, to find its own. So a shut
   asks for the wait if a program has taken a continuation out of the instance
-  since the last close, or if a BPF kthread has served it since then. An
-  instance of which neither is true can be freed at once.
+  since the last close, if the instance has a server, or if its server ended
+  less than a grace period ago. An instance of which none is true can be
+  freed at once: one that nobody asked, and one that gave nothing out and
+  whose server ended before.
 
 The server.
   An instance remembers the BPF kthread whose body asked it for a
