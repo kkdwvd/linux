@@ -552,8 +552,9 @@ int take_back_held(void *ctx)
 
 /*
  * BPF kthreads that serve a batch. The body of a thread asks the batch of its key for an
- * item, so the keeper knows the thread as the server of that instance. When the body ends,
- * the keeper gives back what waits there. The test tells a thread when to ask and how to end.
+ * item. When it finds none, the keeper knows the thread as the server of that instance. When
+ * the body of the server ends, the keeper gives back what waits there. The test tells a
+ * thread when to ask and how to end.
  */
 #define NR_SERVERS	2
 /* What the body of a thread returns when it ends on its own, and what it throws. */
