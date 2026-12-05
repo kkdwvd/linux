@@ -3417,11 +3417,107 @@ static int fetch_kfunc_meta(struct bpf_verifier_env *env,
 static int gen_kfunc_arg_proto(struct bpf_verifier_env *env, struct bpf_call_arg_meta *meta,
 			       const struct btf_func_model *fm, struct bpf_func_proto *proto);
 
-int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
+/*
+ * Describe the kfunc @kfunc as the type of program that it was fetched for sees it: @model is
+ * the call for the JIT, and @proto is what the verifier asks of each argument. Both start as
+ * zeroes.
+ *
+ * The flags of a kfunc are those of the sets of that type, see btf_kfunc_flags(). They say
+ * whether the kfunc has implicit arguments, and with that which prototype it has, and what it
+ * releases. Its context argument is that of the type too.
+ */
+static int describe_kfunc(struct bpf_verifier_env *env, const struct bpf_kfunc_meta *kfunc,
+			  struct btf_func_model *model, struct bpf_func_proto *proto)
 {
 	struct bpf_call_arg_meta meta;
+	int err;
+
+	err = btf_distill_func_proto(&env->log, kfunc->btf, kfunc->proto, kfunc->name, model);
+	if (err)
+		return err;
+	if (model->ret_size > 8) {
+		if (kfunc->flags && (*kfunc->flags & KF_FASTCALL)) {
+			verbose(env, "kfunc %s with >8-byte return is not supported with KF_FASTCALL\n",
+				kfunc->name);
+			return -EOPNOTSUPP;
+		}
+		if (!bpf_jit_supports_kfunc_ret_reg_pair()) {
+			verbose(env, "kfunc %s with >8-byte return is not supported by JIT\n",
+				kfunc->name);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	memset(&meta, 0, sizeof(meta));
+	meta.btf = kfunc->btf;
+	meta.func_id = kfunc->id;
+	meta.func_proto = kfunc->proto;
+	meta.func_name = kfunc->name;
+	meta.kfunc_flags = kfunc->flags ? *kfunc->flags : 0;
+
+	return gen_kfunc_arg_proto(env, &meta, model, proto);
+}
+
+/* The type of program that asks about a kfunc now, see bpf_state_prog(). */
+static enum bpf_prog_type kfunc_asked_as(const struct bpf_verifier_env *env)
+{
+	return env->pad_prog_type ?: state_prog_type(env, env->cur_state);
+}
+
+/*
+ * A kfunc has one descriptor in a program, see describe_kfunc(). bpf_add_kfunc_call() makes it
+ * before a state is there, as the program's own type sees the kfunc. Code that is verified as
+ * another type, like the continuation of a frame that is parked for that type, may see another
+ * kfunc. The sets of its type may give the kfunc flags where those of the program's own type
+ * do not have the kfunc at all, and then it has implicit arguments that the descriptor lacks.
+ * Its context argument is that of its own type.
+ *
+ * So the code that calls the kfunc first decides: the descriptor is made again as its type
+ * sees the kfunc. Code of every other type has to see the same kfunc then, like the helper of
+ * a call that states of two types get to, see note_helper_prog_type(). The caller has checked
+ * that code of this type may call the kfunc.
+ */
+int bpf_kfunc_desc_as_state(struct bpf_verifier_env *env, u32 func_id, u16 offset)
+{
+	struct bpf_kfunc_desc *desc = find_kfunc_desc(env, func_id, offset);
+	enum bpf_prog_type type = kfunc_asked_as(env);
+	struct btf_func_model model;
+	struct bpf_func_proto proto;
+	struct bpf_kfunc_meta kfunc;
+	int err;
+
+	if (verifier_bug_if(!desc, env, "kfunc descriptor not found for func_id %u", func_id))
+		return -EFAULT;
+	if (desc->prog_types & BIT_ULL(type)) {
+		desc->called = true;
+		return 0;
+	}
+	/* like the descriptor, so that the two compare byte by byte */
+	memset(&model, 0, sizeof(model));
+	memset(&proto, 0, sizeof(proto));
+	err = fetch_kfunc_meta(env, func_id, offset, &kfunc);
+	err = err ?: describe_kfunc(env, &kfunc, &model, &proto);
+	if (err)
+		return err;
+	if (memcmp(&model, &desc->func_model, sizeof(model)) ||
+	    memcmp(&proto, &desc->proto, sizeof(proto))) {
+		if (desc->called) {
+			verbose(env, "kfunc %s is not the same function for the types of program that this program calls it as\n",
+				kfunc.name);
+			return -EINVAL;
+		}
+		desc->func_model = model;
+		desc->proto = proto;
+		desc->prog_types = 0;
+	}
+	desc->prog_types |= BIT_ULL(type);
+	desc->called = true;
+	return 0;
+}
+
+int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
+{
 	struct bpf_kfunc_btf_tab *btf_tab;
-	struct btf_func_model func_model;
 	struct bpf_kfunc_desc_tab *tab;
 	struct bpf_prog_aux *prog_aux;
 	struct bpf_kfunc_meta kfunc;
@@ -3496,42 +3592,20 @@ int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
 			return err;
 	}
 
-	err = btf_distill_func_proto(&env->log, kfunc.btf, kfunc.proto, kfunc.name, &func_model);
-	if (err)
-		return err;
-	if (func_model.ret_size > 8) {
-		if (kfunc.flags && (*kfunc.flags & KF_FASTCALL)) {
-			verbose(env, "kfunc %s with >8-byte return is not supported with KF_FASTCALL\n",
-				kfunc.name);
-			return -EOPNOTSUPP;
-		}
-		if (!bpf_jit_supports_kfunc_ret_reg_pair()) {
-			verbose(env, "kfunc %s with >8-byte return is not supported by JIT\n",
-				kfunc.name);
-			return -EOPNOTSUPP;
-		}
-	}
-
-	memset(&meta, 0, sizeof(meta));
-	meta.btf = kfunc.btf;
-	meta.func_id = kfunc.id;
-	meta.func_proto = kfunc.proto;
-	meta.func_name = kfunc.name;
-	meta.kfunc_flags = kfunc.flags ? *kfunc.flags : 0;
-
 	desc = bpf_table_next(tab->descs, tab->nr_descs);
 	if (!desc)
 		return -ENOMEM;
 	memset(desc, 0, sizeof(*desc));
 
-	err = gen_kfunc_arg_proto(env, &meta, &func_model, &desc->proto);
+	err = describe_kfunc(env, &kfunc, &desc->func_model, &desc->proto);
 	if (err)
 		return err;
 
 	desc->func_id = func_id;
 	desc->offset = offset;
 	desc->addr = addr;
-	desc->func_model = func_model;
+	/* as this type sees it, until code of another type calls it first */
+	desc->prog_types = BIT_ULL(kfunc_asked_as(env));
 	return bpf_index_add(&env->kfunc_index, kfunc_key(func_id, offset, false), tab->nr_descs++);
 }
 
@@ -11450,7 +11524,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 		break;
 	case ARG_PTR_TO_CTX:
 		if (is_bpf_cast_to_kern_ctx_kfunc(meta)) {
-			err = get_kern_ctx_btf_id(&env->log, resolve_prog_type(env->prog));
+			err = get_kern_ctx_btf_id(&env->log, state_prog_type(env, env->cur_state));
 			if (err < 0)
 				return -EINVAL;
 			meta->ret_btf_id = err;
@@ -17280,7 +17354,8 @@ get_kfunc_arg_type(struct bpf_verifier_env *env, struct bpf_call_arg_meta *meta,
 	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_is_return]) ||
 	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_cookie]))
 		arg_type = ARG_PTR_TO_CTX;
-	else if (btf_is_prog_ctx_type(&env->log, meta->btf, t, resolve_prog_type(env->prog), arg))
+	/* the context of the type that the code is verified as, see bpf_kfunc_desc_as_state() */
+	else if (btf_is_prog_ctx_type(&env->log, meta->btf, t, kfunc_asked_as(env), arg))
 		arg_type = ARG_PTR_TO_CTX;
 	else if (is_kfunc_arg_alloc_obj(meta->btf, &args[arg]))
 		arg_type = ARG_PTR_TO_ALLOC_BTF_ID;
@@ -19997,6 +20072,10 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	func_name = meta.func_name;
 	insn_aux = &env->insn_aux_data[insn_idx];
 
+	/* this state may call the kfunc, so the descriptor is what its type sees */
+	err = bpf_kfunc_desc_as_state(env, insn->imm, insn->off);
+	if (err)
+		return err;
 	desc = find_kfunc_desc(env, insn->imm, insn->off);
 	if (!desc) {
 		verifier_bug(env, "kfunc descriptor not found for func_id %u", insn->imm);

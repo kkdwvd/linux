@@ -1309,6 +1309,11 @@ coroutine any more, gives the pointer to ``bpf_coro_drop_xdp()`` or
 ``bpf_coro_drop_syscall()``, and the kernel calls the destroy function soon
 after, in a context of the type.
 
+A kfunc is the one that the type has. Its flags are those of the sets of that
+type, so its implicit arguments and its context argument are those of the type
+too. A program calls a kfunc that two types see differently as code of one of
+them only: the verifier refuses the call from code of the other type.
+
 The call is in a read section of RCU, with no lock held and with IRQs on. If
 the kernel unwinds the continuation, its caller is unwound too. A continuation
 calls no parked frame, and neither does an extension program.
