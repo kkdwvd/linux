@@ -106,6 +106,7 @@ static const struct bpf_compute_entry mptcp_take_entries[] = {
 static struct bpf_computation_graph mptcp_take_graph = {
 	.name = "mptcp_take",
 	.obj = "mptcp_subflow_context",
+	.capability = CAP_NET_ADMIN,
 	.held = BIT(TAKE_SHARE),
 	BPF_COMPUTE_NODES(mptcp_take_nodes),
 	BPF_COMPUTE_RESOURCES(mptcp_take_res),
