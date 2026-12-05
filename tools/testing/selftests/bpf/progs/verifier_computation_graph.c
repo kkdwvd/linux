@@ -558,8 +558,21 @@ int BPF_PROG(ok_park, struct bpf_testmod_job *job)
 }
 CASE(case_ok_park, START(ok_park));
 
+/*
+ * A program that takes continuations out of a queue is bound to the programs whose
+ * continuations they are, as an executor is. prog_tests loads one program at a time, and no
+ * member with it, so the syscall programs below that serve a queue are bound to this
+ * program, which stands for a member.
+ */
+SEC("syscall")
+int owner(void *ctx)
+{
+	return 0;
+}
+
 /* A syscall program takes a continuation out of the queue "sys" and calls it. */
 SEC("syscall")
+__coro_prog(owner)
 int ok_sys_resumes(void *ctx)
 {
 	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
@@ -569,6 +582,24 @@ int ok_sys_resumes(void *ctx)
 	bpf_rcu_read_lock();
 	coro_resume(cont);
 	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/*
+ * The queue hands a continuation to the program that suspended it, to a member of the same
+ * struct_ops map, and to a program that is bound to the program that suspended it. This
+ * program is none of them: it is no member, it is bound to no program, and it sends no job
+ * to the queue. It would take nothing at any call, so it is not loaded. A member that takes
+ * a continuation out is bound to nothing either, like ok_serve() above, and so is a program
+ * that takes out what it suspended itself, like ok_round_in_region() below. Both load.
+ */
+SEC("syscall")
+int sys_takes_unbound(void *ctx)
+{
+	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
+
+	if (cont)
+		bpf_testmod_job_sys_drop(cont);
 	return 0;
 }
 
@@ -1021,6 +1052,7 @@ int BPF_PROG(ok_send_slow, struct bpf_testmod_job *job)
 CASE(case_ok_send_slow, START(ok_send_slow));
 
 SEC("syscall")
+__coro_prog(owner)
 int ok_sys_slow_resumes(void *ctx)
 {
 	struct bpf_testmod_job_sys_slow *cont = bpf_testmod_job_sys_slow_next();
@@ -2164,6 +2196,7 @@ static int kthread_slow(__u64 arg)
 }
 
 SEC("syscall")
+__coro_prog(owner)
 int ok_kthread_slow(void *ctx)
 {
 	return KTHREAD(kthread_slow);
@@ -2190,6 +2223,7 @@ static int kthread_sys(__u64 arg)
 }
 
 SEC("syscall")
+__coro_prog(owner)
 int ok_kthread_sys(void *ctx)
 {
 	return KTHREAD(kthread_sys);
@@ -2312,6 +2346,7 @@ static int kthread_round(__u64 arg)
 }
 
 SEC("syscall")
+__coro_prog(owner)
 int ok_kthread_round(void *ctx)
 {
 	return KTHREAD(kthread_round);

@@ -9,7 +9,9 @@
 
 /*
  * A case is one struct_ops map of the object, or one program that is no member of a
- * struct_ops. The load fails with @msg in the log, or succeeds if @msg is NULL.
+ * struct_ops. The load fails with @msg in the log, or succeeds if @msg is NULL. The program
+ * "owner" is loaded with every case: the programs that take continuations out are bound to
+ * it.
  */
 static const struct {
 	const char *name;
@@ -25,6 +27,11 @@ static const struct {
 	{ "ok_takes_batch" },
 	{ "ok_takes_desk" },
 	{ "ok_destroys_shelf" },
+	{ "takes_unbound",
+	  "kfunc bpf_testmod_item_shelf_next can take nothing out of queue shelf: the program is bound to no program, and it suspends nothing into the queue" },
+	{ "kthread_takes_unbound",
+	  "kfunc bpf_testmod_item_batch_next can take nothing out of queue batch: the program is bound to no program" },
+	{ "ok_unbound_never_takes" },
 	{ "case_shelve_ignored", "Unreleased reference" },
 	{ "case_shelve_own_frame",
 	  "deferred coro_frame is not in memory of a host for the kernel to keep it in" },
@@ -74,7 +81,8 @@ static void test_case(const char *name, const char *msg)
 	bpf_object__for_each_program(prog, skel->obj) {
 		/* libbpf loads the members of the struct_ops maps that it creates. */
 		if (bpf_program__type(prog) != BPF_PROG_TYPE_STRUCT_OPS)
-			bpf_program__set_autoload(prog, !strcmp(bpf_program__name(prog), name));
+			bpf_program__set_autoload(prog, !strcmp(bpf_program__name(prog), name) ||
+						  !strcmp(bpf_program__name(prog), "owner"));
 		bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf));
 	}
 	log_buf[0] = '\0';

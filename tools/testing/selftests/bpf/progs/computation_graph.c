@@ -291,9 +291,14 @@ int take_job(void *ctx)
 	return 0;
 }
 
-/* The same program, bound to nothing: the queue has no frame that it may call. */
+/*
+ * The same program, bound to run_job(), which sends no job to the queue: the queue has no
+ * frame that it may call. A program that is bound to no program at all is not loaded, see
+ * sys_takes_unbound() in verifier_computation_graph.c.
+ */
 SEC("syscall")
-int take_job_unbound(void *ctx)
+__coro_prog(run_job)
+int take_job_stranger(void *ctx)
 {
 	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
 

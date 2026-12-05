@@ -244,7 +244,7 @@ static void test_bare(struct coro_queue *skel)
 	if (!ASSERT_OK(run_item(skel, WAY_SHELF_BARE, 0), "run_item"))
 		return;
 	ASSERT_EQ(waiting(skel, SHELF, 0), 1, "waiting");
-	ASSERT_EQ(take(skel, skel->progs.take_shelf_unbound, 0), 1, "take_shelf_unbound");
+	ASSERT_EQ(take(skel, skel->progs.take_shelf_stranger, 0), 1, "take_shelf_stranger");
 	ASSERT_EQ(take(skel, skel->progs.take_shelf, 0), 0, "take_shelf");
 	ASSERT_EQ(skel->bss->nr_resumed, 1, "resumed");
 	ASSERT_EQ(item_result(skel, 0), DONE, "result");
@@ -265,7 +265,7 @@ static void test_unbound(struct coro_queue *skel)
 	skel->bss->nr_resumed = 0;
 	if (!ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item"))
 		return;
-	ASSERT_EQ(take(skel, skel->progs.take_shelf_unbound, 0), 1, "take_shelf_unbound");
+	ASSERT_EQ(take(skel, skel->progs.take_shelf_stranger, 0), 1, "take_shelf_stranger");
 	ASSERT_EQ(skel->bss->nr_resumed, 0, "resumed");
 	ASSERT_EQ(waiting(skel, SHELF, 0), 1, "waiting");
 	ASSERT_EQ(take(skel, skel->progs.take_shelf, 0), 0, "take_shelf");

@@ -162,7 +162,7 @@ static void test_park(struct computation_graph *skel)
 
 	if (!ASSERT_OK(run_job(skel, 18), "run_job"))
 		return;
-	ASSERT_EQ(run(skel->progs.take_job_unbound), 1, "take_job_unbound");
+	ASSERT_EQ(run(skel->progs.take_job_stranger), 1, "take_job_stranger");
 	ASSERT_EQ(skel->bss->sent, 0, "sent");
 	ASSERT_EQ(run(skel->progs.take_job), 0, "take_job");
 	ASSERT_EQ(skel->bss->sent, 1, "sent");
@@ -227,7 +227,7 @@ static void test_several(struct computation_graph *skel)
 	if (!ASSERT_OK(run_job_other(skel, 20), "run_job_other") ||
 	    !ASSERT_OK(run_job(skel, 18), "run_job"))
 		return;
-	ASSERT_EQ(run(skel->progs.take_job_unbound), 1, "take_job_unbound");
+	ASSERT_EQ(run(skel->progs.take_job_stranger), 1, "take_job_stranger");
 	/* take_job is bound to start(): the queue skips the frame of start_other() for it. */
 	ASSERT_EQ(run(skel->progs.take_job), 0, "take_job");
 	ASSERT_EQ(skel->bss->sent, sent + 1, "sent");
