@@ -522,11 +522,32 @@ int queues_closed(void *ctx)
 	return bpf_testmod_item_closed();
 }
 
-/* The module takes an item back by its object. Returns 1 if the item waited on a shelf. */
+/* The module takes an item back by its object. Returns 1 if the item waited in a queue. */
 SEC("syscall")
 int take_back_item(void *ctx)
 {
 	return bpf_testmod_item_take_back(item_id);
+}
+
+/*
+ * Take an item off the shelf of @key, and have the module take the item with @item_id back
+ * while the program holds the continuation. Returns what the module returned: it does not
+ * get an item that a program has. Returns -1 if the shelf has nothing.
+ */
+SEC("syscall")
+__coro_prog(item_start)
+int take_back_held(void *ctx)
+{
+	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
+	int ret;
+
+	if (!cont)
+		return -1;
+	ret = bpf_testmod_item_take_back(item_id);
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return ret;
 }
 
 /*

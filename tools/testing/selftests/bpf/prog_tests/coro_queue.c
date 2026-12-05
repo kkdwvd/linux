@@ -378,10 +378,22 @@ static void test_close_taken(struct coro_queue *skel)
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
 
-/* The kernel takes one item back by its object, if the item still waits. */
+/*
+ * The kernel takes one item back by its object, if the item still waits. It names no queue:
+ * the keeper finds the item on a shelf, in a batch, at a desk, and where a continuation
+ * moved it. It does not get an item that a program holds.
+ */
 static void test_take_back(struct coro_queue *skel)
 {
+	static const struct {
+		__u32 way, queue;
+	} ways[] = {
+		{ WAY_SHELF_BARE, SHELF },
+		{ WAY_BATCH_HOSTED, BATCH },
+		{ WAY_DESK_HOSTED, DESK },
+	};
 	__u64 hosted = skel->bss->destroyed_hosted;
+	int i;
 
 	skel->bss->nr_resumed = 0;
 	if (!ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item") ||
@@ -400,6 +412,119 @@ static void test_take_back(struct coro_queue *skel)
 	ASSERT_EQ(run(skel->progs.take_back_item), 0, "take_back_item resumed");
 	ASSERT_EQ(item_result(skel, 1), DONE, "result resumed");
 	ASSERT_EQ(skel->bss->nr_resumed, 1, "resumed");
+
+	/* A program holds the item. Its continuation ends the item after the call. */
+	if (ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item held")) {
+		skel->bss->item_id = 0;
+		ASSERT_EQ(take(skel, skel->progs.take_back_held, 0), 0, "take_back_held");
+		ASSERT_EQ(item_result(skel, 0), DONE, "result held");
+		ASSERT_EQ(skel->bss->nr_resumed, 2, "resumed held");
+	}
+
+	/* An item in each queue. */
+	for (i = 0; i < ARRAY_SIZE(ways); i++) {
+		if (!ASSERT_OK(run_item(skel, ways[i].way, 0), "run_item way"))
+			continue;
+		ASSERT_EQ(waiting(skel, ways[i].queue, 0), 1, "waiting way");
+		skel->bss->item_id = 0;
+		ASSERT_EQ(run(skel->progs.take_back_item), 1, "take_back_item way");
+		ASSERT_EQ(item_result(skel, 0), COMPLETED | BPF_TESTMOD_ITEM_TAKEN_BACK,
+			  "result way");
+		ASSERT_EQ(waiting(skel, ways[i].queue, 0), 0, "waiting way taken back");
+	}
+
+	/* An item that its continuation moved from its shelf into a batch. */
+	skel->bss->again = AGAIN_MOVE;
+	if (ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item move")) {
+		ASSERT_EQ(take(skel, skel->progs.take_shelf, 0), 0, "take_shelf move");
+		ASSERT_EQ(waiting(skel, BATCH, 0), 1, "waiting moved");
+		skel->bss->item_id = 0;
+		ASSERT_EQ(run(skel->progs.take_back_item), 1, "take_back_item moved");
+		ASSERT_EQ(item_result(skel, 0), COMPLETED | BPF_TESTMOD_ITEM_TAKEN_BACK,
+			  "result moved");
+		ASSERT_EQ(waiting(skel, BATCH, 0), 0, "waiting moved taken back");
+		ASSERT_EQ(take(skel, skel->progs.take_batch, 0), 1, "take_batch moved");
+	}
+	skel->bss->again = 0;
+	ASSERT_EQ(skel->bss->destroyed_hosted, hosted, "destroyed_hosted");
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
+#define RACE_ROUNDS	2000
+
+struct take_back_racer {
+	int fd;
+	bool stop;
+	/* The round of the test. The thread takes the item back once in each round. */
+	__u32 round;
+	__u64 taken, failed;
+};
+
+/* Take the item with the id of the test back when the test starts to move it. */
+static void *take_back_racer(void *arg)
+{
+	struct take_back_racer *racer = arg;
+	__u32 round, seen = 0;
+
+	while (!__atomic_load_n(&racer->stop, __ATOMIC_RELAXED)) {
+		LIBBPF_OPTS(bpf_test_run_opts, opts);
+
+		round = __atomic_load_n(&racer->round, __ATOMIC_RELAXED);
+		if (round == seen)
+			continue;
+		seen = round;
+		if (bpf_prog_test_run_opts(racer->fd, &opts) || (int)opts.retval < 0)
+			racer->failed++;
+		else
+			racer->taken += opts.retval;
+	}
+	return NULL;
+}
+
+/*
+ * A thread takes an item back while programs take it off its shelf, move it into a batch and
+ * end it there. The link of the item goes from one instance to the other and goes idle under
+ * the take-back. Each item ends once: a continuation ends it, or the module does.
+ */
+static void test_take_back_race(struct coro_queue *skel)
+{
+	struct take_back_racer racer = { .fd = bpf_program__fd(skel->progs.take_back_item) };
+	__u64 hosted = skel->bss->destroyed_hosted, done = 0, taken = 0;
+	pthread_t thread;
+	int i, result;
+
+	skel->bss->item_id = 0;
+	if (!ASSERT_OK(pthread_create(&thread, NULL, take_back_racer, &racer), "pthread_create"))
+		return;
+	for (i = 0; i < RACE_ROUNDS; i++) {
+		skel->bss->again = AGAIN_MOVE;
+		if (!ASSERT_OK(run_item(skel, WAY_SHELF, 0), "run_item"))
+			break;
+		__atomic_store_n(&racer.round, i + 1, __ATOMIC_RELAXED);
+		/* 1 if the item is gone: the thread took it back. */
+		if (!ASSERT_GE(take(skel, skel->progs.take_shelf, 0), 0, "take_shelf") ||
+		    !ASSERT_GE(take(skel, skel->progs.take_batch, 0), 0, "take_batch"))
+			break;
+		result = wait_result(skel, 0);
+		if (result == DONE)
+			done++;
+		else if (ASSERT_EQ(result, COMPLETED | BPF_TESTMOD_ITEM_TAKEN_BACK, "result"))
+			taken++;
+		else
+			break;
+	}
+	__atomic_store_n(&racer.stop, true, __ATOMIC_RELAXED);
+	pthread_join(thread, NULL);
+	skel->bss->again = 0;
+	/* Nothing waits, unless a round failed. */
+	take(skel, skel->progs.take_shelf, 0);
+	take(skel, skel->progs.take_batch, 0);
+	ASSERT_EQ(i, RACE_ROUNDS, "rounds");
+	ASSERT_EQ(done + taken, RACE_ROUNDS, "ended");
+	ASSERT_EQ(racer.taken, taken, "taken back");
+	ASSERT_EQ(racer.failed, 0, "failed");
+	ASSERT_EQ(waiting(skel, SHELF, 0), 0, "waiting shelf");
+	ASSERT_EQ(waiting(skel, BATCH, 0), 0, "waiting batch");
 	ASSERT_EQ(skel->bss->destroyed_hosted, hosted, "destroyed_hosted");
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
@@ -1146,6 +1271,8 @@ void test_coro_queue(void)
 		test_close_taken(skel);
 	if (test__start_subtest("take_back"))
 		test_take_back(skel);
+	if (test__start_subtest("take_back_race"))
+		test_take_back_race(skel);
 	if (test__start_subtest("again"))
 		test_again(skel);
 	if (test__start_subtest("again_closed"))
