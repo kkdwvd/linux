@@ -2551,6 +2551,7 @@ static void scan_reset(int scan_mode, __u32 key)
 	skel->bss->scan_ran = skel->bss->scan_dropped = 0;
 	skel->bss->scan_asked = skel->bss->scan_freed = 0;
 	skel->bss->scan_folded = skel->bss->scan_destroyed = 0;
+	skel->bss->scan_destroyed_asked = skel->bss->scan_destroyed_kthread = 0;
 }
 
 /* Wait for @v to reach @want, for 10 s at most. */
@@ -2692,6 +2693,8 @@ static void test_request_drop(void)
 	st = ext_stats();
 	ASSERT_EQ(st->requests_destroyed, 1, "counted");
 	ASSERT_EQ(st->requests_handed_back, 1, "handed back");
+	ASSERT_EQ(skel->bss->scan_destroyed_asked, 1000, "with the request as it was posted");
+	ASSERT_EQ(skel->bss->scan_destroyed_kthread, 1, "in a kernel thread");
 	ASSERT_EQ(skel->bss->scan_ran, 0, "no scan");
 	ASSERT_EQ(skel->bss->entries, 0, "no folio");
 out:
@@ -2701,8 +2704,8 @@ out:
 }
 
 /*
- * Requests wait in two keys and no worker comes. The detach hands them back, and the next
- * extension starts with empty queues.
+ * Requests wait in two keys and no worker comes. The detach hands them back: the keeper
+ * runs the destroy function of each. The next extension starts with empty queues.
  */
 static void test_detach_requests(void)
 {
@@ -2718,15 +2721,18 @@ static void test_detach_requests(void)
 	if (!child_start(&c, CHILD_SIZE, false))
 		goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
-	if (!ASSERT_OK_PTR(link, "attach") || !post(9, 1000) || !post(10, 1000))
+	if (!ASSERT_OK_PTR(link, "attach") || !post(9, 1000) || !post(10, 700))
 		goto out;
 	bpf_link__destroy(link);
 	link = NULL;
 	st = ext_stats();
 	ASSERT_EQ(st->requests_handed_back, 2, "handed back at the detach");
-	/* The keeper took them back while they waited, and no code of the program ran. */
-	ASSERT_EQ(st->requests_destroyed, 0, "no destroy function for one that waited");
-	ASSERT_EQ(skel->bss->scan_destroyed, 0, "none in the program");
+	/* The keeper took them back while they waited. The detach waited for its work. */
+	ASSERT_EQ(st->requests_destroyed, 2, "a destroy function for each");
+	ASSERT_EQ(skel->bss->scan_destroyed, 2, "in the program");
+	ASSERT_EQ(skel->bss->scan_destroyed_asked, 1000 + 700, "with the requests as they were posted");
+	ASSERT_EQ(skel->bss->scan_destroyed_kthread, 2, "in a kernel thread");
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no scan");
 	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
 	if (!ASSERT_OK_PTR(link, "attach again") || !scan_worker_start(WORK_RUN))
 		goto out;
@@ -2743,9 +2749,9 @@ out:
 }
 
 /*
- * A request waits for 100 ms at most. No worker comes: the keeper takes the request back,
- * and the key takes no request until a worker asks it again. No code of the program runs
- * for a request that waited. Then a worker asks, and the next request is served.
+ * A request waits for 100 ms at most. No worker comes: the keeper takes the request back
+ * and runs the destroy function of its frame, and the key takes no request until a worker
+ * asks it again. Then a worker asks, and the next request is served.
  */
 static void test_request_lease(void)
 {
@@ -2779,8 +2785,13 @@ static void test_request_lease(void)
 	ASSERT_EQ(st->requests_expired, 1, "expired");
 	ASSERT_EQ(st->requests_handed_back, 1, "handed back");
 	ASSERT_GE(waited, 100 * 1000 * 1000ULL, "not before 100 ms");
-	ASSERT_EQ(st->requests_destroyed, 0, "no destroy function for one that waited");
-	ASSERT_EQ(skel->bss->scan_destroyed, 0, "none in the program");
+	/* The keeper counts the request before it runs the destroy function. */
+	ASSERT_TRUE(reaches(&skel->bss->scan_destroyed, 1), "the destroy function ran");
+	st = ext_stats();
+	ASSERT_EQ(st->requests_destroyed, 1, "counted");
+	ASSERT_EQ(skel->bss->scan_destroyed_asked, 1000, "with the request as it was posted");
+	ASSERT_EQ(skel->bss->scan_destroyed_kthread, 1, "in a kernel thread");
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no scan");
 	/* The key is stalled: it declines, and the program has the request. */
 	skel->bss->scan_key = 13;
 	ASSERT_EQ(run_prog(skel->progs.scan_post, &args, sizeof(args)), 4, "declined while stalled");
@@ -2803,6 +2814,7 @@ static void test_request_lease(void)
 	ASSERT_EQ(skel->bss->scan_asked, 500 + 700, "pages of the requests that were served");
 	st = ext_stats();
 	ASSERT_EQ(st->requests_expired, 1, "one expired");
+	ASSERT_EQ(skel->bss->scan_destroyed, 1, "no destroy function for a request that was served");
 out:
 	scan_worker_stop();
 	bpf_link__destroy(link);
@@ -3024,6 +3036,10 @@ static void test_high_lease(void)
 	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
 	ASSERT_GT(skel->bss->scan_queued, 0, "a request waited");
 	ASSERT_GT(r.st.requests_expired, 0, "expired");
+	/* The frames of these requests are scan()'s. The detach has waited for the keeper. */
+	ASSERT_GE(skel->bss->scan_destroyed, r.st.requests_expired,
+		  "a destroy function for each that expired");
+	ASSERT_EQ(skel->bss->scan_destroyed_kthread, skel->bss->scan_destroyed, "in a kernel thread");
 	ASSERT_GT(skel->bss->scan_declined, 0, "declined while stalled");
 	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "the kernel reclaimed");
 	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "no scan of a request");
@@ -3244,7 +3260,7 @@ static void test_kthreads(void)
 	counts_reset(MODE_NATIVE);
 	skel->bss->kt_enqueued = skel->bss->kt_declined = skel->bss->kt_wrote = 0;
 	skel->bss->kt_destroyed = skel->bss->kt_scan_ran = skel->bss->kt_scan_freed = 0;
-	skel->bss->kt_scan_destroyed = 0;
+	skel->bss->kt_scan_destroyed = skel->bss->kt_scan_destroyed_asked = 0;
 	memset(skel->bss->kt_parked, 0, sizeof(skel->bss->kt_parked));
 	memset(skel->bss->kt_ran_tid, 0, sizeof(skel->bss->kt_ran_tid));
 	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
@@ -3356,7 +3372,7 @@ static void test_kthread_end(void)
 	counts_reset(MODE_NATIVE);
 	skel->bss->kt_enqueued = skel->bss->kt_declined = skel->bss->kt_wrote = 0;
 	skel->bss->kt_destroyed = skel->bss->kt_scan_ran = skel->bss->kt_scan_freed = 0;
-	skel->bss->kt_scan_destroyed = 0;
+	skel->bss->kt_scan_destroyed = skel->bss->kt_scan_destroyed_asked = 0;
 	memset(skel->bss->kt_parked, 0, sizeof(skel->bss->kt_parked));
 	memset(skel->bss->kt_back, 0, sizeof(skel->bss->kt_back));
 	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
@@ -3401,8 +3417,12 @@ static void test_kthread_end(void)
 	ASSERT_EQ(back[BACK_SCAN][CAUSE_SERVER], 1, "given back for the end of the server");
 	ASSERT_EQ(back[BACK_SCAN][CAUSE_LEASE], i, "and for the lease before");
 	ASSERT_EQ(st->requests_expired, i + 1, "expired, by either cause");
-	ASSERT_EQ(st->requests_destroyed, 0, "no destroy function for one that waited");
-	ASSERT_EQ(skel->bss->kt_scan_destroyed, 0, "none in the program");
+	/* The keeper ran the destroy function of each request that it took back. */
+	ASSERT_TRUE(reaches(&skel->bss->kt_scan_destroyed, i + 1), "a destroy function for each");
+	st = ext_stats();
+	ASSERT_EQ(st->requests_destroyed, i + 1, "counted");
+	ASSERT_EQ(skel->bss->kt_scan_destroyed_asked, (i + 1) * args.nr_pages,
+		  "with the requests as they were posted");
 	ASSERT_EQ(skel->bss->kt_scan_ran, 0, "no scan");
 	if (env.verbosity > VERBOSE_NONE)
 		fprintf(stderr, "kthread_end: request handed back %.1f ms after it was made, try %d\n",
@@ -3424,6 +3444,7 @@ static void test_kthread_end(void)
 		goto out;
 	st = ext_stats();
 	ASSERT_EQ(st->requests_handed_back, i + 1, "none handed back since");
+	ASSERT_EQ(skel->bss->kt_scan_destroyed, i + 1, "and none destroyed");
 
 	/* A folio, and the end of the executor thread. */
 	args.nr_pages = 512;

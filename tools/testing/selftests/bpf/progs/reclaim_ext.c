@@ -745,8 +745,10 @@ __u32 scan_key, scan_mode, work_mode;
 __u64 scan_entered, scan_queued, scan_declined, scan_inline;
 /* By the worker: the continuations that it called and dropped, and what their scans did. */
 __u64 scan_ran, scan_dropped, scan_asked, scan_freed;
-/* The requests that became part of one that waits, and those whose handle a worker dropped. */
+/* The requests that became part of one that waits, and those that the kernel took back. */
 __u64 scan_folded, scan_destroyed;
+/* By scan_destroy(): the pages that its requests asked for, and its runs in a kernel thread. */
+__u64 scan_destroyed_asked, scan_destroyed_kthread;
 
 static __noinline __used void scan_resume(void *frame)
 {
@@ -760,11 +762,22 @@ static __noinline __used void scan_resume(void *frame)
 	bpf_reclaim_scan_done(scan);
 }
 
-/* A worker dropped the handle. The kernel runs this, and the end hands the request back. */
+/* A kernel thread, see <linux/sched.h>. */
+#define PF_KTHREAD	0x00200000
+
+/*
+ * The kernel took the request back: a worker dropped the handle, or the keeper took the
+ * request while it waited. The kernel runs this, and the end hands the request back.
+ */
 static __noinline __used void scan_destroy(void *frame)
 {
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
 	__sync_fetch_and_add(&scan_destroyed, 1);
-	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)((__u64 *)frame)[2]);
+	__sync_fetch_and_add(&scan_destroyed_asked, scan->nr_to_reclaim);
+	if (bpf_get_current_task_btf()->flags & PF_KTHREAD)
+		__sync_fetch_and_add(&scan_destroyed_kthread, 1);
+	bpf_reclaim_scan_done(scan);
 }
 
 SEC("struct_ops.s/scan")
@@ -991,7 +1004,7 @@ __u32 kt_exec_key = 4, kt_scan_key = 12;
 /* The thread of each queue as its body read it, and the task that ran its continuations. */
 __u32 kt_tids[KT_NR], kt_ran_tid[KT_NR];
 __u64 kt_enqueued, kt_declined, kt_wrote, kt_destroyed, kt_parked[KT_NR];
-__u64 kt_scan_ran, kt_scan_freed, kt_scan_destroyed;
+__u64 kt_scan_ran, kt_scan_freed, kt_scan_destroyed, kt_scan_destroyed_asked;
 /* Nobody wakes a thread: what goes to its key waits while it is parked. */
 bool kt_no_wake;
 /* Set by the test: the scanning task waits this long once, after it gave a folio away. */
@@ -1121,10 +1134,14 @@ static __noinline __used void kt_scan_resume(void *frame)
 	bpf_reclaim_scan_done(scan);
 }
 
+/* The keeper took the request back while it waited for the worker thread. */
 static __noinline __used void kt_scan_destroy(void *frame)
 {
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
 	__sync_fetch_and_add(&kt_scan_destroyed, 1);
-	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)((__u64 *)frame)[2]);
+	__sync_fetch_and_add(&kt_scan_destroyed_asked, scan->nr_to_reclaim);
+	bpf_reclaim_scan_done(scan);
 }
 
 /* The body of the worker thread. */
