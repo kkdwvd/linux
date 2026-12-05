@@ -27,6 +27,9 @@
  *   landing pad drops the continuation, and the kernel sends the request.
  * - thrown: the kernel unwinds arrive() while it has the request in its hands, with the frame
  *   of the request and without. The landing pad sends the request.
+ * - attach: one extension is attached at a time, to a controller that is there, and only the
+ *   I/O queues of that controller have a queue "held". A detach waits for a program that has
+ *   a continuation in its hands.
  * - drops: a program drops a continuation, or calls the destroy function of its frame. The
  *   kernel takes requests back at a detach, a block timeout, a reset and a deletion of the
  *   controller, and a queue that stops waits for a program that has a continuation in its
@@ -69,9 +72,9 @@ static struct nvme_tcp_held *skel;
 static int ctrl = -1;
 static char dev[64], disk[64];	/* the block device to read, and the disk whose queue allocates */
 
-static int run_prog(struct bpf_program *prog, __u32 qid, __u32 n)
+static int run_prog_at(struct bpf_program *prog, __u32 at, __u32 qid, __u32 n)
 {
-	struct held_args args = { .ctrl = ctrl, .qid = qid, .n = n };
+	struct held_args args = { .ctrl = at, .qid = qid, .n = n };
 	struct bpf_test_run_opts opts = {
 		.sz = sizeof(opts),
 		.ctx_in = &args,
@@ -83,6 +86,12 @@ static int run_prog(struct bpf_program *prog, __u32 qid, __u32 n)
 	if (!ASSERT_OK(err, bpf_program__name(prog)))
 		return err;
 	return (int)opts.retval;
+}
+
+/* For the controller of the test. */
+static int run_prog(struct bpf_program *prog, __u32 qid, __u32 n)
+{
+	return run_prog_at(prog, ctrl, qid, n);
 }
 
 static int write_str(const char *path, const char *s)
@@ -1203,6 +1212,107 @@ static void subtest_thrown(void)
 	bpf_link__destroy(link);
 }
 
+/*
+ * A detach while a program has a continuation in its hands. The detach waits for the program,
+ * as a queue that stops does, see stop_in_hand(). The continuation runs when the extension
+ * is no longer published. It tries to hold its request once more, finds no extension for
+ * that, and sends the request. Destroys @link.
+ */
+static void detach_in_hand(struct bpf_link *link, struct io *one)
+{
+	struct nvme_tcp_held__bss *b = skel->bss;
+	struct bpf_link *fentry = NULL;
+	pthread_attr_t attr;
+	cpu_set_t cpus;
+	pthread_t th;
+	void *ret;
+	int i;
+
+	CPU_ZERO(&cpus);
+	CPU_SET(1, &cpus);
+	pthread_attr_init(&attr);
+	if (libbpf_num_possible_cpus() >= 2 &&
+	    !pthread_attr_setaffinity_np(&attr, sizeof(cpus), &cpus))
+		fentry = bpf_program__attach(skel->progs.see_detach);
+	b->stopping = 0;
+	b->stop_seen = 0;
+	if (!ASSERT_OK_PTR(fentry, "attach see_detach") ||
+	    !ASSERT_OK(pthread_create(&th, &attr, in_hand_thread, NULL), "thread on CPU 1")) {
+		ASSERT_EQ(resume_held(~0U), 1, "resume");
+		io_join(one, 1);
+		bpf_link__destroy(link);
+		goto out;
+	}
+	for (i = 0; i < WAIT_MS && !b->in_hand; i++)
+		usleep(1000);
+	ASSERT_EQ(b->in_hand, 1, "a program has the continuation");
+	b->mode = MODE_PASS;
+	b->again = 1;
+	/* The detach is over when this returns. */
+	bpf_link__destroy(link);
+	pthread_join(th, &ret);
+	ASSERT_EQ((long)ret, 0, "hold_in_hand");
+	ASSERT_EQ(b->stop_seen, 1, "the detach began while the program had the continuation");
+	ASSERT_OK(io_join(one, 1), "read whose extension was detached");
+	ASSERT_EQ(b->resumed, 1, "resumed");
+	ASSERT_EQ(b->intact, 1, "frame intact");
+	ASSERT_EQ(b->redeclined, 1, "no extension holds the request once more");
+	ASSERT_EQ(b->reheld, 0, "none held again");
+	ASSERT_EQ(count_held(), -ENOENT, "no queue after the detach");
+out:
+	bpf_link__destroy(fentry);
+	pthread_attr_destroy(&attr);
+}
+
+/*
+ * One extension is attached at a time, to a controller that is there. The queue "held" is the
+ * attachment's: the I/O queues of its controller have one, and nothing else has.
+ */
+static void subtest_attach(void)
+{
+	struct bpf_link *link = attach(), *other;
+	struct io one;
+
+	if (!link)
+		return;
+	other = bpf_map__attach_struct_ops(skel->maps.held_ops_again);
+	if (!ASSERT_ERR_PTR(other, "attach beside the first"))
+		bpf_link__destroy(other);
+	else
+		ASSERT_EQ(libbpf_get_error(other), -EBUSY, "one extension at a time");
+	other = bpf_map__attach_struct_ops(skel->maps.held_ops_nowhere);
+	if (!ASSERT_ERR_PTR(other, "attach to no controller"))
+		bpf_link__destroy(other);
+	else
+		ASSERT_EQ(libbpf_get_error(other), -ENODEV, "a controller that is not there");
+
+	reset_counts(MODE_HOLD);
+	io_start(&one, false, REGION_B, 0xb);
+	ASSERT_TRUE(wait_held(1), "held");
+	ASSERT_EQ(run_prog_at(skel->progs.count_held, ctrl, 0, 0), -ENOENT, "the admin queue");
+	ASSERT_EQ(run_prog_at(skel->progs.count_held, ctrl, 99, 0), -ENOENT, "no such queue");
+	ASSERT_EQ(run_prog_at(skel->progs.count_held, ctrl + 1000, QID, 0), -ENOENT,
+		  "another controller");
+	ASSERT_EQ(run_prog_at(skel->progs.resume_held, ctrl, 0, ~0U), 0, "resume, the admin queue");
+	ASSERT_EQ(run_prog_at(skel->progs.resume_held, ctrl, 99, ~0U), 0, "resume, no such queue");
+	ASSERT_EQ(run_prog_at(skel->progs.resume_held, ctrl + 1000, QID, ~0U), 0,
+		  "resume, another controller");
+	ASSERT_EQ(count_held(), 1, "held still");
+	ASSERT_EQ(skel->bss->resumed, 0, "none resumed");
+	detach_in_hand(link, &one);
+
+	/* The second one attaches once the first one is gone. */
+	other = bpf_map__attach_struct_ops(skel->maps.held_ops_again);
+	if (!ASSERT_OK_PTR(other, "attach after the detach"))
+		return;
+	reset_counts(MODE_HOLD);
+	io_start(&one, false, REGION_B, 0xb);
+	ASSERT_TRUE(wait_held(1), "held by the second attachment");
+	ASSERT_EQ(resume_held(~0U), 1, "resume");
+	ASSERT_OK(io_join(&one, 1), "read");
+	bpf_link__destroy(other);
+}
+
 /* Load @prog bound to arrive(), whose coroutine frames it calls. */
 static int load_bound(struct bpf_program *prog)
 {
@@ -1263,6 +1373,7 @@ void test_nvme_tcp_held(void)
 	if (!ASSERT_OK_PTR(skel, "open"))
 		goto out;
 	skel->struct_ops.held_ops->ctrl = ctrl;
+	skel->struct_ops.held_ops_again->ctrl = ctrl;
 	/* The programs that call the frames of arrive() are bound to it, and loaded after it. */
 	for (i = 0; i < ARRAY_SIZE(bound); i++) {
 		bound[i] = bpf_object__find_program_by_name(skel->obj, bound_names[i]);
@@ -1334,6 +1445,10 @@ void test_nvme_tcp_held(void)
 	if (test__start_subtest("thrown")) {
 		subtest_thrown();
 		ASSERT_EQ(in_flight(), 0, "in flight after thrown");
+	}
+	if (test__start_subtest("attach")) {
+		subtest_attach();
+		ASSERT_EQ(in_flight(), 0, "in flight after attach");
 	}
 	/* last: it deletes the controller */
 	if (test__start_subtest("drops"))

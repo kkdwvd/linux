@@ -219,6 +219,19 @@ struct bpf_nvme_tcp_ops held_ops = {
 	.arrive = (void *)arrive,
 };
 
+/* The same extension once more, for an attachment beside the first one. */
+SEC(".struct_ops.link")
+struct bpf_nvme_tcp_ops held_ops_again = {
+	.arrive = (void *)arrive,
+};
+
+/* And for a controller that is not there. */
+SEC(".struct_ops.link")
+struct bpf_nvme_tcp_ops held_ops_nowhere = {
+	.arrive = (void *)arrive,
+	.ctrl = ~0U,
+};
+
 /*
  * Take up to @args->n continuations out of the queue "held" of an nvme-tcp queue, and do
  * @what with each. Returns how many there were. Bottom halves are off around each
@@ -305,11 +318,22 @@ int read_bounds(struct held_args *args)
  * takes one out and keeps it until the stop has begun and for a moment more, or until it
  * gives up. The stop waits for the program, which then calls the continuation of a queue
  * that is not live any more. The queue declines a hold then.
+ *
+ * A detach while a program has a continuation is the same: the detach waits for the program,
+ * and the continuation finds no extension to hold its request.
  */
 int in_hand, stopping, stop_seen;
 
 SEC("fentry/nvme_tcp_bpf_stop_queue")
 int BPF_PROG(see_stop, void *queue)
+{
+	if (in_hand)
+		stopping = 1;
+	return 0;
+}
+
+SEC("fentry/bpf_nvme_tcp_ops_unreg")
+int BPF_PROG(see_detach, void *kdata)
 {
 	if (in_hand)
 		stopping = 1;
