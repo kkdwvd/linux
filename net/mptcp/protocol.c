@@ -2001,6 +2001,7 @@ static void mptcp_rps_record_subflows(const struct mptcp_sock *msk)
 static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len,
 					   const bool split)
 {
+	struct sock_copy_stats copy_stats = {};
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct sock_copy *copy = NULL;
 	struct page_frag *pfrag;
@@ -2042,7 +2043,7 @@ static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, 
 
 	pfrag = sk_page_frag(sk);
 	if (split)
-		copy = sock_copy_begin(READ_ONCE(msk->copy), &msg->msg_iter);
+		copy = sock_copy_begin(READ_ONCE(msk->copy), &msg->msg_iter, &copy_stats);
 
 	while (msg_data_left(msg)) {
 		int total_ts, frag_truesize = 0;
@@ -2138,8 +2139,12 @@ wait_for_memory:
 	}
 
 out:
-	if (split && copy)
+	if (split && copy) {
 		sock_copy_end(copy);
+		MPTCP_ADD_STATS(sock_net(sk), MPTCP_MIB_COPYRUNS, copy_stats.runs);
+		MPTCP_ADD_STATS(sock_net(sk), MPTCP_MIB_COPYWAITNS, copy_stats.wait_ns);
+		MPTCP_ADD_STATS(sock_net(sk), MPTCP_MIB_COPYTAKEN, copy_stats.taken);
+	}
 	release_sock(sk);
 	return copied;
 

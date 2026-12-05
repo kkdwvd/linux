@@ -24,6 +24,13 @@
 /* The largest coroutine frame that a piece lends, in bytes, behind the header of the frame. */
 #define SOCK_COPY_PIECE_FRAME	56
 
+/* What the runs of a send did, for the counters of the protocol. */
+struct sock_copy_stats {
+	u64 wait_ns;	/* the sender waited for the other pieces after its own */
+	u32 runs;
+	u32 taken;	/* pieces that the sender took back and copied */
+};
+
 /*
  * The label of a socket: two numbers that a sockops program sets and the extension reads,
  * see bpf_sock_copy_sock_bind(). Without bpf_sock_copy_ops.run() the kernel cuts @nr pieces
@@ -75,6 +82,7 @@ struct sock_copy {
 	unsigned int nr_pages, nr_segs;
 	bool unpin, native;
 	u32 first, nr;
+	struct sock_copy_stats *stats;
 	const struct bpf_sock_copy_ops *ops;	/* the extension, while the run is in it */
 	unsigned int pieces;		/* the pieces of the run, with the piece of the sender */
 	atomic_t pending;		/* pieces that were suspended and are not copied */
@@ -120,12 +128,13 @@ struct bpf_sock_copy_cont {
 };
 
 #ifdef CONFIG_BPF_SYSCALL
-struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from);
+struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from, struct sock_copy_stats *stats);
 int sock_copy_plan(struct sock_copy *copy, void *dst, size_t len);
 void sock_copy_run(struct sock_copy *copy);
 void sock_copy_end(struct sock_copy *copy);
 #else
-static inline struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from)
+static inline struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from,
+						struct sock_copy_stats *stats)
 {
 	return NULL;
 }

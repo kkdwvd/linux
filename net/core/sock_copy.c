@@ -169,6 +169,7 @@ static bool sock_copy_pin(struct sock_copy *copy)
  * sock_copy_begin() - start a send whose copy is split
  * @conf: what the socket asks for, a SOCK_COPY_CONF()
  * @from: the data of the caller
+ * @stats: what the runs did is added here. Can be NULL.
  *
  * Context: process context, the socket locked. May sleep: it pins the first batch of the
  * buffer of the caller.
@@ -176,7 +177,7 @@ static bool sock_copy_pin(struct sock_copy *copy)
  * Return: the copy. NULL if the send copies by itself: the socket asks for nothing, the
  * send is short or not from user memory, or nothing could be pinned or allocated.
  */
-struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from)
+struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from, struct sock_copy_stats *stats)
 {
 	struct sock_copy *copy;
 
@@ -187,6 +188,7 @@ struct sock_copy *sock_copy_begin(u32 conf, struct iov_iter *from)
 		return NULL;
 	copy->from = from;
 	copy->rest = *from;
+	copy->stats = stats;
 	copy->first = SOCK_COPY_FIRST(conf);
 	copy->nr = min_t(u32, SOCK_COPY_NR(conf), SOCK_COPY_MAX);
 	copy->ops = NULL;
@@ -370,15 +372,15 @@ static void sock_copy_cut(struct sock_copy *copy, u32 nr)
  */
 static void sock_copy_join(struct sock_copy *copy)
 {
-	unsigned int i;
-	u64 since;
+	unsigned int i, taken = 0;
+	u64 own_done, since;
 
 	for (i = 0; i < copy->pieces; i++)
 		if (!copy->piece[i].handed)
 			sock_copy_piece_run(&copy->piece[i]);
 
 	/* Pairs with the release in sock_copy_piece_done(): a piece that is done is copied. */
-	since = local_clock();
+	own_done = since = local_clock();
 	while (atomic_read_acquire(&copy->pending)) {
 		if (local_clock() - since > sock_copy_keep_ns) {
 			for (i = 1; i < copy->pieces; i++) {
@@ -390,12 +392,18 @@ static void sock_copy_join(struct sock_copy *copy)
 					continue;
 				sock_copy_piece_run(piece);
 				atomic_dec(&copy->pending);
+				taken++;
 			}
 			/* A thread has what is left, and it may be preempted. */
 			cond_resched();
 			since = local_clock();
 		}
 		cpu_relax();
+	}
+	if (copy->stats) {
+		copy->stats->runs++;
+		copy->stats->wait_ns += local_clock() - own_done;
+		copy->stats->taken += taken;
 	}
 }
 
