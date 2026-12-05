@@ -31,7 +31,7 @@
  * the lock. So a close that finds no link left has every such work to flush.
  *
  * Letting go. The keeper has an invocation of an object while the link of the object is not
- * idle. It has let go of an instance when bpf_coro_instance_close() finds nothing left in it.
+ * idle. It has let go of an instance when bpf_coro_instance_shut() finds nothing left in it.
  * Some code uses the object or the instance a moment longer, and each piece of it runs in a
  * read section:
  * - An end kfunc goes on with the object when bpf_coro_queue_done() has returned true. A kfunc
@@ -42,8 +42,9 @@
  *   section of RCU Tasks Trace that such a program runs in.
  * - The work calls @drop of the queue with a link that is idle. It is in a read section of
  *   RCU from before the link turns idle until the callback has returned.
- * bpf_coro_queue_synchronize() waits for these sections. A close calls it, and a subsystem
- * that waits for one object calls it when the link of the object is idle.
+ * bpf_coro_queue_synchronize() waits for these sections. A close calls it, a subsystem that
+ * shuts many instances calls it once, and a subsystem that waits for one object calls it when
+ * the link of the object is idle.
  *
  * The lease. Each instance has one timer, for the invocation whose lease runs out first.
  * Invocations of one level are pending in the order of their leases, so the timer looks at
@@ -63,8 +64,9 @@
  * A thread finds its instances in one table of all instances that have had a server. It walks
  * the table in a read section of RCU and takes the lock of an instance only if it serves it.
  * An instance gets its entry when its first server asks, and keeps it while servers come and
- * go, so a change of server is a store under the lock of the instance. A close takes the
- * entry out and waits for a grace period, so the walk never finds an instance that was freed.
+ * go, so a change of server is a store under the lock of the instance. A shut takes the
+ * entry out and asks for a grace period before the instance is freed, see
+ * bpf_coro_instance_shut(), so the walk never finds an instance that was freed.
  *
  * The entry is memory of its own. An instance is part of hot objects of the kernel, like a
  * NAPI, and the server costs it no byte: the pointer is in a hole. If there is no memory for
@@ -115,6 +117,7 @@ enum {
 struct coro_served {
 	struct hlist_node node;
 	struct bpf_coro_instance *inst;
+	struct rcu_head rcu;
 };
 
 static DEFINE_HASHTABLE(coro_served, 10);
@@ -388,7 +391,7 @@ EXPORT_SYMBOL_GPL(bpf_coro_instance_init);
 
 /**
  * bpf_coro_instance_open - let a closed instance take invocations again
- * @inst: the instance, after bpf_coro_instance_close() has returned
+ * @inst: the instance, after bpf_coro_instance_shut() or bpf_coro_instance_close() has returned
  *
  * Any context. It also ends a stall, see bpf_coro_queue_dequeue().
  */
@@ -403,40 +406,55 @@ void bpf_coro_instance_open(struct bpf_coro_instance *inst)
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_open);
 
+static void coro_served_free(struct rcu_head *rcu)
+{
+	kfree_nolock(container_of(rcu, struct coro_served, rcu));
+}
+
 /**
- * bpf_coro_instance_close - take back what is pending in an instance, and wait for the rest
+ * bpf_coro_instance_shut - close an instance, but for the wait for a grace period
  * @inst: the instance
+ *
+ * The first of the two steps of bpf_coro_instance_close(). A subsystem that closes many
+ * instances at once shuts each of them, and then waits once for all of them with
+ * bpf_coro_queue_synchronize(), where a close of each would wait as often.
  *
  * The instance takes no invocation from here on. Every pending invocation is taken back
  * with BPF_CORO_QUEUE_CLOSE. A continuation that a program holds a handle to cannot be
  * taken back: the call waits until the program has resumed or dropped it. A program does
  * not sleep with a handle, so the wait is as long as one call of the continuation. That
- * call does not sleep either, unless the queue has BPF_COMPUTE_Q_SLEEPS: the close of such
+ * call does not sleep either, unless the queue has BPF_COMPUTE_Q_SLEEPS: the shut of such
  * a queue waits for as long as a continuation sleeps.
  *
- * When the call returns, the instance has no invocation, no callback of it runs, and its
- * timer and its work are idle. No kfunc that took an invocation of the instance from a
- * program is still running either: one that ended it, suspended it again, or dropped its
- * handle. The close waits for them with bpf_coro_queue_synchronize(), unless no program has
- * taken a continuation out of the instance since the last close. So the subsystem needs no
- * wait of its own before it frees what these kfuncs and the callback use. The instance has no
- * server any more, and no thread that ends looks at it: the close waits for a grace period of
- * RCU if a BPF kthread has served the instance since the last close.
+ * When the call returns, the instance has no invocation, no callback of it runs, its timer
+ * and its work are idle, and it has no server. The subsystem can open it again.
  *
- * The subsystem can free the instance then, if no kfunc can call bpf_coro_queue_enqueue() on
- * it any more. If a kfunc still can, the subsystem closes the instance again when that is
- * over: the keeper destroys the frame of a refused invocation from the work of the instance.
+ * Returns true if a grace period has to pass before the subsystem frees the instance, or
+ * what the kfuncs of its path use: the subsystem calls bpf_coro_queue_synchronize() first.
+ * One call is enough for every instance of the queue that was shut before it. The grace
+ * period protects two readers:
+ * - A kfunc that took an invocation of the instance from a program may still run: one that
+ *   ended it or suspended it again. It uses the object, and what the subsystem keeps for the
+ *   instance. That can be if a program has taken a continuation out of the instance since
+ *   the last close.
+ * - A BPF kthread whose body ends looks at the instances that have a server, to find its
+ *   own. It may have found this one. That can be if a BPF kthread has served the instance
+ *   since the last close.
  *
- * Process context, and the call sleeps. One task closes an instance at a time. Not from
- * the drop callback, and not from the work of the queue's workqueue. Not from a program
- * either if the queue has BPF_COMPUTE_Q_SLEEPS, see bpf_coro_queue_synchronize().
+ * Returns false if neither can be. The subsystem can free the instance then, if no kfunc
+ * can call bpf_coro_queue_enqueue() on it any more. If a kfunc still can, the subsystem
+ * shuts the instance again when that is over: the keeper destroys the frame of a refused
+ * invocation from the work of the instance.
+ *
+ * Process context, and the call sleeps. One task shuts an instance at a time. Not from the
+ * drop callback, and not from the work of the queue's workqueue.
  */
-void bpf_coro_instance_close(struct bpf_coro_instance *inst)
+bool bpf_coro_instance_shut(struct bpf_coro_instance *inst)
 {
 	struct bpf_coro_queue *q = inst->queue;
 	struct bpf_coro_link *link, *tmp;
 	struct coro_served *served = NULL;
-	bool handed;
+	bool handed, back = false;
 	unsigned long flags;
 	u32 level;
 
@@ -455,13 +473,18 @@ void bpf_coro_instance_close(struct bpf_coro_instance *inst)
 		raw_spin_unlock(&coro_served_lock);
 		WRITE_ONCE(inst->server, NULL);
 	}
-	for (level = 0; level < q->nr_levels; level++)
-		list_for_each_entry_safe(link, tmp, &inst->pending[level], node)
+	for (level = 0; level < q->nr_levels; level++) {
+		list_for_each_entry_safe(link, tmp, &inst->pending[level], node) {
 			coro_link_back(inst, link, BPF_CORO_QUEUE_CLOSE);
+			back = true;
+		}
+	}
+	/* An instance with nothing to give back costs no run of the work. */
+	if (back)
+		queue_work(coro_queue_wq(q), &inst->work);
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	/* Nothing is pending, so the timer does not start again. */
 	hrtimer_cancel(&inst->timer);
-	queue_work(coro_queue_wq(q), &inst->work);
 	rcuwait_wait_event(&inst->closer, !READ_ONCE(inst->out), TASK_UNINTERRUPTIBLE);
 	/* The work looks at the instance once more after its last callback. */
 	flush_work(&inst->work);
@@ -472,15 +495,40 @@ void bpf_coro_instance_close(struct bpf_coro_instance *inst)
 	handed = inst->handed;
 	inst->handed = false;
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
-	if (handed) {
-		/* The kfuncs that gave up the counts may still run, with what the subsystem has. */
-		bpf_coro_queue_synchronize(q);
-	} else if (served) {
-		/* The end of a thread may still run, which found the instance in coro_served. */
-		synchronize_rcu();
-	}
-	/* No thread that ends has the entry any more. */
-	kfree_nolock(served);
+	/* A thread that ends may still have the entry. It is gone a grace period from here. */
+	if (served)
+		call_rcu(&served->rcu, coro_served_free);
+	return handed || served;
+}
+EXPORT_SYMBOL_GPL(bpf_coro_instance_shut);
+
+/**
+ * bpf_coro_instance_close - take back what is pending in an instance, and wait for the rest
+ * @inst: the instance
+ *
+ * bpf_coro_instance_shut(), and bpf_coro_queue_synchronize() if the shut asks for it.
+ *
+ * When the call returns, the instance has no invocation, no callback of it runs, and its
+ * timer and its work are idle. No kfunc that took an invocation of the instance from a
+ * program is still running either: one that ended it or suspended it again. So the subsystem
+ * needs no wait of its own before it frees what these kfuncs and the callback use. The
+ * instance has no server any more, and no thread that ends looks at it.
+ *
+ * The subsystem can free the instance then, if no kfunc can call bpf_coro_queue_enqueue() on
+ * it any more. If a kfunc still can, the subsystem closes the instance again when that is
+ * over: the keeper destroys the frame of a refused invocation from the work of the instance.
+ *
+ * The call waits for a grace period for each instance that asks for one. A subsystem that
+ * closes many instances at once takes the two steps itself, and waits once.
+ *
+ * Process context, and the call sleeps. One task closes an instance at a time. Not from
+ * the drop callback, and not from the work of the queue's workqueue. Not from a program
+ * either if the queue has BPF_COMPUTE_Q_SLEEPS, see bpf_coro_queue_synchronize().
+ */
+void bpf_coro_instance_close(struct bpf_coro_instance *inst)
+{
+	if (bpf_coro_instance_shut(inst))
+		bpf_coro_queue_synchronize(inst->queue);
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_close);
 
@@ -495,10 +543,15 @@ EXPORT_SYMBOL_GPL(bpf_coro_instance_close);
  * queue. See "Letting go" at the top of this file. When this function returns, all such code
  * that was under way when it was called is over.
  *
- * bpf_coro_instance_close() calls this for its instance. A subsystem that frees one object
- * while the instance stays calls it itself. It lets no invocation of the object start any
- * more, waits until bpf_coro_link_idle() is true for the link, and calls this. No kfunc and
- * no callback of the keeper uses the object after that.
+ * bpf_coro_instance_close() calls this for its instance. A subsystem that shuts many
+ * instances of the queue with bpf_coro_instance_shut() calls it once behind the last shut,
+ * if a shut asked for it: the wait covers every instance that was shut before the call. It
+ * is also the wait for the BPF kthreads whose body ends and that look for the instances
+ * that they serve, see coro_queue_server_end().
+ *
+ * A subsystem that frees one object while the instance stays calls it itself. It lets no
+ * invocation of the object start any more, waits until bpf_coro_link_idle() is true for the
+ * link, and calls this. No kfunc and no callback of the keeper uses the object after that.
  *
  * The call waits for a grace period of RCU. For a queue with BPF_COMPUTE_Q_SLEEPS it waits
  * for a grace period of RCU Tasks Trace too: a continuation of such a queue is called in a
