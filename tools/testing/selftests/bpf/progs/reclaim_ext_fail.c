@@ -18,7 +18,7 @@ extern void bpf_reclaim_flush(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
-extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
+extern void bpf_reclaim_gather(void *frame, __u32 k) __ksym;
 extern bool bpf_reclaim_enqueue(void *frame, __u32 key) __ksym;
 extern struct bpf_reclaim_round *bpf_reclaim_round_begin(void) __ksym;
 extern void bpf_reclaim_round_end(struct bpf_reclaim_round *round) __ksym;
@@ -257,8 +257,10 @@ void BPF_PROG(ok_gather, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 24, resume_write);
 
-	if (f && bpf_reclaim_gather(f, 64))
+	if (f) {
+		bpf_reclaim_gather(f, 64);
 		return;
+	}
 	bpf_reclaim_flush(folio);
 	bpf_reclaim_finish(folio);
 }
@@ -270,8 +272,10 @@ void BPF_PROG(ok_room, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 192, resume_finish);
 
-	if (f && bpf_reclaim_gather(f, 1))
+	if (f) {
+		bpf_reclaim_gather(f, 1);
 		return;
+	}
 	bpf_reclaim_finish(folio);
 }
 CASE(case_ok_room, ok_room);
@@ -282,8 +286,10 @@ void BPF_PROG(frame_fat, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 200, resume_finish);
 
-	if (f && bpf_reclaim_gather(f, 1))
+	if (f) {
+		bpf_reclaim_gather(f, 1);
 		return;
+	}
 	bpf_reclaim_finish(folio);
 }
 CASE(case_frame_fat, frame_fat);
@@ -295,8 +301,10 @@ void BPF_PROG(gather_ready, struct folio *folio, __u32 why)
 	__u64 *f = FRAME(folio, 24, resume_finish);
 
 	bpf_reclaim_flush(folio);
-	if (f && bpf_reclaim_gather(f, 64))
+	if (f) {
+		bpf_reclaim_gather(f, 64);
 		return;
+	}
 	bpf_reclaim_finish(folio);
 }
 CASE(case_gather_ready, gather_ready);
@@ -316,9 +324,9 @@ void BPF_PROG(gather_then_end, struct folio *folio, __u32 why)
 }
 CASE(case_gather_then_end, gather_then_end);
 
-/* The kfunc declined, and the code returns with the folio. */
+/* The kfunc does not decline: the frame has the folio, and the code returns without it. */
 SEC("struct_ops/folio")
-void BPF_PROG(gather_declined, struct folio *folio, __u32 why)
+void BPF_PROG(ok_gather_taken, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 24, resume_finish);
 
@@ -328,7 +336,7 @@ void BPF_PROG(gather_declined, struct folio *folio, __u32 why)
 	}
 	bpf_reclaim_gather(f, 64);
 }
-CASE(case_gather_declined, gather_declined);
+CASE(case_ok_gather_taken, ok_gather_taken);
 
 /* The continuation is at "ready", where there is nothing to flush. */
 static __noinline __used void resume_flush(void *frame)
@@ -345,8 +353,10 @@ void BPF_PROG(cont_flushes, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 24, resume_flush);
 
-	if (f && bpf_reclaim_gather(f, 64))
+	if (f) {
+		bpf_reclaim_gather(f, 64);
 		return;
+	}
 	bpf_reclaim_finish(folio);
 }
 CASE(case_cont_flushes, cont_flushes);
@@ -364,8 +374,10 @@ void BPF_PROG(cont_leak, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 24, resume_leak);
 
-	if (f && bpf_reclaim_gather(f, 64))
+	if (f) {
+		bpf_reclaim_gather(f, 64);
 		return;
+	}
 	bpf_reclaim_finish(folio);
 }
 CASE(case_cont_leak, cont_leak);
@@ -403,8 +415,10 @@ void BPF_PROG(ok_gather_enqueue, struct folio *folio, __u32 why)
 {
 	__u64 *f = FRAME(folio, 24, resume_enqueue);
 
-	if (f && bpf_reclaim_gather(f, 64))
+	if (f) {
+		bpf_reclaim_gather(f, 64);
 		return;
+	}
 	bpf_reclaim_finish(folio);
 }
 CASE(case_ok_gather_enqueue, ok_gather_enqueue);

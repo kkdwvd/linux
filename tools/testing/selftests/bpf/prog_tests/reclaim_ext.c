@@ -585,9 +585,9 @@ static void counts_reset(int mode)
 	skel->bss->frames = 0;
 	memset(skel->bss->why, 0, sizeof(skel->bss->why));
 	memset(skel->bss->outcome, 0, sizeof(skel->bss->outcome));
-	skel->bss->gather_took = skel->bss->gather_declined = 0;
+	skel->bss->gather_took = skel->bss->gather_destroyed = 0;
 	skel->bss->gather_resumed = skel->bss->gather_no_frame = 0;
-	skel->bss->exec_enqueued = skel->bss->exec_declined = 0;
+	skel->bss->exec_enqueued = skel->bss->exec_declined = skel->bss->exec_destroyed = 0;
 	skel->bss->exec_ran = skel->bss->exec_dropped = skel->bss->exec_no_round = 0;
 	memset(skel->bss->exec_outcome, 0, sizeof(skel->bss->exec_outcome));
 }
@@ -965,14 +965,24 @@ static void gather_one(int k, int mode, const char *name)
 	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, name);
 	ASSERT_EQ(skel->bss->gather_no_frame, 0, name);
 	ASSERT_EQ(st->frames, entries, name);
-	ASSERT_EQ(skel->bss->gather_took + skel->bss->gather_declined, entries, name);
-	ASSERT_EQ(st->gather_declined, skel->bss->gather_declined, name);
-	ASSERT_GE(skel->bss->gather_took, CHILD_SIZE / page_size * 9 / 10, name);
+	/* The queue takes every folio, with a flush to wait for or without. */
+	ASSERT_EQ(skel->bss->gather_took, entries, name);
+	ASSERT_EQ(st->gather_declined, 0, name);
 	ASSERT_EQ(st->resumed, skel->bss->gather_resumed, name);
 	ASSERT_EQ(st->resumed + lost, skel->bss->gather_took, name);
-	/* A folio that is declined has no flush pending, so its flush finds nothing. */
-	ASSERT_LE(st->flushed, skel->bss->gather_declined, name);
-	ASSERT_GE(st->gathered, skel->bss->gather_took, name);
+	/* The kernel ran the destroy function of every folio that it took back. */
+	ASSERT_EQ(skel->bss->gather_destroyed, lost, name);
+	ASSERT_EQ(st->destroyed, lost, name);
+	/* The code asks for no flush of its own, so no batch is cut short for one folio. */
+	ASSERT_EQ(st->flushed, 0, name);
+	/*
+	 * A batch that has no flush to wait for is not counted. The scan comes back to a folio
+	 * that the code kept, and finds it unmapped then: it waits for no flush a second time.
+	 */
+	if (mode == MODE_GATHER_KEEP)
+		ASSERT_GE(st->gathered, CHILD_SIZE / page_size * 9 / 10, name);
+	else
+		ASSERT_GE(st->gathered, skel->bss->gather_took * 9 / 10, name);
 	/* A batch has k folios, or what the list of the scan has left. */
 	ASSERT_LE(flushes * (k < 16 ? k : 16), st->gathered + flushes * k / 2, name);
 	if (k == 1)
@@ -984,17 +994,16 @@ static void gather_one(int k, int mode, const char *name)
 	if (mode == MODE_GATHER_WRITE) {
 		__u64 *out = skel->bss->outcome;
 
-		ASSERT_EQ(out[0] + out[1] + out[2] + out[3],
-			  st->resumed + skel->bss->gather_declined, name);
+		ASSERT_EQ(out[0] + out[1] + out[2] + out[3], st->resumed, name);
 		ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
 	}
 	if (mode == MODE_GATHER_KEEP)
 		ASSERT_EQ(swapped(&d), 0, name);
 	if (env.verbosity > VERBOSE_NONE)
-		fprintf(stderr, "%s: %llu entries, %llu took %llu declined, %llu gathered, "
+		fprintf(stderr, "%s: %llu entries, %llu took %llu destroyed, %llu gathered, "
 			"flushes %llu full %llu end %llu early, %llu resumed, lost %llu lock "
 			"%llu mapped %llu kept\n", name, entries, skel->bss->gather_took,
-			skel->bss->gather_declined, st->gathered, st->flushes_full,
+			skel->bss->gather_destroyed, st->gathered, st->flushes_full,
 			st->flushes_end, st->flushes_early, st->resumed, st->relock_failed,
 			st->relock_mapped, st->relock_kept);
 }
@@ -1023,12 +1032,15 @@ static void test_gather_k(void)
 
 /*
  * The child runs on the CPU of the test and nowhere else, so an unmap leaves no flush for
- * another CPU. Every folio is declined, and goes on in line.
+ * another CPU. The queue takes every folio all the same: it waits in the batch like one
+ * that has a flush to wait for, and the kernel resumes it when the batch is complete. No
+ * flush happens, so none is counted.
  */
-static void test_gather_decline(void)
+static void test_gather_no_flush(void)
 {
 	typeof(*ext_stats()) *st;
 	struct stats d;
+	__u64 lost;
 	int err;
 
 	skel->bss->gather_k = 64;
@@ -1037,13 +1049,18 @@ static void test_gather_decline(void)
 	child_cpu = 1;
 	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
 	st = ext_stats();
+	lost = st->relock_failed + st->relock_mapped + st->relock_kept;
 	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, "entries");
-	ASSERT_EQ(skel->bss->gather_took, 0, "none waits");
-	ASSERT_EQ(skel->bss->gather_declined, skel->bss->entries, "declined");
-	ASSERT_EQ(st->gather_declined, skel->bss->entries, "counted declined");
-	ASSERT_EQ(st->gathered + st->resumed, 0, "no batch");
-	ASSERT_EQ(st->written, skel->bss->entries, "written in line");
-	ASSERT_EQ(seen(), swapped(&d), "entries, swapped");
+	ASSERT_EQ(skel->bss->gather_took, skel->bss->entries, "every folio waits");
+	ASSERT_EQ(st->gather_declined, 0, "none declined");
+	ASSERT_EQ(st->flushes_full + st->flushes_end + st->flushes_early + st->flushed, 0,
+		  "no flush");
+	ASSERT_EQ(st->gathered, 0, "none waited for a flush");
+	ASSERT_EQ(st->resumed + lost, skel->bss->entries, "resumed");
+	ASSERT_EQ(skel->bss->gather_resumed, st->resumed, "resumed in the program");
+	ASSERT_EQ(skel->bss->gather_destroyed, lost, "destroyed");
+	ASSERT_EQ(st->written, st->resumed, "written by the continuation");
+	ASSERT_EQ(seen() - lost, swapped(&d), "entries, swapped");
 }
 
 /*
@@ -1288,6 +1305,14 @@ static void exec_one(int nr, int mode, __u32 key, const char *name)
 	ASSERT_EQ(skel->bss->exec_ran + skel->bss->exec_dropped, st->dequeued, name);
 	ASSERT_EQ(st->dropped, skel->bss->exec_dropped, name);
 	ASSERT_EQ(skel->bss->exec_no_round, 0, name);
+	/*
+	 * The kernel ran the destroy function of every folio that it took back: one that it
+	 * lost in the batch, that the scan took back at its join, that came back after 20 ms,
+	 * and that an executor dropped. Every folio ran its continuation or that, once.
+	 */
+	ASSERT_EQ(skel->bss->exec_destroyed, lost + st->taken_back + st->expired + st->dropped,
+		  name);
+	ASSERT_EQ(st->destroyed, skel->bss->exec_destroyed, name);
 	/* An executor writes and the scan frees: both count what they did. */
 	ASSERT_EQ(st->written, skel->bss->exec_ran + skel->bss->exec_declined, name);
 	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
@@ -1313,11 +1338,11 @@ static void exec_one(int nr, int mode, __u32 key, const char *name)
 		ASSERT_EQ(enqueued, 0, name);
 	if (env.verbosity > VERBOSE_NONE)
 		fprintf(stderr, "%s: %llu entries, %llu enqueued %llu declined, %llu dequeued "
-			"(%llu ran %llu dropped), %llu taken back, %llu expired, %llu rounds, "
-			"%lld swapped\n", name, skel->bss->entries, enqueued,
+			"(%llu ran %llu dropped), %llu taken back, %llu expired, %llu destroyed, "
+			"%llu rounds, %lld swapped\n", name, skel->bss->entries, enqueued,
 			skel->bss->exec_declined, st->dequeued, skel->bss->exec_ran,
-			skel->bss->exec_dropped, st->taken_back, st->expired, exec_rounds,
-			swapped(&d));
+			skel->bss->exec_dropped, st->taken_back, st->expired,
+			skel->bss->exec_destroyed, exec_rounds, swapped(&d));
 out:
 	executors_stop();
 }
@@ -1427,6 +1452,7 @@ static void scan_reset(int scan_mode, __u32 key)
 	skel->bss->scan_declined = skel->bss->scan_inline = 0;
 	skel->bss->scan_ran = skel->bss->scan_dropped = 0;
 	skel->bss->scan_asked = skel->bss->scan_freed = 0;
+	skel->bss->scan_folded = skel->bss->scan_destroyed = 0;
 }
 
 /* Wait for @v to reach @want, for 10 s at most. */
@@ -1517,6 +1543,8 @@ static void test_request_fold(void)
 		goto out;
 	st = ext_stats();
 	ASSERT_EQ(st->requests_folded, 2, "folded");
+	/* The program had each of them back, with nothing left to ask for, and ended it. */
+	ASSERT_EQ(skel->bss->scan_folded, 2, "the program ended those that folded");
 	if (!post(7, 500))
 		goto out;
 	st = ext_stats();
@@ -1561,7 +1589,10 @@ static void test_request_drop(void)
 		goto out;
 	ASSERT_TRUE(reaches(&skel->bss->scan_dropped, 1), "dropped");
 	scan_worker_stop();
+	/* The kernel runs the destroy function of the frame in a kernel thread. */
+	ASSERT_TRUE(reaches(&skel->bss->scan_destroyed, 1), "the destroy function ran");
 	st = ext_stats();
+	ASSERT_EQ(st->requests_destroyed, 1, "counted");
 	ASSERT_EQ(st->requests_handed_back, 1, "handed back");
 	ASSERT_EQ(skel->bss->scan_ran, 0, "no scan");
 	ASSERT_EQ(skel->bss->entries, 0, "no folio");
@@ -1595,6 +1626,9 @@ static void test_detach_requests(void)
 	link = NULL;
 	st = ext_stats();
 	ASSERT_EQ(st->requests_handed_back, 2, "handed back at the detach");
+	/* The keeper took them back while they waited, and no code of the program ran. */
+	ASSERT_EQ(st->requests_destroyed, 0, "no destroy function for one that waited");
+	ASSERT_EQ(skel->bss->scan_destroyed, 0, "none in the program");
 	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
 	if (!ASSERT_OK_PTR(link, "attach again") || !scan_worker_start(WORK_RUN))
 		goto out;
@@ -2021,7 +2055,7 @@ static const struct {
 	{ "case_gather_ready",
 	  "kfunc bpf_reclaim_gather cannot suspend the invocation at node ready of path reclaim_folio" },
 	{ "case_gather_then_end", "R1 type=scalar expected=" },
-	{ "case_gather_declined", "Unreleased reference" },
+	{ "case_ok_gather_taken" },
 	{ "case_cont_flushes",
 	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
 	{ "case_cont_leak", "Unreleased reference" },
@@ -2657,8 +2691,8 @@ void serial_test_reclaim_ext(void)
 		test_gather();
 	if (test__start_subtest("gather_k"))
 		test_gather_k();
-	if (test__start_subtest("gather_decline"))
-		test_gather_decline();
+	if (test__start_subtest("gather_no_flush"))
+		test_gather_no_flush();
 	if (test__start_subtest("batch"))
 		test_batch();
 	if (test__start_subtest("scan"))
