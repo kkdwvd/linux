@@ -14,6 +14,7 @@
 #include <net/aligned_data.h>
 #include <net/rps.h>
 #include <net/sock.h>
+#include <net/sock_copy.h>
 #include <net/inet_common.h>
 #include <net/inet_hashtables.h>
 #include <net/protocol.h>
@@ -1991,9 +1992,17 @@ static void mptcp_rps_record_subflows(const struct mptcp_sock *msk)
 	}
 }
 
-static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+/* The send, compiled twice: as it is (@split false), and with the copy of a
+ * large send split into pieces that BPF threads copy, for the sockets that ask
+ * for it (see mptcp_set_copy() and net/core/sock_copy.c). The pieces are
+ * copied before every push and before the socket's lock is let go of, so that
+ * nothing reads the data planned and not copied.
+ */
+static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len,
+					   const bool split)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
+	struct sock_copy *copy = NULL;
 	struct page_frag *pfrag;
 	size_t copied = 0;
 	int ret = 0;
@@ -2032,6 +2041,8 @@ static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 		goto do_error;
 
 	pfrag = sk_page_frag(sk);
+	if (split)
+		copy = sock_copy_begin(READ_ONCE(msk->copy), &msg->msg_iter);
 
 	while (msg_data_left(msg)) {
 		int total_ts, frag_truesize = 0;
@@ -2071,8 +2082,11 @@ static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 		if (!sk_wmem_schedule(sk, total_ts))
 			goto wait_for_memory;
 
-		ret = do_copy_data_nocache(sk, psize, &msg->msg_iter,
-					   page_address(dfrag->page) + offset);
+		if (split && copy)
+			ret = sock_copy_plan(copy, page_address(dfrag->page) + offset, psize);
+		else
+			ret = do_copy_data_nocache(sk, psize, &msg->msg_iter,
+						   page_address(dfrag->page) + offset);
 		if (ret)
 			goto do_error;
 
@@ -2102,6 +2116,8 @@ static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
 
 wait_for_memory:
 		sk_set_nospace(sk);
+		if (split && copy)
+			sock_copy_run(copy);
 		__mptcp_push_pending(sk, msg->msg_flags);
 		ret = sk_stream_wait_memory(sk, &timeo);
 		if (ret)
@@ -2116,10 +2132,14 @@ wait_for_memory:
 			if (dfrag)
 				dfrag->eor = 1;
 		}
+		if (split && copy)
+			sock_copy_run(copy);
 		__mptcp_push_pending(sk, msg->msg_flags);
 	}
 
 out:
+	if (split && copy)
+		sock_copy_end(copy);
 	release_sock(sk);
 	return copied;
 
@@ -2132,6 +2152,18 @@ do_error:
 	copied = sk_stream_error(sk, msg->msg_flags, ret);
 	goto out;
 }
+
+static int mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+{
+	return __mptcp_sendmsg(sk, msg, len, false);
+}
+
+#ifdef CONFIG_BPF_SYSCALL
+static int mptcp_sendmsg_split(struct sock *sk, struct msghdr *msg, size_t len)
+{
+	return __mptcp_sendmsg(sk, msg, len, true);
+}
+#endif
 
 static void mptcp_rcv_space_adjust(struct mptcp_sock *msk, int copied);
 
@@ -4247,6 +4279,11 @@ out:
 	return 0;
 }
 
+#ifdef CONFIG_BPF_SYSCALL
+/* mptcp_prot with the send that splits its copy, see mptcp_set_copy(). */
+static struct proto mptcp_copy_prot;
+#endif
+
 static struct proto mptcp_prot = {
 	.name		= "MPTCP",
 	.owner		= THIS_MODULE,
@@ -4844,6 +4881,10 @@ void __init mptcp_proto_init(void)
 
 	if (proto_register(&mptcp_prot, 1) != 0)
 		panic("Failed to register MPTCP proto.\n");
+#ifdef CONFIG_BPF_SYSCALL
+	mptcp_copy_prot = mptcp_prot;
+	mptcp_copy_prot.sendmsg = mptcp_sendmsg_split;
+#endif
 
 	inet_register_protosw(&mptcp_protosw);
 
@@ -4885,6 +4926,9 @@ static const struct proto_ops mptcp_v6_stream_ops = {
 };
 
 static struct proto mptcp_v6_prot;
+#ifdef CONFIG_BPF_SYSCALL
+static struct proto mptcp_v6_copy_prot;
+#endif
 
 static struct inet_protosw mptcp_v6_protosw = {
 	.type		= SOCK_STREAM,
@@ -4911,9 +4955,49 @@ int __init mptcp_proto_v6_init(void)
 		return err;
 
 	err = inet6_register_protosw(&mptcp_v6_protosw);
-	if (err)
+	if (err) {
 		proto_unregister(&mptcp_v6_prot);
+		return err;
+	}
+#ifdef CONFIG_BPF_SYSCALL
+	mptcp_v6_copy_prot = mptcp_v6_prot;
+	mptcp_v6_copy_prot.sendmsg = mptcp_sendmsg_split;
+#endif
+	return 0;
+}
+#endif
 
-	return err;
+#ifdef CONFIG_BPF_SYSCALL
+/**
+ * mptcp_set_copy() - split, or stop splitting, the copy of a connection's sends
+ * @msk: the connection
+ * @conf: SOCK_COPY_CONF() of its sends, or 0 for none
+ *
+ * A connection that asks for a split has the protocol it was made with in
+ * every respect but its send, which is the one that splits the copy; one that
+ * asks for nothing has the protocol it was made with, and runs the send as
+ * compiled.
+ */
+void mptcp_set_copy(struct mptcp_sock *msk, u32 conf)
+{
+	struct sock *sk = (struct sock *)msk;
+	struct proto *prot = sk->sk_prot_creator, *native, *split;
+
+	/* A connection accepted from a listener that asked is made with the
+	 * protocol that splits.
+	 */
+	if (prot == &mptcp_prot || prot == &mptcp_copy_prot) {
+		native = &mptcp_prot;
+		split = &mptcp_copy_prot;
+#if IS_ENABLED(CONFIG_MPTCP_IPV6)
+	} else if (prot == &mptcp_v6_prot || prot == &mptcp_v6_copy_prot) {
+		native = &mptcp_v6_prot;
+		split = &mptcp_v6_copy_prot;
+#endif
+	} else {
+		return;
+	}
+	WRITE_ONCE(msk->copy, conf);
+	WRITE_ONCE(sk->sk_prot, conf ? split : native);
 }
 #endif
