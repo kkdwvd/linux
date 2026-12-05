@@ -305,6 +305,28 @@ int count_held(struct held_args *args)
 	return bpf_nvme_tcp_held(args->ctrl, args->qid);
 }
 
+/*
+ * What the keeper gave back of the queue "held" because the thread that served it ended. The
+ * keeper says so in its tracepoint, right before the driver gets the request.
+ */
+__u64 server_backs;
+
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(count_back, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char path[] = "nvme_tcp_rq";
+	char graph[16];
+
+	/* Other tests run paths of their own. */
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0 ||
+	    bpf_strncmp(graph, sizeof(path), path))
+		return 0;
+	if (cause == BPF_CORO_QUEUE_SERVER)
+		__sync_fetch_and_add(&server_backs, 1);
+	return 0;
+}
+
 extern unsigned long CONFIG_HZ __kconfig;
 
 SEC("syscall")
@@ -475,8 +497,33 @@ static __always_inline int resume_batch(void)
 	return n;
 }
 
+/* The executor asked the queue for a continuation and found none. It serves the queue now. */
+int asked;
+
+/*
+ * The thread asks the queue until it finds it empty, which makes it the server of the queue
+ * for the keeper, and takes nothing out after that. So what is held waits until the thread
+ * ends.
+ */
+static __always_inline void ask_once(void)
+{
+	struct bpf_nvme_tcp_cont *cont;
+
+	if (asked)
+		return;
+	bpf_local_bh_disable();
+	cont = bpf_nvme_tcp_dequeue(ctrl, qid);
+	if (cont)
+		coro_resume(cont);
+	else
+		asked = 1;
+	bpf_local_bh_enable();
+}
+
 /* The executor threw with a continuation in its hands. */
 int thrown;
+/* It asked the queue before and found none: it is the server of the queue for the keeper. */
+int found_empty;
 
 /*
  * The kernel unwinds the executor while it has a continuation in its hands, here because the
@@ -500,6 +547,8 @@ static __always_inline void throw_in_hand(void)
 			bpf_throw(-ECANCELED);
 		}
 		coro_resume(cont);
+	} else {
+		found_empty = 1;
 	}
 	bpf_local_bh_enable();
 }
@@ -546,6 +595,8 @@ static int executor(__u64 arg)
 			n = serve();
 			if (m == EXEC_THROW) {
 				throw_in_hand();
+			} else if (m == EXEC_ASK) {
+				ask_once();
 			} else if (m == EXEC_OWED || m == EXEC_LATE) {
 				if (m == EXEC_LATE && !n)
 					bpf_task_park(0, 0);
@@ -560,7 +611,7 @@ static int executor(__u64 arg)
 			if (n || m == EXEC_RESUME || bpf_nvme_tcp_owed(ctrl, qid) == 1)
 				continue;
 			__sync_fetch_and_add(&parks, 1);
-			if (m == EXEC_SERVE) {
+			if (m == EXEC_SERVE || m == EXEC_ASK) {
 				bpf_task_park(PARK_NS, 0);
 				continue;
 			}
