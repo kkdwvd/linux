@@ -151,33 +151,31 @@ struct bpf_coro_queue {
  * @handed: a program took a continuation out since the last close. The kfunc that takes
  *	the invocation from the program may still run when the instance has stopped counting
  *	it, and the next close waits for it.
- * @listed: the instance is on the list of the instances that have had a server, by @served.
- *	It is from its first server until the next close.
  * @server: the BPF kthread that serves the instance: the one whose body asked it for a
- *	continuation last. NULL if none did since the last close, and when that thread has
- *	ended. The pointer is compared with current and never followed.
- * @served: the place of the instance on that list
+ *	continuation last. NULL if none did since the last close. A value that is no task if
+ *	that thread has ended. The pointer is compared with current and never followed.
  * @timer: runs out when the first lease does
  * @work: gives the links on @back back to the subsystem
  * @closer: the task that waits in bpf_coro_instance_close()
  *
  * The fields are private to the keeper. Read @nr with bpf_coro_instance_pending() and
  * @stalled with bpf_coro_instance_stalled().
+ *
+ * Hot objects of the kernel have an instance in them, like a NAPI. So @server takes no room:
+ * @nr is in the hole behind @lock, and @server in the one that this leaves behind the flags.
  */
 struct bpf_coro_instance {
 	struct bpf_coro_queue *queue;
 	raw_spinlock_t lock;
+	u32 nr;
 	struct list_head pending[BPF_CORO_QUEUE_LEVELS];
 	struct list_head back;
-	u32 nr;
 	u32 out;
 	bool closed;
 	bool stalled;
 	bool armed;
 	bool handed;
-	bool listed;
 	struct task_struct *server;
-	struct list_head served;
 	struct hrtimer timer;
 	struct work_struct work;
 	struct rcuwait closer;

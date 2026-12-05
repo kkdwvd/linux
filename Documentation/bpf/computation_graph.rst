@@ -973,7 +973,12 @@ The server.
   task stops asking, and the lease covers what it leaves behind. A thread
   holds no continuation when its body has ended: the verifier lets no
   program end with one, and the landing pad of a body that is unwound
-  drops it.
+  drops it. The dequeue pays one compare for this, of the server with
+  the current task, and the enqueue pays nothing. An instance is no larger
+  for it: hot objects of the kernel have instances in them. The keeper
+  takes a little memory of its own when the first server of an instance
+  asks. If there is none, the instance has no server until a later dequeue
+  gets it, and the lease covers the instance meanwhile.
 
 The tracepoint.
   The tracepoint ``bpf_coro_queue:bpf_coro_queue_back`` fires for each
