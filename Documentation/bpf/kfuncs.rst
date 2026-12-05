@@ -438,6 +438,13 @@ frame that their caller has in the program context. So the kfunc of a host that
 is the program context refuses at run time as well, as
 ``bpf_coro_frame_alloc_xdp()`` does.
 
+A frame has at most 512 bytes, in a host or not. The verifier tracks the
+contents of a frame like those of the stack and copies them with every state.
+It refuses a larger frame at load time, and the message says the size that
+the program asked for and the bound. The frame of a coroutine holds its
+promise and every argument and local variable that lives across a suspension:
+a program that gets the message keeps less there.
+
 2.3.11 __coro_suspend Annotation
 --------------------------------
 

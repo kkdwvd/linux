@@ -18725,9 +18725,12 @@ static int check_special_kfunc(struct bpf_verifier_env *env, struct bpf_call_arg
 
 		if (verifier_bug_if(!meta->arg_constant.found, env, "coro_frame size not constant"))
 			return -EFAULT;
-		/* every state copies the slots, so a frame is no larger than a stack frame */
+		/*
+		 * Every state copies the slots, so a frame is no larger than a stack frame. The
+		 * size is one that a compiler computed: say what it counts.
+		 */
 		if (size == 0 || size > BPF_MAX_REF_SLOTS * BPF_REG_SIZE) {
-			verbose(env, "coro_frame size %llu out of range [1, %u]\n",
+			verbose(env, "coro_frame of %llu bytes is out of range [1, %u]: a frame holds the promise and what the coroutine keeps across a suspension\n",
 				size, BPF_MAX_REF_SLOTS * BPF_REG_SIZE);
 			return -EINVAL;
 		}
