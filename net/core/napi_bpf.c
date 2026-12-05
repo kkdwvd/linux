@@ -130,6 +130,12 @@ __bpf_kfunc int bpf_napi_unbind(u32 napi_id)
  *
  * With no result the call polls as described above.
  *
+ * The call polls what is pending natively, and never a poll that waits in the
+ * queue with a frame of the extension. It leaves that poll in the queue, polls
+ * nothing, and returns BPF_NAPI_POLL_MORE with no work, with either value of
+ * @flags. A thread that looked at the queue before the extension suspended the
+ * poll finds it in its next look, and the continuation runs.
+ *
  * Return: the number of packets processed, at most BPF_NAPI_POLL_WORK_MASK,
  * ORed with BPF_NAPI_POLL_MORE if the NAPI is still scheduled for its thread.
  * -EAGAIN if the NAPI is not scheduled for its thread, -EBUSY if another
@@ -263,9 +269,10 @@ late_initcall(bpf_napi_kfunc_init);
  *   again. An unbind closes the queue, takes back what waits, and waits for a continuation
  *   that a thread has in hand, up to the return of the kfunc that ends it: no thread is in
  *   the driver's poll under bpf_napi_poll_run() when the unbind returns. The keeper sees to
- *   that, see bpf_coro_instance_close(). A detach and bpf_napi_poll() take back what
- *   waits. A thread hands a poll back with bpf_napi_drop(), and its continuation does with
- *   bpf_napi_poll_native().
+ *   that, see bpf_coro_instance_close(). A detach takes back what waits. A thread hands a
+ *   poll back with bpf_napi_drop(), and its continuation does with bpf_napi_poll_native().
+ *   bpf_napi_poll() takes nothing back: a poll that waits is for the program that takes it
+ *   out of the queue, so the code of the extension runs for every poll that it suspended.
  * - A thread does not sleep with a continuation in hand, and the verifier sees to that. So
  *   a poll that a thread took out waits for as long as that thread runs before it calls
  *   or drops the continuation.
@@ -282,9 +289,11 @@ late_initcall(bpf_napi_kfunc_init);
  * The thread of a NAPI, natively. A poll can also be pending natively at the BPF kthread
  * that the NAPI is bound to: bpf_napi_poll_at() with BPF_NAPI_THREAD. The thread runs it
  * with bpf_napi_poll(). That kfunc is no edge of the graph. It takes no invocation and
- * resumes no code of a program. A poll that waits there has no frame, so the keeper does
- * not have it: NAPI_STATE_SCHED_THREADED marks the NAPI, and the watchdog of net/core/dev.c
- * takes it back, see napi_bpf_watchdog(). A poll of a thread that uses its budget enters
+ * resumes no code of a program. A poll that is pending natively has no frame, so the keeper
+ * does not have it: NAPI_STATE_SCHED_THREADED marks the NAPI, and the watchdog of
+ * net/core/dev.c takes it back, see napi_bpf_watchdog(). bpf_napi_poll() leaves a poll that
+ * waits in the queue "thread" where it is, and returns BPF_NAPI_POLL_MORE with no work: the
+ * thread looks at the queue again. A poll of a thread that uses its budget enters
  * schedule() with BPF_NAPI_REPOLL, like a poll of softirq. A busy poll of a thread holds
  * the NAPI itself and enters nothing, like busy polling by a socket.
  *
@@ -524,7 +533,7 @@ void napi_ext_unbind(struct napi_struct *napi)
  * Take back the poll of @napi if it waits in the queue "thread". Returns true if it did:
  * the caller owns NAPI_STATE_SCHED, and the frame is forgotten.
  */
-bool napi_ext_take_back(struct napi_struct *napi)
+static bool napi_ext_take_back(struct napi_struct *napi)
 {
 	if (!napi_ext_waits(napi) ||
 	    !bpf_coro_queue_take_back(&napi->bpf_thread_link))

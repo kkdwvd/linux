@@ -7953,6 +7953,12 @@ static bool napi_bpf_take_work(struct napi_struct *napi, int *ret)
  * with BPF_NAPI_POLL_MORE if the NAPI is scheduled for its thread by now. See
  * napi_bpf_leave_work().
  *
+ * A poll of the NAPI may wait in the queue "thread" with a frame of an
+ * extension. It is the poll of the program that takes it out of the queue, and
+ * this call leaves it there, with either value of @flags. It polls nothing and
+ * returns BPF_NAPI_POLL_MORE with no work, so that the caller looks at the
+ * queue again.
+ *
  * Return: the work done, at most BPF_NAPI_POLL_WORK_MASK, ORed with
  * BPF_NAPI_POLL_MORE if the NAPI is still scheduled for its thread and should
  * be polled again, which it always is after a busy poll. -EAGAIN if the NAPI
@@ -7979,16 +7985,13 @@ int napi_bpf_poll(unsigned int napi_id, u64 flags)
 	}
 	ret = napi ? napi_bpf_claim(napi, busy) : -ENOENT;
 	/*
-	 * A poll that waits at the thread with a frame of an extension has no mark. This is
-	 * the kernel's poll, which resumes no program: the kernel takes that poll back, and
-	 * it is pending natively from here on.
+	 * A poll that waits in the queue "thread" with a frame of an extension has no mark,
+	 * and it is not this call's to run. The program that takes it out of the queue resumes
+	 * the code of the extension. The caller learns that the NAPI wants its thread: it
+	 * polled nothing, and it comes again.
 	 */
-	if (ret == -EAGAIN && napi_ext_take_back(napi)) {
-		local_bh_disable();
-		napi_bpf_pass_on(napi);
-		local_bh_enable();
-		ret = napi_bpf_claim(napi, busy);
-	}
+	if (ret == -EAGAIN && napi_ext_waits(napi))
+		ret = BPF_NAPI_POLL_MORE;
 	if (!ret) {
 		ret = napi_threaded_poll_once(napi, busy, &repoll);
 		WRITE_ONCE(napi->bpf_stamp, jiffies);
