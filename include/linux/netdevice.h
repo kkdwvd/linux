@@ -33,6 +33,7 @@
 #include <linux/percpu.h>
 #include <linux/rculist.h>
 #include <linux/workqueue.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/dynamic_queue_limits.h>
 
 #include <net/net_namespace.h>
@@ -445,11 +446,20 @@ struct napi_struct {
 	 * @bpf_rx: An extension is the path of the packets that arrive at this NAPI.
 	 * @bpf_held: The node of this NAPI holds packets with suspended frames. The value
 	 * names the attachment of the frames, and 0 means none.
+	 * @bpf_thread: The queue "thread" of this NAPI: a poll that waits with a frame for
+	 * the BPF kthread that the NAPI is bound to. The keeper of <linux/bpf_coro_queue.h>
+	 * keeps it.
+	 * @bpf_thread_link: The place of that poll in @bpf_thread.
+	 * @bpf_thread_work: What the last poll did that a continuation ran on the thread of
+	 * this NAPI, for the next napi_bpf_poll() of that thread. See napi_bpf_leave_work().
 	 */
 	u32			bpf_poll_gen;
 	u32			bpf_rx;
 	u32			bpf_held;
 	u64			bpf_poll_frame[BPF_NAPI_POLL_WORDS];
+	atomic64_t		bpf_thread_work;
+	struct bpf_coro_link	bpf_thread_link;
+	struct bpf_coro_instance bpf_thread;
 #endif
 };
 
@@ -469,7 +479,7 @@ enum {
 	NAPI_STATE_PERCPU,		/* NAPI handler is run per-CPU - incompatible with threaded mode */
 	NAPI_STATE_DISABLED,		/* NAPI is disabled */
 	NAPI_STATE_BPF,			/* The thread is a BPF kthread, see napi_bpf_bind_locked() */
-	NAPI_STATE_BPF_POLLING,		/* A caller of napi_bpf_poll() is in the driver's poll */
+	NAPI_STATE_BPF_POLLING,		/* A caller of napi_bpf_poll*() is in the driver's poll */
 	NAPI_STATE_EXT,			/* An extension has the step where the NAPI is scheduled */
 };
 
