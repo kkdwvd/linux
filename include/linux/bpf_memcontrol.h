@@ -26,9 +26,22 @@ enum bpf_memcg_high_request {
 	 * the way back to userspace, where no kernel locks are held.
 	 */
 	BPF_MEMCG_HIGH_DEFER_INLINE	= 1U << 0,
+	/*
+	 * Someone else reclaims for the memcg. At the charge this is
+	 * DEFER_INLINE. On the way back to userspace, where the policies are
+	 * asked again, the kernel makes a request to reclaim from the first
+	 * memcg over memory.high and gives it to the reclaim extension, see
+	 * bpf_reclaim_ops.scan(). If the extension takes the request, the task
+	 * reclaims nothing and pays the penalty for what is still over
+	 * memory.high. The penalty stays small while the extension keeps up and
+	 * grows with the overage while it does not. If no extension takes the
+	 * request, the task reclaims as it does without a policy.
+	 */
+	BPF_MEMCG_HIGH_ASYNC		= 1U << 1,
 };
 
-#define BPF_MEMCG_HIGH_VALID_MASK	BPF_MEMCG_HIGH_DEFER_INLINE
+#define BPF_MEMCG_HIGH_VALID_MASK	(BPF_MEMCG_HIGH_DEFER_INLINE | \
+					 BPF_MEMCG_HIGH_ASYNC)
 
 /* Read-only snapshot.  Only values the caller already has. */
 struct bpf_memcg_ctx {

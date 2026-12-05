@@ -65,7 +65,7 @@
  *
  * Requests. The path "reclaim_scan" is a request to reclaim from a memcg. A syscall program
  * makes one with bpf_reclaim_request() and runs it. The kernel makes one where a task is
- * over memory.high and would reclaim for its memcg, see
+ * over memory.high and a policy of its memcg answered BPF_MEMCG_HIGH_ASYNC, see
  * reclaim_ext_request(), and enters scan() with it. The code gives the request to a worker
  * through the queue "scan", which the keeper keeps as it keeps "exec". The frame of a
  * request is in the request. reclaim_ext_requests has the requests that went into the
@@ -774,8 +774,8 @@ static bool reclaim_ext_request_folds(struct mem_cgroup *memcg, int key, unsigne
  * @memcg: the memcg
  * @nr_pages: the pages to reclaim
  *
- * For a task that would reclaim for the memcg itself, on its way back to user space, where
- * it may sleep. If a request waits for the memcg in the
+ * __mem_cgroup_handle_over_high() calls it for a task on its way back to user space, when
+ * a policy of the memcg answered BPF_MEMCG_HIGH_ASYNC. If a request waits for the memcg in the
  * queue "scan", this one becomes part of it. Otherwise the kernel enters scan() of the
  * extension with a new request, in this task. It may sleep.
  *
