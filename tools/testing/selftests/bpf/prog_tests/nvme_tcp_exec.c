@@ -15,6 +15,10 @@
  * The test also binds a queue to its own task, which is no BPF kernel thread, and runs the
  * turns itself. It checks the refusals of a binding, I/O through io_work once the thread has
  * exited, and I/O through io_work once the queues are unbound.
+ *
+ * The queues of a controller go while they are bound, under load: at a reset, after which the
+ * new queues are bound again, and at the deletion of the controller. The bindings end with
+ * the queues, and the thread outlives them.
  */
 #include <fcntl.h>
 #include <pthread.h>
@@ -178,26 +182,115 @@ static void *io_loop(void *arg)
 }
 
 /*
- * Two writers of 16 KiB (the T queue) and a reader of 4 KiB (the L queue) for @ms. A write
- * of 16 KiB goes in the capsule with the defaults of the target. A larger one would wait for
- * an R2T, and io_work sends the data that an R2T releases, also for a bound queue.
+ * Two writers of 16 KiB (the T queue) and a reader of 4 KiB (the L queue). A write of 16 KiB
+ * goes in the capsule with the defaults of the target. A larger one would wait for an R2T,
+ * and io_work sends the data that an R2T releases, also for a bound queue.
  */
-static void run_load(const char *dev, int ms, struct load *t, struct load *l)
-{
-	volatile bool stop = false;
+struct loaders {
+	volatile bool stop;
 	pthread_t th[3];
+	struct load t[2], l;
+};
+
+static void load_start(struct loaders *ld, const char *dev)
+{
 	int i;
 
+	ld->stop = false;
 	for (i = 0; i < 2; i++)
-		t[i] = (struct load){ .dev = dev, .size = 16384, .write = true, .stop = &stop };
-	*l = (struct load){ .dev = dev, .size = 4096, .stop = &stop };
-	pthread_create(&th[0], NULL, io_loop, &t[0]);
-	pthread_create(&th[1], NULL, io_loop, &t[1]);
-	pthread_create(&th[2], NULL, io_loop, l);
-	usleep(ms * 1000);
-	stop = true;
+		ld->t[i] = (struct load){ .dev = dev, .size = 16384, .write = true,
+					  .stop = &ld->stop };
+	ld->l = (struct load){ .dev = dev, .size = 4096, .stop = &ld->stop };
+	pthread_create(&ld->th[0], NULL, io_loop, &ld->t[0]);
+	pthread_create(&ld->th[1], NULL, io_loop, &ld->t[1]);
+	pthread_create(&ld->th[2], NULL, io_loop, &ld->l);
+}
+
+static void load_stop(struct loaders *ld)
+{
+	int i;
+
+	ld->stop = true;
 	for (i = 0; i < 3; i++)
-		pthread_join(th[i], NULL);
+		pthread_join(ld->th[i], NULL);
+}
+
+/* The load for @ms. */
+static void run_load(const char *dev, int ms, struct load *t, struct load *l)
+{
+	struct loaders ld;
+
+	load_start(&ld, dev);
+	usleep(ms * 1000);
+	load_stop(&ld);
+	t[0] = ld.t[0];
+	t[1] = ld.t[1];
+	*l = ld.l;
+}
+
+static bool wait_live(int ctrl)
+{
+	char path[128], state[32];
+	bool live = false;
+	FILE *f;
+	int i;
+
+	snprintf(path, sizeof(path), "/sys/class/nvme/nvme%d/state", ctrl);
+	for (i = 0; i < 10000 && !live; i++) {
+		f = fopen(path, "r");
+		if (f) {
+			live = fgets(state, sizeof(state), f) && !strncmp(state, "live", 4);
+			fclose(f);
+		}
+		if (!live)
+			usleep(1000);
+	}
+	return live;
+}
+
+/*
+ * A reset of the controller under load, with both queues bound to the thread. The stop of a
+ * queue waits for a turn that is under way, and the binding ends when the queue is freed. So
+ * the queues that the reset sets up are not bound: io_work runs their work until the test
+ * binds them again. The requests that the reset cancels are retried, so no I/O fails.
+ */
+static void reset_bound(struct nvme_tcp_exec *skel, int ctrl, const char *dev)
+{
+	struct load t[2], l;
+	struct loaders ld;
+	char path[128];
+	__u64 turns;
+
+	snprintf(path, sizeof(path), "/sys/class/nvme/nvme%d/reset_controller", ctrl);
+	load_start(&ld, dev);
+	usleep(200 * 1000);
+	ASSERT_OK(write_str(path, "1"), "reset");
+	ASSERT_TRUE(wait_live(ctrl), "live after the reset");
+	ASSERT_EQ(run_prog(skel->progs.round_queue, ctrl, L_QID), -ENOENT,
+		  "the reset ended the binding of L");
+	ASSERT_EQ(run_prog(skel->progs.round_queue, ctrl, T_QID), -ENOENT,
+		  "the reset ended the binding of T");
+	usleep(300 * 1000);
+	load_stop(&ld);
+	ASSERT_EQ(ld.t[0].errors + ld.t[1].errors + ld.l.errors, 0, "I/O errors across the reset");
+	ASSERT_GT(ld.l.ops, 0, "reads across the reset");
+	ASSERT_GT(ld.t[0].ops + ld.t[1].ops, 0, "writes across the reset");
+	if (env.verbosity > VERBOSE_NONE)
+		printf("across the reset: writes %ld reads %ld, last error of a turn %d\n",
+		       ld.t[0].ops + ld.t[1].ops, ld.l.ops, skel->bss->last_err);
+	/* A turn that the stop cut short may have met an error of the socket. */
+	skel->bss->last_err = 0;
+
+	if (!ASSERT_EQ(run_prog(skel->progs.bind_queue, ctrl, L_QID), 0, "bind L again") ||
+	    !ASSERT_EQ(run_prog(skel->progs.bind_queue, ctrl, T_QID), 0, "bind T again"))
+		return;
+	turns = skel->bss->l_turns;
+	run_load(dev, 300, t, &l);
+	ASSERT_EQ(t[0].errors + t[1].errors + l.errors, 0, "I/O errors after the reset");
+	ASSERT_GT(l.ops, 0, "reads through the thread after the reset");
+	ASSERT_GT(t[0].ops + t[1].ops, 0, "writes through the thread after the reset");
+	ASSERT_GT(skel->bss->l_turns, turns, "L turns after the reset");
+	ASSERT_EQ(skel->bss->last_err, 0, "turn errors after the reset");
 }
 
 /* One read of 4 KiB, which goes through the L queue. */
@@ -261,6 +354,7 @@ void test_nvme_tcp_exec(void)
 {
 	struct nvme_tcp_exec *skel = NULL;
 	struct load t[2], l;
+	struct loaders ld;
 	bool executor = false;
 	char dev[64] = "";
 	int ctrl = -1, err, i;
@@ -327,6 +421,8 @@ void test_nvme_tcp_exec(void)
 		       t[0].ops + t[1].ops, l.ops, skel->bss->l_turns, skel->bss->t_turns,
 		       skel->bss->both_owed, skel->bss->l_first, skel->bss->parks);
 
+	reset_bound(skel, ctrl, dev);
+
 	/* The thread exits with its queues bound. A kick queues io_work from then on. */
 	executor = false;
 	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), 0, "stop_executor");
@@ -342,6 +438,29 @@ void test_nvme_tcp_exec(void)
 	ASSERT_EQ(t[0].errors + t[1].errors + l.errors, 0, "I/O errors through io_work");
 	ASSERT_GT(l.ops, 0, "reads through io_work");
 	ASSERT_GT(t[0].ops + t[1].ops, 0, "writes through io_work");
+
+	/*
+	 * The deletion of the controller under load, with both queues bound to a new thread. The
+	 * bindings end with the queues. The thread outlives them, and its rounds find no queue.
+	 */
+	if (!ASSERT_EQ(run_prog(skel->progs.create_executor, 0, 0), 0, "create_executor again"))
+		goto out;
+	executor = true;
+	if (ASSERT_EQ(run_prog(skel->progs.bind_queue, ctrl, L_QID), 0, "bind L to the new thread") &&
+	    ASSERT_EQ(run_prog(skel->progs.bind_queue, ctrl, T_QID), 0, "bind T to the new thread")) {
+		load_start(&ld, dev);
+		usleep(200 * 1000);
+		ASSERT_OK(system("nvme disconnect -n " NQN " >/dev/null 2>&1"), "disconnect");
+		load_stop(&ld);
+		ASSERT_GT(ld.l.ops, 0, "reads before the deletion");
+		ASSERT_GT(ld.t[0].ops + ld.t[1].ops, 0, "writes before the deletion");
+		ASSERT_EQ(run_prog(skel->progs.round_queue, ctrl, L_QID), -ENOENT,
+			  "the deletion ended the binding of L");
+		ASSERT_EQ(run_prog(skel->progs.round_queue, ctrl, T_QID), -ENOENT,
+			  "the deletion ended the binding of T");
+	}
+	executor = false;
+	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), 0, "stop the thread whose queues went");
 out:
 	if (executor)
 		run_prog(skel->progs.stop_executor, 0, 0);
