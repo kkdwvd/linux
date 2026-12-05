@@ -30,6 +30,10 @@
  * queues the work under the lock of the instance, and uses nothing of the instance behind
  * the lock. So a close that finds no link left has every such work to flush.
  *
+ * The keeper runs no destroy function for a frame in a host. It holds the program of such a
+ * frame that waited until the drop callback has returned. So the callback can run the destroy
+ * function for a path whose graph allows it, see bpf_coro_queue_enqueue_hosted().
+ *
  * Letting go. The keeper has an invocation of an object while the link of the object is not
  * idle. It has let go of an instance when bpf_coro_instance_shut() finds nothing left in it.
  * Some code uses the object or the instance a moment longer, and each piece of it runs in a
@@ -250,12 +254,16 @@ static void coro_queue_destroy(const struct bpf_coro_queue *q, void *frame)
  * frame ends the invocation with an end kfunc of the path. The link is still in the state
  * "back" then, so bpf_coro_queue_done() tells the kfunc to leave the object alone. The
  * callback gets the object after that, with an idle link.
+ *
+ * The keeper puts the program of a frame that waited in its host behind the callback, which
+ * may run the destroy function of the frame.
  */
 static void coro_queue_work(struct work_struct *work)
 {
 	struct bpf_coro_instance *inst = container_of(work, struct bpf_coro_instance, work);
 	struct bpf_coro_queue *q = inst->queue;
 	struct bpf_coro_link *link;
+	struct bpf_prog *held;
 	unsigned long flags;
 	u8 cause;
 
@@ -265,10 +273,11 @@ static void coro_queue_work(struct work_struct *work)
 		list_del(&link->node);
 		raw_spin_unlock_irqrestore(&inst->lock, flags);
 
+		held = NULL;
 		if (link->flags & CORO_LINK_DESTROY)
 			coro_queue_destroy(q, link->frame);
 		else if (link->flags & CORO_LINK_HELD)
-			bpf_prog_put(link->prog);
+			held = link->prog;
 		cause = link->cause;
 		/*
 		 * The subsystem may wait for the link to turn idle, and free the object a grace
@@ -282,6 +291,9 @@ static void coro_queue_work(struct work_struct *work)
 		trace_bpf_coro_queue_back(q, inst, link, cause);
 		q->drop(inst, link, cause);
 		rcu_read_unlock();
+		/* The callback may have freed the object, so the link is not read here. */
+		if (held)
+			bpf_prog_put(held);
 
 		/* The closer waits for the callback, so the instance is still there. */
 		raw_spin_lock_irqsave(&inst->lock, flags);
@@ -754,11 +766,23 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue);
  *	passes the program of its implicit struct bpf_prog_aux argument. A bare frame cannot
  *	name its program, so the keeper does not ask the frame.
  *
- * Such a frame holds nothing but its host, and the kernel ends its invocation without code
- * of the program. No destroy function runs for it.
+ * Such a frame holds nothing but its host, and the keeper runs no code of the program for it.
  *
  * Returns 0 if the invocation waits in @inst. A program resumes it, or the keeper takes it
  * back and calls @drop of the queue from the work of the instance.
+ *
+ * The keeper holds @prog while the invocation waits, and until @drop has returned for an
+ * invocation that it takes back. So @drop can run the destroy function of the frame, for a
+ * path in which every invocation ends in code of its program. It calls bpf_coro_keep() and
+ * bpf_coro_destroy() for the frame, which has a header then, in the context that the graph
+ * gives the queue. The link is idle, so the end kfunc that the destroy function calls ends
+ * the object.
+ *
+ * @drop does so only for an invocation that an edge with the same node at both ends
+ * suspended. The verifier checks the destroy function of a frame in a host at the target node
+ * of the edge, see compute_destroy_at() in verifier.c, and an invocation that the keeper
+ * takes back never took the edge. An edge from a node to itself acquires and releases
+ * nothing, so such an invocation waits as the destroy function was verified to find it.
  *
  * Returns an error if it does not wait. Nothing has happened then, and the link is idle.
  * The kfunc declines if it can (__coro_offer), or it ends the invocation by the drop path
@@ -1073,6 +1097,10 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_done);
  * section of RCU for the call and for what it does with the object after it, see
  * bpf_coro_queue_synchronize().
  *
+ * The keeper holds no program for a frame in a host that a program took out. If @drop of the
+ * queue runs the destroy function of such a frame, the drop kfunc calls bpf_coro_keep() for
+ * the frame before this call, see bpf_coro_queue_enqueue_hosted().
+ *
  * Any context in which a raw spinlock can be taken.
  */
 void bpf_coro_queue_drop(struct bpf_coro_link *link)
@@ -1153,7 +1181,8 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_taken);
  * still has it. The caller keeps the instances alive that the object can wait in.
  *
  * Only for a frame in a host. A frame with a destroy function is destroyed in the context
- * of the queue, which the caller may not be in.
+ * of the queue, which the caller may not be in. The keeper has put the program of the frame
+ * when the call returns, so a caller that runs the destroy function holds the program itself.
  *
  * Any context in which a raw spinlock can be taken.
  */
