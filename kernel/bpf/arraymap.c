@@ -503,6 +503,20 @@ static void array_map_free_internal_structs(struct bpf_map *map)
 		bpf_map_free_internal_structs(map, array_map_elem_ptr(array, i));
 }
 
+/* The program whose parked coroutine frames the map holds goes, see bpf_coro_prog_release() */
+static void array_map_free_parked(struct bpf_map *map)
+{
+	struct bpf_array *array = container_of(map, struct bpf_array, map);
+	unsigned long *fields = bpf_record_parked_fields(map->record);
+	int i;
+
+	for (i = 0; i < array->map.max_entries; i++) {
+		bpf_obj_free_parked(map->record, array_map_elem_ptr(array, i), fields);
+		cond_resched();
+	}
+	bitmap_free(fields);
+}
+
 /* Called when map->refcnt goes to zero, either from workqueue or from syscall */
 static void array_map_free(struct bpf_map *map)
 {
@@ -884,6 +898,7 @@ const struct bpf_map_ops array_map_ops = {
 	.map_free = array_map_free,
 	.map_get_next_key = bpf_array_get_next_key,
 	.map_release_uref = array_map_free_internal_structs,
+	.map_free_parked = array_map_free_parked,
 	.map_lookup_elem = array_map_lookup_elem,
 	.map_update_elem = array_map_update_elem,
 	.map_delete_elem = array_map_delete_elem,
@@ -1052,10 +1067,12 @@ static void *prog_fd_array_get_ptr(struct bpf_map *map,
 	/*
 	 * A tail call runs the program on the caller's Tasks Trace RCU read
 	 * section alone, and a program that parks leaves that section for its
-	 * sleep, see bpf_task_park().
+	 * sleep, see bpf_task_park(). A program of a computation graph was
+	 * verified with the context of its own entry, and would run in the
+	 * regions and with the locks of whoever makes the tail call.
 	 */
 	if (prog->type == BPF_PROG_TYPE_EXT || prog->aux->may_migrate ||
-	    !bpf_prog_map_compatible(map, prog)) {
+	    prog->aux->compute_prog || !bpf_prog_map_compatible(map, prog)) {
 		bpf_prog_put(prog);
 		return ERR_PTR(-EINVAL);
 	}
