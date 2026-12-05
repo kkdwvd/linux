@@ -734,6 +734,15 @@ __bpf_kfunc void bpf_testmod_turn_abandon(struct bpf_testmod_turn *turn)
 	bpf_testmod_turn_end(BPF_TESTMOD_TURN_ABANDONED);
 }
 
+/* Operations on an open turn. A marked turn must not wait. */
+__bpf_kfunc void bpf_testmod_turn_mark(struct bpf_testmod_turn *turn)
+{
+}
+
+__bpf_kfunc void bpf_testmod_turn_unmark(struct bpf_testmod_turn *turn)
+{
+}
+
 /* How the last turn ended, or -EBUSY while a turn has not ended. */
 __bpf_kfunc int bpf_testmod_turn_result(void)
 {
