@@ -226,6 +226,59 @@ static void stats_delta(struct stats *d, const struct stats *before)
 		d->v[i] = now.v[i] - before->v[i];
 }
 
+/*
+ * Large folios below the size of a THP. The kernel gives a mapping with MADV_HUGEPAGE the
+ * largest size that is on, so the test turns the THPs off and one size on, and puts both
+ * back. The folios of a size that page faults allocated are a counter of the size.
+ */
+#define THP_SYSFS "/sys/kernel/mm/transparent_hugepage"
+
+static char mthp_was[2][16];
+
+/* Read what a file "enabled" has in brackets into @was, and write @to. */
+static bool mthp_switch(int kb, const char *to, char *was, size_t len)
+{
+	char path[128], buf[128], *b, *e;
+
+	snprintf(path, sizeof(path), THP_SYSFS "/hugepages-%dkB/enabled", kb);
+	if (read_file(path, buf, sizeof(buf)))
+		return false;
+	b = strchr(buf, '[');
+	e = b ? strchr(b, ']') : NULL;
+	if (!e || e - b - 1 >= len)
+		return false;
+	if (was) {
+		memcpy(was, b + 1, e - b - 1);
+		was[e - b - 1] = 0;
+	}
+	return !write_file(path, to);
+}
+
+/* Folios of @kb alone for MADV_HUGEPAGE. Returns false if the kernel has no such size. */
+static bool mthp_only(int kb)
+{
+	if (!mthp_switch(kb, "madvise", mthp_was[0], sizeof(mthp_was[0])))
+		return false;
+	if (mthp_switch(THP_SIZE / 1024, "never", mthp_was[1], sizeof(mthp_was[1])))
+		return true;
+	mthp_switch(kb, mthp_was[0], NULL, sizeof(mthp_was[0]));
+	return false;
+}
+
+static void mthp_restore(int kb)
+{
+	mthp_switch(kb, mthp_was[0], NULL, sizeof(mthp_was[0]));
+	mthp_switch(THP_SIZE / 1024, mthp_was[1], NULL, sizeof(mthp_was[1]));
+}
+
+static long long mthp_allocated(int kb)
+{
+	char path[128], buf[32];
+
+	snprintf(path, sizeof(path), THP_SYSFS "/hugepages-%dkB/stats/anon_fault_alloc", kb);
+	return read_file(path, buf, sizeof(buf)) ? 0 : atoll(buf);
+}
+
 /* The pages that went to the swap: compressed, written, or found zero. */
 static long long swapped(const struct stats *d)
 {
@@ -268,7 +321,7 @@ struct child {
 
 enum {
 	CHILD_PAGEOUT = 'p', CHILD_TOUCH = 't', CHILD_LOOP = 'l', CHILD_STRESS = 's',
-	CHILD_SPIN = 'r', CHILD_WORK = 'w',
+	CHILD_SPIN = 'r', CHILD_WORK = 'w', CHILD_CHECK = 'c',
 };
 
 /*
@@ -288,12 +341,15 @@ struct work_shared {
 };
 static struct work_shared *work;
 
+/* The child writes only what compresses: the second half of the pattern of fill(), all over. */
+static bool child_soft;
+
 static void fill(__u64 *w, size_t size)
 {
 	__u64 x = 0x9e3779b97f4a7c15ULL;
 	size_t i, n = size / sizeof(*w);
 
-	for (i = 0; i < n / 2; i++) {
+	for (i = 0; i < (child_soft ? 0 : n / 2); i++) {
 		x ^= x << 13;
 		x ^= x >> 7;
 		x ^= x << 17;
@@ -302,6 +358,35 @@ static void fill(__u64 *w, size_t size)
 	/* A value for each 64 words: it does not fill a page, and it compresses. */
 	for (; i < n; i++)
 		w[i] = i >> 6;
+}
+
+static bool zeroed(const char *p, size_t size)
+{
+	size_t i;
+
+	for (i = 0; i < size; i++)
+		if (p[i])
+			return false;
+	return true;
+}
+
+/* Is the memory what fill() wrote? */
+static bool filled(const __u64 *w, size_t size)
+{
+	__u64 x = 0x9e3779b97f4a7c15ULL;
+	size_t i, n = size / sizeof(*w);
+
+	for (i = 0; i < (child_soft ? 0 : n / 2); i++) {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		if (w[i] != x)
+			return false;
+	}
+	for (; i < n; i++)
+		if (w[i] != i >> 6)
+			return false;
+	return true;
 }
 
 /*
@@ -456,6 +541,8 @@ static void *worker(void *arg)
 
 /* The CPU that the next child runs on. */
 static int child_cpu = 1;
+/* The child writes zeros in place of the pattern of fill(). */
+static bool child_zero;
 
 static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, bool huge)
 {
@@ -478,7 +565,10 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 		p = (char *)(((unsigned long)p + THP_SIZE - 1) & ~(THP_SIZE - 1));
 		if (madvise(p, size, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE))
 			_exit(1);
-		fill((__u64 *)p, size);
+		if (child_zero)
+			memset(p, 0, size);
+		else
+			fill((__u64 *)p, size);
 	}
 	if (write(ack, &c, 1) != 1)
 		_exit(1);
@@ -489,6 +579,11 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 			break;
 		case CHILD_TOUCH:
 			touch(p, size);
+			break;
+		case CHILD_CHECK:
+			/* Any other answer than the command says that the memory changed. */
+			if (child_zero ? !zeroed(p, size) : !filled((__u64 *)p, size))
+				c = 'x';
 			break;
 		case CHILD_SPIN:
 			if (pthread_create(&t, NULL, spinner, NULL))
@@ -862,6 +957,708 @@ static void test_thp(void)
 {
 	thp_one(skel->maps.reclaim_ext, MODE_NATIVE, "thp, the kernel's path");
 	thp_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "thp, written by folio()");
+}
+
+/*
+ * Pieces. folio_cut() of progs/reclaim_ext.c writes each folio with bpf_reclaim_write_cut().
+ * The kernel cuts a large folio into pieces for zswap, and piece() gives them to the
+ * executors of a key or leaves them to the scanning task. The executors are threads of the
+ * test that run piece_exec() in a loop, on the CPUs next to that of the test.
+ */
+#define BPF_RECLAIM_PIECE_MIN 16
+#define BPF_RECLAIM_PIECES_MAX 32
+enum { PIECE_RUN, PIECE_LEAVE, PIECE_DROP, PIECE_NO_ROUND, PIECE_DESTROY };
+
+#define PIECE_EXEC_MAX 8
+static pthread_t piece_threads[PIECE_EXEC_MAX];
+static int piece_nr;
+static bool piece_stop;
+static __u64 piece_rounds, piece_failed;
+
+static void *piece_executor(void *arg)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int fd = bpf_program__fd(skel->progs.piece_exec);
+
+	pin(1 + (long)arg);
+	while (!piece_stop) {
+		if (bpf_prog_test_run_opts(fd, &opts) || (int)opts.retval < 0)
+			__sync_fetch_and_add(&piece_failed, 1);
+		else if (opts.retval)
+			__sync_fetch_and_add(&piece_rounds, 1);
+		else
+			usleep(50);
+	}
+	return NULL;
+}
+
+static bool piece_executors_start(int nr)
+{
+	long i;
+
+	piece_stop = false;
+	piece_rounds = piece_failed = 0;
+	for (i = 0; i < nr; i++) {
+		if (!ASSERT_OK(pthread_create(&piece_threads[i], NULL, piece_executor, (void *)i),
+			       "pthread_create"))
+			break;
+		piece_nr++;
+	}
+	return piece_nr == nr;
+}
+
+static void piece_executors_stop(void)
+{
+	piece_stop = true;
+	while (piece_nr)
+		pthread_join(piece_threads[--piece_nr], NULL);
+}
+
+/*
+ * The cuts and the pieces of the extension that was attached last: the four counters of the
+ * kernel, and what the programs of the test counted, see read_piece_stats().
+ */
+static typeof(((struct reclaim_ext__bss *)0)->pst) *piece_stats(void)
+{
+	run_prog(skel->progs.read_piece_stats, NULL, 0);
+	return &skel->bss->pst;
+}
+
+/* What a run of pieces_run() did. */
+struct piece_run {
+	long long thps;		/* the large folios that the child got */
+	__u64 each;		/* the pages of one */
+	struct stats d;		/* the counters of the kernel over the reclaim */
+	double secs;		/* how long the reclaim took */
+	bool intact;		/* the child found its memory as it had written it */
+};
+
+/* How pieces_run() runs. */
+struct piece_how {
+	struct bpf_map *map;
+	size_t size;		/* of the child */
+	bool huge;		/* in THPs */
+	int folio_kb;		/* or in large folios of this size, below that of a THP */
+	bool spin;		/* with a thread that runs, so that an unmap leaves a flush */
+	bool zswap;		/* with zswap on */
+	__u32 nr, here;		/* the pieces that folio_cut() asks for, and those it leaves */
+	__u32 key;
+	int execs, mode;	/* the executors, and what they do */
+	__u64 stall_ns;		/* in piece() of the last piece, before the join */
+	long fail_first;	/* the piece whose store fails, or -1 */
+	size_t limit;		/* memory.max while the child fills: the child reclaims itself */
+	bool pair;		/* a second task reclaims at the same time */
+};
+
+/* Attach the extension of @how, with what makes a store fail, and start the executors. */
+static bool pieces_attach(const struct piece_how *how, struct bpf_link **link, struct bpf_link **kp)
+{
+	if (how->fail_first >= 0) {
+		*kp = bpf_program__attach(skel->progs.fail_piece);
+		if (!ASSERT_OK_PTR(*kp, "attach fail_piece"))
+			return false;
+	}
+	*link = bpf_map__attach_struct_ops(how->map);
+	if (!ASSERT_OK_PTR(*link, "attach"))
+		return false;
+	return piece_executors_start(how->execs);
+}
+
+/* Set the programs up as @how says, with their counts at 0. */
+static void pieces_reset(const struct piece_how *how)
+{
+	counts_reset(MODE_NATIVE);
+	skel->data->cut_nr = how->nr;
+	skel->bss->cut_here = how->here;
+	skel->bss->cut_stall_ns = how->stall_ns;
+	skel->bss->piece_mode = how->mode;
+	skel->bss->piece_wake = false;
+	skel->bss->exec_key = how->key;
+	skel->data->fail_first = how->fail_first;
+	skel->bss->fail_pieces = 0;
+	memset(skel->bss->cut_outcome, 0, sizeof(skel->bss->cut_outcome));
+	skel->bss->piece_entered = skel->bss->piece_pages = skel->bss->piece_enqueued = 0;
+	skel->bss->piece_declined = skel->bss->piece_left = skel->bss->piece_bad = 0;
+	skel->bss->piece_ran = skel->bss->piece_gave_back = 0;
+	skel->bss->piece_dropped = skel->bss->piece_no_round = 0;
+	skel->bss->piece_dequeued = skel->bss->piece_destroyed = 0;
+	skel->bss->piece_ran_tid = 0;
+	skel->bss->cut_calls = skel->bss->piece_cuts = 0;
+}
+
+/* The second task of a pair. It reclaims what the test reclaims, at the same time. */
+static volatile bool pair_go;
+static const char *pair_what;
+
+static void *pair_reclaimer(void *arg)
+{
+	pin(1);
+	while (!pair_go)
+		;
+	reclaim(pair_what);
+	return NULL;
+}
+
+/*
+ * Reclaim a child through an extension that cuts. The child then reads its memory back and
+ * says whether it is what it wrote. With a limit the child reclaims itself: it fills its
+ * memory under memory.max, and reads it back under it. Returns false if the run could not
+ * start, or was skipped: the kernel has no zswap, or the child got no large folio.
+ */
+static bool pieces_run(const struct piece_how *how, struct piece_run *r, const char *name)
+{
+	struct bpf_link *link = NULL, *kp = NULL;
+	struct stats before;
+	struct timespec t0, t1;
+	bool ran = false, paired = false, sized = false;
+	pthread_t second;
+	struct child c;
+	long long had;
+	char what[32];
+	int err;
+
+	memset(r, 0, sizeof(*r));
+	r->each = (how->folio_kb ? how->folio_kb * 1024UL : THP_SIZE) / page_size;
+	c.pid = -1;
+	if (how->zswap && (!zswap_was[0] || write_file(ZSWAP_ENABLED, "Y"))) {
+		test__skip();
+		return false;
+	}
+	if (how->folio_kb) {
+		sized = mthp_only(how->folio_kb);
+		if (!sized) {
+			test__skip();
+			goto out;
+		}
+	}
+	pieces_reset(how);
+	stats_read(&before);
+	had = how->folio_kb ? mthp_allocated(how->folio_kb) : 0;
+	if (how->limit) {
+		if (!pieces_attach(how, &link, &kp))
+			goto out;
+		snprintf(what, sizeof(what), "%zu", how->limit);
+		if (!ASSERT_OK(cg_write("memory.max", what), "memory.max"))
+			goto out;
+	}
+	if (!child_start(&c, how->size, how->huge))
+		goto out;
+	stats_delta(&r->d, &before);
+	r->thps = how->folio_kb ? mthp_allocated(how->folio_kb) - had : r->d.v[S_THP_FAULT_ALLOC];
+	if (how->huge && !r->thps) {
+		test__skip();
+		goto out;
+	}
+	/* The child has reclaimed already, as it charged. */
+	if (how->limit)
+		goto check;
+	if (how->spin && !child_do(&c, CHILD_SPIN))
+		goto out;
+	if (!pieces_attach(how, &link, &kp))
+		goto out;
+	stats_read(&before);
+	/* Twice the size leaves nothing of the child. */
+	snprintf(what, sizeof(what), "%zuM", 2 * how->size / MB);
+	if (how->pair) {
+		pair_go = false;
+		pair_what = what;
+		paired = !pthread_create(&second, NULL, pair_reclaimer, NULL);
+		if (!ASSERT_TRUE(paired, "pthread_create"))
+			goto out;
+		pair_go = true;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	err = reclaim(what);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	if (paired)
+		pthread_join(second, NULL);
+	piece_executors_stop();
+	stats_delta(&r->d, &before);
+	r->secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+check:
+	ASSERT_EQ(piece_failed, 0, name);
+	/* What the child reads back comes from zswap or from the swap device. */
+	r->intact = child_do(&c, CHILD_CHECK);
+	ran = true;
+out:
+	if (how->limit)
+		cg_write("memory.max", "max");
+	if (sized)
+		mthp_restore(how->folio_kb);
+	piece_executors_stop();
+	bpf_link__destroy(link);
+	bpf_link__destroy(kp);
+	child_stop(&c);
+	if (how->zswap)
+		write_file(ZSWAP_ENABLED, "N");
+	return ran;
+}
+
+static void pieces_say(const char *name, const struct piece_run *r)
+{
+	typeof(*piece_stats()) *ps = &skel->bss->pst;
+
+	if (env.verbosity <= VERBOSE_NONE)
+		return;
+	fprintf(stderr, "%s: %lld large folios, %llu entries, %llu cuts (%llu uncut, %llu whole), "
+		"%llu pieces: %llu left, %llu enqueued, %llu dequeued (%llu run, %llu dropped), "
+		"%llu taken back, %llu expired, %llu failed; zswpout %lld pswpout %lld, %.1f ms\n",
+		name, r->thps, skel->bss->entries, ps->cuts, ps->uncut, ps->whole,
+		ps->pieces, skel->bss->piece_left, ps->enqueued, skel->bss->piece_dequeued, ps->run,
+		ps->dropped, ps->taken_back, ps->expired, ps->failed, r->d.v[S_ZSWPOUT],
+		r->d.v[S_PSWPOUT], r->secs * 1e3);
+}
+
+/*
+ * What holds for every run in which each large folio of the child is cut and stored in
+ * zswap, whoever stores the pieces: the pieces cover the folio, every piece that went into a
+ * queue came out of it one way, zswap has every page, and the child reads back what it
+ * wrote.
+ */
+static void pieces_check(const struct piece_how *how, const struct piece_run *r, const char *name)
+{
+	typeof(*piece_stats()) *ps = piece_stats();
+	__u64 thps = r->thps, each = r->each;
+	__u64 nr = how->nr;
+
+	if (nr > each / BPF_RECLAIM_PIECE_MIN)
+		nr = each / BPF_RECLAIM_PIECE_MIN;
+	if (nr > BPF_RECLAIM_PIECES_MAX)
+		nr = BPF_RECLAIM_PIECES_MAX;
+	pieces_say(name, r);
+	ASSERT_EQ(skel->bss->large, thps, name);
+	ASSERT_EQ(ps->cuts, thps, name);
+	ASSERT_EQ(ps->whole, 0, name);
+	/*
+	 * The small folios of the child. One that a thread of the child maps again while it
+	 * waits for the flush of its batch is not written.
+	 */
+	if (how->spin)
+		ASSERT_LE(ps->uncut, skel->bss->entries - thps, name);
+	else
+		ASSERT_EQ(ps->uncut, skel->bss->entries - thps, name);
+	ASSERT_EQ(ps->pieces, thps * nr, name);
+	ASSERT_EQ(skel->bss->piece_pages, thps * each, name);
+	ASSERT_EQ(skel->bss->piece_bad, 0, name);
+	ASSERT_EQ(ps->enqueued + skel->bss->piece_left, ps->pieces, name);
+	/* What the executors did not take out, the join took back: the kernel counts that. */
+	ASSERT_EQ(skel->bss->piece_dequeued + ps->taken_back, ps->enqueued, name);
+	/* The executors are threads of the test, and no BPF kthread serves the key. */
+	ASSERT_EQ(ps->expired, 0, name);
+	ASSERT_EQ(ps->run + ps->dropped, skel->bss->piece_dequeued, name);
+	ASSERT_EQ(skel->bss->piece_no_round, 0, name);
+	ASSERT_EQ(ps->failed, 0, name);
+	/* Clean after the join, and given to be freed. */
+	ASSERT_GE(skel->bss->cut_outcome[BPF_RECLAIM_STORED], thps, name);
+	ASSERT_GE(ext_stats()->freed, thps, name);
+	ASSERT_EQ(ext_stats()->written, ps->cuts + ps->uncut, name);
+	ASSERT_GE(r->d.v[S_ZSWPOUT], thps * each, name);
+	ASSERT_EQ(r->d.v[S_PSWPOUT], 0, name);
+	ASSERT_TRUE(r->intact, name);
+}
+
+#define PIECES_SIZE (8 * THP_SIZE)
+
+/* Executors store pieces, and the scanning task stores its share and what they left. */
+static void test_pieces(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = PIECES_SIZE, .huge = true,
+		.zswap = true, .nr = 4, .here = 1, .execs = 2, .mode = PIECE_RUN,
+		.fail_first = -1,
+	};
+	const char *name = "two executors, four pieces";
+	struct piece_run r;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_GT(skel->bss->piece_ran, 0, name);
+		ASSERT_GE(skel->bss->piece_left, r.thps, name);
+	}
+	/* More pieces than a folio has: 32 of 16 pages. And none is left to the scan. */
+	name = "the finest cut";
+	how.nr = 1000;
+	how.here = 0;
+	how.key = 63;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_GT(skel->bss->piece_ran, 0, name);
+	}
+	/* A folio that waited for the flush of a staged batch is cut in its continuation. */
+	name = "cut after the staged batch";
+	how.map = skel->maps.reclaim_ext_gather_cut;
+	how.spin = true;
+	how.nr = 4;
+	how.here = 1;
+	skel->bss->gather_k = 4;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_GE(skel->bss->gather_resumed, r.thps, name);
+		ASSERT_GE(ext_stats()->gathered, r.thps, name);
+	}
+	/* A large folio below the size of a THP: 64 pages, which are four pieces of 16. */
+	name = "folios of 256 kB";
+	how = (struct piece_how){
+		.map = skel->maps.reclaim_ext_cut, .size = 4 * MB, .huge = true, .folio_kb = 256,
+		.zswap = true, .nr = 1000, .here = 1, .execs = 2, .mode = PIECE_RUN,
+		.fail_first = -1,
+	};
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(r.thps, how.size / (256 * 1024), name);
+		ASSERT_EQ(skel->bss->max_nr, 256 * 1024 / page_size, name);
+		ASSERT_EQ(piece_stats()->pieces, r.thps * 4, name);
+		ASSERT_GT(skel->bss->piece_ran, 0, name);
+	}
+}
+
+/* Nobody takes the pieces: the join of the folio takes every one back and stores it. */
+static void test_pieces_join(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = PIECES_SIZE, .huge = true,
+		.zswap = true, .nr = 8, .here = 0, .key = 1, .execs = 0, .mode = PIECE_RUN,
+		.fail_first = -1,
+	};
+	typeof(*piece_stats()) *ps = &skel->bss->pst;
+	const char *name = "no executor";
+	struct piece_run r;
+
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->enqueued, ps->pieces, name);
+		ASSERT_EQ(ps->taken_back, ps->enqueued, name);
+		ASSERT_EQ(skel->bss->piece_dequeued, 0, name);
+		/* No code of the program runs for a piece that the join takes back. */
+		ASSERT_EQ(skel->bss->piece_destroyed, 0, name);
+	}
+	if (nr_cpus < 2)
+		return;
+	name = "an executor without a round";
+	how.execs = 1;
+	how.mode = PIECE_NO_ROUND;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->taken_back, ps->pieces, name);
+	}
+	/* The queue declines, and piece() leaves the piece to the scanning task. */
+	name = "a key out of range";
+	how.mode = PIECE_RUN;
+	how.key = BPF_RECLAIM_KEYS;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->enqueued, 0, name);
+		ASSERT_EQ(skel->bss->piece_declined, ps->pieces, name);
+	}
+}
+
+/* An executor gives every piece back: the scanning task stores it. */
+static void test_pieces_drop(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = PIECES_SIZE, .huge = true,
+		.zswap = true, .nr = 4, .here = 1, .key = 2, .execs = 1, .mode = PIECE_DROP,
+		.fail_first = -1,
+	};
+	typeof(*piece_stats()) *ps = &skel->bss->pst;
+	const char *name = "an executor that drops";
+	struct piece_run r;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->run, 0, name);
+	}
+	name = "a continuation that leaves";
+	how.mode = PIECE_LEAVE;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->run, 0, name);
+		ASSERT_EQ(skel->bss->piece_destroyed, 0, name);
+	}
+	/*
+	 * The executor calls the destroy function of the frame in place of the continuation.
+	 * It is the only one that runs it: the kernel runs none for a piece that it takes back.
+	 */
+	name = "an executor that destroys";
+	how.mode = PIECE_DESTROY;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->run, 0, name);
+		ASSERT_GT(skel->bss->piece_destroyed, 0, name);
+		ASSERT_EQ(skel->bss->piece_destroyed, skel->bss->piece_dequeued, name);
+	}
+}
+
+/*
+ * The lease of a piece runs from the join of its folio, and the keeper has no timer for it.
+ * The scanning task is held up for 30 ms in piece() of the last piece, before the join. With
+ * no executor the pieces wait that long in the queue, well past the 20 ms of the lease, and
+ * nothing takes them back before the join does. With an executor some are stored meanwhile.
+ */
+static void test_pieces_lease(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = 2 * THP_SIZE, .huge = true,
+		.zswap = true, .nr = 4, .here = 0, .key = 3, .execs = 0, .mode = PIECE_RUN,
+		.stall_ns = 30 * 1000 * 1000, .fail_first = -1,
+	};
+	typeof(*piece_stats()) *ps = &skel->bss->pst;
+	const char *name = "no executor for 30 ms";
+	struct piece_run r;
+
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_EQ(ps->taken_back, ps->pieces, name);
+		ASSERT_EQ(ext_stats()->expired, 0, name);
+		ASSERT_GE(r.secs * 1e3, 30.0 * r.thps, name);
+	}
+	if (nr_cpus < 3)
+		return;
+	name = "an executor, and 30 ms before the join";
+	how.execs = 1;
+	if (pieces_run(&how, &r, name)) {
+		pieces_check(&how, &r, name);
+		ASSERT_GE(ps->run, r.thps, name);
+	}
+}
+
+/*
+ * A folio that the kernel does not cut passes whole: bpf_reclaim_write_cut() writes it as
+ * bpf_reclaim_write() does. That is a folio with fewer than two pieces of 16 pages, a cut
+ * into fewer than two pieces, an extension without piece(), and a kernel with zswap off.
+ * And a folio whose write ends before its store has no pieces either: a folio of zeros, and
+ * one that zswap refuses.
+ */
+static void pieces_whole_one(const struct piece_how *how, bool zswap, const char *name)
+{
+	typeof(*piece_stats()) *ps;
+	struct piece_run r;
+
+	if (!pieces_run(how, &r, name))
+		return;
+	ps = piece_stats();
+	pieces_say(name, &r);
+	ASSERT_GT(skel->bss->entries, 0, name);
+	if (how->huge)
+		ASSERT_EQ(skel->bss->large, r.thps, name);
+	ASSERT_EQ(ps->uncut, skel->bss->entries, name);
+	ASSERT_EQ(ps->cuts + ps->whole + ps->pieces, 0, name);
+	ASSERT_EQ(ext_stats()->written, skel->bss->entries, name);
+	if (zswap) {
+		ASSERT_GE(r.d.v[S_ZSWPOUT] + r.d.v[S_SWPOUT_ZERO],
+			  how->huge ? r.thps * THP_SIZE / page_size : skel->bss->entries, name);
+		ASSERT_EQ(r.d.v[S_PSWPOUT], 0, name);
+	} else {
+		/* The swap device takes a folio as one write. */
+		ASSERT_EQ(r.d.v[S_THP_SWPOUT], r.thps, name);
+		ASSERT_EQ(r.d.v[S_ZSWPOUT], 0, name);
+	}
+	ASSERT_TRUE(r.intact, name);
+}
+
+static void test_pieces_whole(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = 8 * MB, .huge = false,
+		.zswap = true, .nr = 4, .execs = 0, .mode = PIECE_RUN, .fail_first = -1,
+	};
+	const char *name = "a THP of zeros";
+	typeof(*piece_stats()) *ps;
+	struct piece_run r;
+	bool ran;
+
+	pieces_whole_one(&how, true, "small folios");
+	how.size = 2 * THP_SIZE;
+	how.huge = true;
+	how.nr = 1;
+	pieces_whole_one(&how, true, "a THP, one piece");
+	how.nr = 4;
+	how.map = skel->maps.reclaim_ext_cut_no_piece;
+	pieces_whole_one(&how, true, "a THP, no piece()");
+	how.map = skel->maps.reclaim_ext_cut;
+	how.zswap = false;
+	pieces_whole_one(&how, false, "a THP, zswap off");
+	/*
+	 * A folio of zeros needs no store: its write ends before the kernel cuts, and the
+	 * kfunc says what the write did.
+	 */
+	how.zswap = true;
+	child_zero = true;
+	ran = pieces_run(&how, &r, name);
+	child_zero = false;
+	if (!ran)
+		return;
+	ps = piece_stats();
+	pieces_say(name, &r);
+	ASSERT_EQ(skel->bss->large, r.thps, name);
+	ASSERT_EQ(ps->whole, r.thps, name);
+	ASSERT_EQ(ps->cuts + ps->pieces, 0, name);
+	ASSERT_EQ(ps->uncut, skel->bss->entries - r.thps, name);
+	ASSERT_EQ(ext_stats()->written, skel->bss->entries, name);
+	ASSERT_GE(skel->bss->cut_outcome[BPF_RECLAIM_STORED], r.thps, name);
+	ASSERT_GE(r.d.v[S_SWPOUT_ZERO], r.thps * THP_SIZE / page_size, name);
+	ASSERT_LT(r.d.v[S_ZSWPOUT], THP_SIZE / page_size, name);
+	ASSERT_EQ(r.d.v[S_PSWPOUT], 0, name);
+	ASSERT_TRUE(r.intact, name);
+	/*
+	 * zswap refuses the folio where its store begins: the memcg may keep nothing there.
+	 * The kernel has not cut yet, and the folio goes to the swap device whole.
+	 */
+	name = "a THP that zswap refuses";
+	if (!ASSERT_OK(cg_write("memory.zswap.max", "0"), "memory.zswap.max"))
+		return;
+	ran = pieces_run(&how, &r, name);
+	cg_write("memory.zswap.max", "max");
+	if (!ran)
+		return;
+	ps = piece_stats();
+	pieces_say(name, &r);
+	ASSERT_EQ(skel->bss->large, r.thps, name);
+	ASSERT_EQ(ps->whole, r.thps, name);
+	ASSERT_EQ(ps->cuts + ps->pieces, 0, name);
+	ASSERT_EQ(ps->uncut, skel->bss->entries - r.thps, name);
+	ASSERT_EQ(ext_stats()->written, skel->bss->entries, name);
+	/* The device has it: written, or clean already if the device writes at once. */
+	ASSERT_EQ(skel->bss->cut_outcome[BPF_RECLAIM_NOT_WRITTEN] +
+		  skel->bss->cut_outcome[BPF_RECLAIM_REFUSED], 0, name);
+	ASSERT_EQ(r.d.v[S_ZSWPOUT], 0, name);
+	ASSERT_EQ(r.d.v[S_THP_SWPOUT], r.thps, name);
+	ASSERT_GE(r.d.v[S_PSWPOUT], r.thps * THP_SIZE / page_size, name);
+	ASSERT_TRUE(r.intact, name);
+}
+
+/*
+ * The store of one piece of each folio fails. zswap takes every page of a folio or none: the
+ * join undoes what the other pieces stored, and the folio goes to the swap device whole. The
+ * child reads back what it wrote, so no page of it comes from an entry that zswap kept.
+ */
+static void test_pieces_fail(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = PIECES_SIZE, .huge = true,
+		.zswap = true, .nr = 4, .here = 1, .key = 4, .execs = 1, .mode = PIECE_RUN,
+		/* The second piece of four, which an executor has or the scan takes back. */
+		.fail_first = THP_SIZE / page_size / 4,
+	};
+	typeof(*piece_stats()) *ps;
+	const char *name = "a piece that fails";
+	struct piece_run r;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (!pieces_run(&how, &r, name))
+		return;
+	ps = piece_stats();
+	pieces_say(name, &r);
+	ASSERT_EQ(ps->cuts, r.thps, name);
+	ASSERT_EQ(ps->failed, r.thps, name);
+	ASSERT_EQ(skel->bss->fail_pieces, r.thps, name);
+	ASSERT_EQ(skel->bss->piece_dequeued + ps->taken_back, ps->enqueued, name);
+	ASSERT_EQ(ps->expired, 0, name);
+	/* No THP is in zswap: at most the few small folios of the child are. */
+	ASSERT_LT(r.d.v[S_ZSWPOUT], THP_SIZE / page_size, name);
+	ASSERT_EQ(r.d.v[S_THP_SWPOUT], r.thps, name);
+	ASSERT_GE(r.d.v[S_PSWPOUT], r.thps * THP_SIZE / page_size, name);
+	ASSERT_EQ(skel->bss->cut_outcome[BPF_RECLAIM_NOT_WRITTEN] +
+		  skel->bss->cut_outcome[BPF_RECLAIM_REFUSED], 0, name);
+	ASSERT_TRUE(r.intact, name);
+}
+
+/*
+ * A child at the limit of its memcg reclaims as it charges. The child is the scanning task,
+ * in a page fault, and it cuts its own folios, of which the executors store pieces. It
+ * takes 16 THPs under a limit of 8. Its memory compresses, so that what zswap keeps for the
+ * memcg does not fill the limit.
+ */
+static void test_pieces_direct(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .size = 16 * THP_SIZE, .huge = true,
+		.zswap = true, .nr = 4, .here = 1, .key = 5, .execs = 2, .mode = PIECE_RUN,
+		.fail_first = -1, .limit = 8 * THP_SIZE,
+	};
+	const char *name = "a child at memory.max";
+	typeof(*piece_stats()) *ps;
+	struct piece_run r;
+	bool ran;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	/* The child has the CPU of the test, which waits for it. The executors have the next. */
+	child_cpu = 0;
+	child_soft = true;
+	ran = pieces_run(&how, &r, name);
+	child_soft = false;
+	child_cpu = 1;
+	if (!ran)
+		return;
+	ps = piece_stats();
+	pieces_say(name, &r);
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, name);
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, name);
+	/* Half of the child had to go before it had filled its memory. */
+	ASSERT_GE(swapped(&r.d), how.limit / page_size, name);
+	ASSERT_GE(ps->cuts, how.limit / THP_SIZE / 2, name);
+	ASSERT_EQ(ps->pieces, ps->cuts * how.nr, name);
+	ASSERT_EQ(skel->bss->piece_bad, 0, name);
+	ASSERT_GT(ps->run, 0, name);
+	ASSERT_EQ(skel->bss->piece_dequeued + ps->taken_back, ps->enqueued, name);
+	ASSERT_EQ(ps->expired, 0, name);
+	ASSERT_EQ(ps->failed, 0, name);
+	ASSERT_TRUE(r.intact, name);
+}
+
+/*
+ * No record is free. The extension asks for one record, and two tasks reclaim at once. One
+ * of them cuts a folio and is held up in piece() for 20 ms, with the record. The folio that
+ * the other writes meanwhile finds no record, and is written whole.
+ */
+static void test_pieces_record(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut_one, .size = PIECES_SIZE, .huge = true,
+		.zswap = true, .nr = 4, .here = 0, .key = 6, .execs = 0, .mode = PIECE_RUN,
+		.stall_ns = 20 * 1000 * 1000, .fail_first = -1, .pair = true,
+	};
+	const char *name = "one record, two tasks";
+	typeof(*piece_stats()) *ps;
+	struct piece_run r;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!pieces_run(&how, &r, name))
+		return;
+	ps = piece_stats();
+	pieces_say(name, &r);
+	ASSERT_EQ(skel->bss->large, r.thps, name);
+	ASSERT_GT(ps->cuts, 0, name);
+	/* A THP that is not cut here found no record: nothing else keeps one whole. */
+	ASSERT_LT(ps->cuts, r.thps, name);
+	ASSERT_EQ(ps->whole, 0, name);
+	ASSERT_EQ(ps->cuts + ps->uncut, skel->bss->entries, name);
+	ASSERT_EQ(ps->pieces, ps->cuts * how.nr, name);
+	ASSERT_EQ(skel->bss->piece_bad, 0, name);
+	ASSERT_EQ(ps->taken_back, ps->pieces, name);
+	ASSERT_EQ(ps->failed, 0, name);
+	ASSERT_EQ(ext_stats()->written, skel->bss->entries, name);
+	ASSERT_GE(r.d.v[S_ZSWPOUT], r.thps * r.each, name);
+	ASSERT_EQ(r.d.v[S_PSWPOUT], 0, name);
+	ASSERT_TRUE(r.intact, name);
 }
 
 /* Code that the kernel unwinds, by bpf_throw() and where its stack runs out. */
@@ -2319,7 +3116,7 @@ out:
  * bpf_task_park(), and the code that gives them work wakes them: the request was posted
  * while the worker was parked, and it ran.
  */
-enum { KT_EXEC, KT_SCAN };
+enum { KT_EXEC, KT_SCAN, KT_PIECE };
 
 static int kt_run(struct bpf_program *prog, __u32 idx)
 {
@@ -2414,7 +3211,7 @@ out:
 /* Mirrors enum bpf_coro_queue_cause. */
 enum { CAUSE_LEASE, CAUSE_CLOSE, CAUSE_DROP, CAUSE_REFUSED, CAUSE_SERVER };
 /* The rows of kt_back[] of progs/reclaim_ext.c. */
-enum { BACK_FOLIO, BACK_SCAN };
+enum { BACK_FOLIO, BACK_SCAN, BACK_PIECE };
 
 struct kt_stopper {
 	__u64 enqueued;
@@ -2571,6 +3368,213 @@ out:
 	bpf_link__destroy(tp);
 	bpf_link__destroy(link);
 	child_stop(&c);
+}
+
+/*
+ * A BPF kthread stores pieces, and its end gives back what waits. piece_kt_start() of
+ * progs/reclaim_ext.c creates the thread. It serves the queue "pieces" of a key and parks
+ * when it finds the queue empty, which makes it the server of the key. piece() wakes it.
+ *
+ * For the end nobody wakes the thread, and the scanning task is held up for 10 ms in piece()
+ * of the last piece of a folio, with the pieces of the folio in the queue. A thread of the
+ * test stops the BPF kthread in that time. The keeper gives the pieces back at once, with
+ * the end of the server as the cause, and the scanning task stores them at the join. No code
+ * of the program runs for them, and the kernel counts them as expired. The key takes no
+ * piece until a thread asks it again: piece() gets a decline for the folios that follow.
+ *
+ * In a guest that is slow the join comes first and takes the pieces back. The test tries
+ * again then, five times.
+ */
+struct piece_stopper {
+	__u64 enqueued;
+	int err;
+};
+
+/* Stop the thread of the pieces as soon as a piece waits for it, or after 5 s. */
+static void *piece_stopper(void *arg)
+{
+	struct { __u32 idx; } args = { KT_PIECE };
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = &args, .ctx_size_in = sizeof(args));
+	struct piece_stopper *s = arg;
+	int i;
+
+	pin(nr_cpus > 2 ? 2 : nr_cpus - 1);
+	for (i = 0; i < 100000 && *(volatile __u64 *)&skel->bss->piece_enqueued == s->enqueued; i++)
+		usleep(50);
+	s->err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.kt_stop), &opts) ?: opts.retval;
+	return NULL;
+}
+
+/*
+ * Reclaim a new child of @size in THPs through the extension that is attached, and have the
+ * child read its memory back. Returns the THPs of the child, or -1.
+ */
+static long long pieces_kt_reclaim(size_t size, struct piece_stopper *stopper, const char *name)
+{
+	struct stats before, d;
+	long long thps = -1;
+	pthread_t thread;
+	struct child c;
+	char what[32];
+	int err;
+
+	stats_read(&before);
+	if (!child_start(&c, size, true))
+		goto out;
+	stats_delta(&d, &before);
+	if (!d.v[S_THP_FAULT_ALLOC]) {
+		test__skip();
+		goto out;
+	}
+	if (stopper && !ASSERT_OK(pthread_create(&thread, NULL, piece_stopper, stopper),
+				  "pthread_create"))
+		goto out;
+	snprintf(what, sizeof(what), "%zuM", 2 * size / MB);
+	err = reclaim(what);
+	if (stopper)
+		pthread_join(thread, NULL);
+	if (!ASSERT_TRUE(!err || err == -EAGAIN, name) ||
+	    !ASSERT_TRUE(child_do(&c, CHILD_CHECK), name))
+		goto out;
+	thps = d.v[S_THP_FAULT_ALLOC];
+out:
+	child_stop(&c);
+	return thps;
+}
+
+static void test_pieces_kthread(void)
+{
+	struct piece_how how = {
+		.map = skel->maps.reclaim_ext_cut, .nr = 4, .here = 0, .key = 7, .mode = PIECE_RUN,
+		.fail_first = -1,
+	};
+	typeof(skel->bss->kt_back[0]) *back = skel->bss->kt_back;
+	typeof(*piece_stats()) *ps = &skel->bss->pst;
+	struct bpf_link *link = NULL, *tp = NULL;
+	__u64 parks = 0, ran, declined;
+	long long thps, cuts = 0;
+	bool thread = false;
+	const char *name;
+	int i;
+
+	if (nr_cpus < 3 || !zswap_was[0] || write_file(ZSWAP_ENABLED, "Y")) {
+		test__skip();
+		return;
+	}
+	pieces_reset(&how);
+	memset(skel->bss->kt_parked, 0, sizeof(skel->bss->kt_parked));
+	memset(skel->bss->kt_back, 0, sizeof(skel->bss->kt_back));
+	link = bpf_map__attach_struct_ops(how.map);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	tp = bpf_program__attach(skel->progs.kt_gone);
+	if (!ASSERT_OK_PTR(tp, "attach the tracepoint"))
+		goto out;
+
+	/* The thread stores pieces: piece() wakes it for each. */
+	name = "a BPF kthread stores pieces";
+	thread = ASSERT_OK(run_prog(skel->progs.piece_kt_start, NULL, 0), "start the thread");
+	if (!thread || !ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_PIECE], ++parks), "it parked"))
+		goto out;
+	skel->bss->piece_wake = true;
+	thps = pieces_kt_reclaim(PIECES_SIZE, NULL, name);
+	if (thps < 0)
+		goto out;
+	cuts += thps;
+	piece_stats();
+	ASSERT_EQ(ps->cuts, cuts, name);
+	ASSERT_GT(ps->run, 0, name);
+	ASSERT_EQ(skel->bss->piece_ran_tid, skel->bss->kt_tids[KT_PIECE], name);
+	ASSERT_EQ(skel->bss->piece_dequeued + ps->taken_back, ps->enqueued, name);
+	ASSERT_EQ(ps->run, skel->bss->piece_dequeued, name);
+	ASSERT_EQ(ps->expired, 0, name);
+	ASSERT_EQ(skel->bss->piece_declined, 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu cuts, %llu pieces, %llu enqueued, %llu stored by the thread, "
+			"%llu taken back, %llu parks\n", name, ps->cuts, ps->pieces, ps->enqueued,
+			ps->run, ps->taken_back, skel->bss->kt_parked[KT_PIECE]);
+	thread = false;
+	if (!ASSERT_OK(kt_run(skel->progs.kt_stop, KT_PIECE), "stop the thread"))
+		goto out;
+
+	/* The end of the thread, while the pieces of a folio wait for it. */
+	name = "the end of the BPF kthread";
+	skel->bss->piece_wake = false;
+	skel->bss->cut_stall_ns = 10 * 1000 * 1000;
+	ran = ps->run;
+	for (i = 0; i < 5; i++) {
+		struct piece_stopper stopper = { .enqueued = skel->bss->piece_enqueued, .err = -1 };
+
+		thread = ASSERT_OK(run_prog(skel->progs.piece_kt_start, NULL, 0), "start the thread");
+		if (!thread ||
+		    !ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_PIECE], ++parks), "it parked"))
+			goto out;
+		thps = pieces_kt_reclaim(2 * THP_SIZE, &stopper, name);
+		thread = false;
+		if (thps < 0 || !ASSERT_OK(stopper.err, "stop the thread"))
+			goto out;
+		cuts += thps;
+		if (back[BACK_PIECE][CAUSE_SERVER])
+			break;
+	}
+	if (!ASSERT_LT(i, 5, "the thread ended while pieces waited"))
+		goto out;
+	piece_stats();
+	ASSERT_EQ(ps->cuts, cuts, name);
+	ASSERT_EQ(ps->expired, back[BACK_PIECE][CAUSE_SERVER], name);
+	/* The queue has no lease of its own, and nothing else gives a piece back. */
+	ASSERT_EQ(back[BACK_PIECE][CAUSE_LEASE] + back[BACK_PIECE][CAUSE_CLOSE] +
+		  back[BACK_PIECE][CAUSE_DROP] + back[BACK_PIECE][CAUSE_REFUSED], 0, name);
+	/* Nobody woke a thread: every piece came back from the keeper or at a join. */
+	ASSERT_EQ(ps->run, ran, name);
+	ASSERT_EQ(skel->bss->piece_dequeued + ps->taken_back + ps->expired, ps->enqueued, name);
+	/* No code of the program ran for them. */
+	ASSERT_EQ(skel->bss->piece_destroyed, 0, name);
+	ASSERT_EQ(ps->failed, 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu pieces back for the end of the server, %llu at a join, "
+			"%llu declined, try %d\n", name, ps->expired, ps->taken_back,
+			skel->bss->piece_declined, i + 1);
+
+	/* The key is stalled: it declines, and the scanning task stores every piece. */
+	name = "a stalled key";
+	skel->bss->cut_stall_ns = 0;
+	declined = skel->bss->piece_declined;
+	thps = pieces_kt_reclaim(2 * THP_SIZE, NULL, name);
+	if (thps < 0)
+		goto out;
+	cuts += thps;
+	ASSERT_EQ(skel->bss->piece_declined - declined, thps * how.nr, name);
+
+	/* The next thread asks, which ends the stall, and stores pieces. */
+	name = "the next BPF kthread";
+	thread = ASSERT_OK(run_prog(skel->progs.piece_kt_start, NULL, 0), "start the next thread");
+	if (!thread || !ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_PIECE], ++parks), "it parked"))
+		goto out;
+	skel->bss->piece_wake = true;
+	declined = skel->bss->piece_declined;
+	thps = pieces_kt_reclaim(PIECES_SIZE, NULL, name);
+	if (thps < 0)
+		goto out;
+	cuts += thps;
+	piece_stats();
+	ASSERT_EQ(ps->cuts, cuts, name);
+	ASSERT_EQ(skel->bss->piece_declined, declined, name);
+	ASSERT_GT(ps->run, ran, name);
+	ASSERT_EQ(skel->bss->piece_ran_tid, skel->bss->kt_tids[KT_PIECE], name);
+	ASSERT_EQ(skel->bss->piece_dequeued + ps->taken_back + ps->expired, ps->enqueued, name);
+	ASSERT_EQ(skel->bss->piece_bad, 0, name);
+	/* The extension goes while the thread serves the key: the detach finds the queue empty. */
+	bpf_link__destroy(link);
+	link = NULL;
+out:
+	skel->bss->piece_wake = false;
+	skel->bss->cut_stall_ns = 0;
+	if (thread)
+		ASSERT_OK(kt_run(skel->progs.kt_stop, KT_PIECE), "stop the thread");
+	bpf_link__destroy(tp);
+	bpf_link__destroy(link);
+	write_file(ZSWAP_ENABLED, "N");
 }
 
 /* One extension at a time. */
@@ -2744,6 +3748,45 @@ static const struct {
 	{ "worker_leak", "Unreleased reference" },
 	{ "worker_sleeps", "cannot sleep with a continuation of queue scan" },
 	{ "ok_post" },
+	{ "case_ok_cut" },
+	{ "case_ok_cut_no_piece" },
+	{ "case_ok_gather_cut" },
+	{ "case_cut_unmapped",
+	  "kfunc bpf_reclaim_write_cut cannot be called while the invocation is at node unmapped of path reclaim_folio" },
+	{ "case_cut_twice",
+	  "kfunc bpf_reclaim_write_cut cannot be called while the invocation is at node written of path reclaim_folio" },
+	{ "case_cut_in_exec",
+	  "kfunc bpf_reclaim_write_cut needs a context with self, but this code runs in a context with task" },
+	{ "case_cut_no_sleep",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write_cut" },
+	{ "case_cut_leak", "Unreleased reference" },
+	{ "case_ok_piece" },
+	{ "case_ok_piece_room" },
+	{ "case_ok_piece_back" },
+	{ "case_piece_frame_fat",
+	  "coro_frame of 64 bytes does not fit in its host: bpf_coro_frame_alloc_piece() has 56" },
+	{ "case_piece_no_destroy", "parked coro_frame has no destroy function in its second slot" },
+	{ "case_piece_destroy_leaks", "Unreleased reference" },
+	{ "case_piece_destroy_stores",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_piece_run" },
+	{ "case_piece_frame_holds", "deferred coro_frame holds a reference besides its host" },
+	{ "case_piece_leak", "Unreleased reference" },
+	{ "case_piece_twice", "R1 type=scalar expected=" },
+	{ "case_piece_read_after", "invalid mem access 'scalar'" },
+	{ "case_piece_stores", "only read is supported" },
+	{ "case_piece_run_cut",
+	  "kfunc bpf_reclaim_piece_run cannot be called while the invocation is at node cut of path reclaim_piece" },
+	{ "case_piece_enqueue_handed",
+	  "kfunc bpf_reclaim_piece_enqueue cannot suspend the invocation at node handed of path reclaim_piece" },
+	{ "case_piece_cont_leak", "Unreleased reference" },
+	{ "case_piece_dequeue_in_piece",
+	  "calling kernel function bpf_reclaim_piece_dequeue is not allowed" },
+	{ "case_piece_writes_folio", "R1 must be referenced or trusted" },
+	{ "ok_piece_executor" },
+	{ "piece_exec_leak", "Unreleased reference" },
+	{ "piece_exec_sleeps", "cannot sleep with a continuation of queue pieces" },
+	{ "piece_drop_as_folio",
+	  "bpf_reclaim_drop R1 expected pointer to STRUCT bpf_reclaim_cont but R1 has a pointer to STRUCT bpf_reclaim_piece_cont" },
 };
 
 static void refused(const char *name, const char *msg)
@@ -2784,8 +3827,8 @@ out:
 }
 
 /*
- * Flags that do not exist, and a staged batch that is too large. The map takes its values at
- * the attachment, past the verifier.
+ * Flags that do not exist, a staged batch that is too large, and more records of cuts than
+ * an extension may ask for. The map takes its values at the attachment, past the verifier.
  */
 static void refused_values(const char *name)
 {
@@ -2821,12 +3864,14 @@ static void test_refused(void)
 		refused(cases[i].name, cases[i].msg);
 	refused_values("case_flags");
 	refused_values("case_batch");
+	refused_values("case_cuts");
 }
 
 /*
  * Load the program @name of progs/reclaim_ext_cap.c alone, with the map @map_name if it is a
- * member. The loader has no CAP_SYS_ADMIN if @drop is set. With @msg the load fails with
- * -EPERM and @msg in the log.
+ * member. Only owner() is loaded beside it: a program that asks a queue is bound to it, and
+ * libbpf loads a bound program with a program that it is bound to. The loader has no
+ * CAP_SYS_ADMIN if @drop is set. With @msg the load fails with -EPERM and @msg in the log.
  */
 static void cap_one(const char *name, const char *map_name, bool drop, const char *msg)
 {
@@ -2843,7 +3888,7 @@ static void cap_one(const char *name, const char *map_name, bool drop, const cha
 		goto out;
 	/* A member is loaded with its map. */
 	bpf_object__for_each_program(other, cap->obj)
-		bpf_program__set_autoload(other, other == prog);
+		bpf_program__set_autoload(other, other == prog || other == cap->progs.owner);
 	bpf_object__for_each_map(map, cap->obj)
 		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
 			bpf_map__set_autocreate(map, map_name && !strcmp(bpf_map__name(map), map_name));
@@ -2870,10 +3915,10 @@ out:
 
 /*
  * The graphs of reclaim state CAP_SYS_ADMIN, which is capability 21. A program that takes
- * part in a path is loaded only by a task that has it: folio() and scan() of an extension, a
- * program that calls a kfunc that is an edge of a path, and one that calls a kfunc that the
- * graph lists, which takes no folio and no request. A program that takes no part is loaded
- * without the capability.
+ * part in a path is loaded only by a task that has it: folio(), scan() and piece() of an
+ * extension, a program that calls a kfunc that is an edge of a path, and one that calls a
+ * kfunc that the graph lists, which takes no folio, no request and no piece. A program that
+ * takes no part is loaded without the capability.
  */
 static void test_capability(void)
 {
@@ -2890,6 +3935,12 @@ static void test_capability(void)
 		  "the program calls a kfunc of path reclaim_folio, which needs capability 21" },
 		{ "cap_request", NULL,
 		  "the program calls a kfunc of path reclaim_scan, which needs capability 21" },
+		{ "cap_piece", "cap_piece_ops",
+		  "the program is an entry of path reclaim_piece, which needs capability 21" },
+		{ "cap_piece_stat", NULL,
+		  "the program calls a kfunc of path reclaim_piece, which needs capability 21" },
+		{ "cap_piece_exec", NULL,
+		  "the program calls a kfunc of path reclaim_piece, which needs capability 21" },
 	};
 	int i;
 
@@ -3398,6 +4449,22 @@ void serial_test_reclaim_ext(void)
 		test_why();
 	if (test__start_subtest("thp"))
 		test_thp();
+	if (test__start_subtest("pieces"))
+		test_pieces();
+	if (test__start_subtest("pieces_join"))
+		test_pieces_join();
+	if (test__start_subtest("pieces_drop"))
+		test_pieces_drop();
+	if (test__start_subtest("pieces_lease"))
+		test_pieces_lease();
+	if (test__start_subtest("pieces_whole"))
+		test_pieces_whole();
+	if (test__start_subtest("pieces_fail"))
+		test_pieces_fail();
+	if (test__start_subtest("pieces_direct"))
+		test_pieces_direct();
+	if (test__start_subtest("pieces_record"))
+		test_pieces_record();
 	if (test__start_subtest("unwound"))
 		test_unwound();
 	if (test__start_subtest("flush"))
@@ -3470,6 +4537,8 @@ void serial_test_reclaim_ext(void)
 		test_scan_lists();
 	if (test__start_subtest("kthread_end"))
 		test_kthread_end();
+	if (test__start_subtest("pieces_kthread"))
+		test_pieces_kthread();
 	if (test__start_subtest("capability"))
 		test_capability();
 out:
