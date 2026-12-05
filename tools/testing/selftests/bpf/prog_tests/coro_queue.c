@@ -1610,6 +1610,23 @@ static void test_stay_close(struct coro_queue *skel)
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
 
+/*
+ * The slots of a new reserve are zeroed, and a slot comes back as its user left it, see
+ * bpf_coro_reserve_new(). Both reserves have more slots than the cache of a CPU, and the
+ * second one is too large for the slab: vmalloc has its memory.
+ */
+static void test_reserve(struct coro_queue *skel)
+{
+	skel->bss->reserve_nr = 100;
+	skel->bss->reserve_size = 64;
+	ASSERT_EQ(run(skel->progs.reserve_slots), 0, "reserve_slots");
+	skel->bss->reserve_nr = 3000;
+	skel->bss->reserve_size = 2048;
+	ASSERT_EQ(run(skel->progs.reserve_slots), 0, "reserve_slots large");
+	skel->bss->reserve_size = 12;
+	ASSERT_EQ(run(skel->progs.reserve_slots), -EINVAL, "reserve_slots odd size");
+}
+
 #define MANY		BPF_TESTMOD_ITEM_MANY
 #define MANY_EACH	BPF_TESTMOD_ITEM_MANY_EACH
 #define MANY_LATER	BPF_TESTMOD_ITEM_MANY_LATER
@@ -1765,6 +1782,8 @@ void test_coro_queue(void)
 		test_stay_server(skel);
 	if (test__start_subtest("stay_close"))
 		test_stay_close(skel);
+	if (test__start_subtest("reserve"))
+		test_reserve(skel);
 	if (test__start_subtest("detach"))
 		test_detach(skel, &link);
 	/*
