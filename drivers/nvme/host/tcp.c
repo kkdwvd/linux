@@ -3998,18 +3998,14 @@ BTF_ID_FLAGS(func, bpf_nvme_tcp_round, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_nvme_tcp_owed)
 BTF_KFUNCS_END(nvme_tcp_exec_kfunc_ids)
 
-/* The work of a queue runs with the credentials of the kernel: the loader must be the admin. */
-static int nvme_tcp_exec_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
-{
-	if (!btf_id_set8_contains(&nvme_tcp_exec_kfunc_ids, kfunc_id))
-		return 0;
-	return capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
-}
-
+/*
+ * The work of a queue runs with the credentials of the kernel: the loader must be the admin. The
+ * graph in tcp_graph.h lists these kfuncs and states the capability, so the verifier asks it of
+ * a program that calls one, and the set has no filter.
+ */
 static const struct btf_kfunc_id_set nvme_tcp_exec_kfunc_set = {
 	.owner = THIS_MODULE,
 	.set = &nvme_tcp_exec_kfunc_ids,
-	.filter = nvme_tcp_exec_kfunc_filter,
 };
 
 /* Syscall programs create BPF kernel threads, and the body of a thread is code of one. */
@@ -4698,7 +4694,8 @@ __bpf_kfunc_end_defs();
 /*
  * The graph says who may call the edges: a kfunc of the path needs an invocation or a
  * continuation of the path. arrive() and its continuations call them, and the continuations
- * are code of syscall programs, which also serve the queue.
+ * are code of syscall programs, which also serve the queue. The graph also says what the load
+ * of a program that calls a kfunc of the path needs, CAP_SYS_ADMIN, so the set has no filter.
  */
 BTF_KFUNCS_START(nvme_tcp_ext_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_nvme_tcp_send, KF_RELEASE)
