@@ -1798,6 +1798,12 @@ err_out:
 	return err;
 }
 
+/*
+ * The value of prog->aux->st_ops_assoc for a struct_ops prog that was in exactly one map, which
+ * is gone. NULL stays the value of a prog that was never in a map.
+ */
+#define ST_OPS_ASSOC_GONE	ERR_PTR(-ENOENT)
+
 int bpf_prog_assoc_struct_ops(struct bpf_prog *prog, struct bpf_map *map)
 {
 	struct bpf_map *st_ops_assoc;
@@ -1809,7 +1815,8 @@ int bpf_prog_assoc_struct_ops(struct bpf_prog *prog, struct bpf_map *map)
 	if (st_ops_assoc && st_ops_assoc == map)
 		return 0;
 
-	if (st_ops_assoc) {
+	/* a prog whose map is gone is associated again, like one that had none */
+	if (!IS_ERR_OR_NULL(st_ops_assoc)) {
 		if (prog->type != BPF_PROG_TYPE_STRUCT_OPS)
 			return -EBUSY;
 
@@ -1836,10 +1843,13 @@ void bpf_prog_disassoc_struct_ops(struct bpf_prog *prog)
 	scoped_guard(spinlock_irqsave, &aux->st_ops_assoc_lock) {
 		st_ops_assoc = rcu_dereference_protected(aux->st_ops_assoc,
 							 lockdep_is_held(&aux->st_ops_assoc_lock));
-		if (!st_ops_assoc || st_ops_assoc == BPF_PTR_POISON)
+		if (IS_ERR_OR_NULL(st_ops_assoc) || st_ops_assoc == BPF_PTR_POISON)
 			return;
 
-		RCU_INIT_POINTER(aux->st_ops_assoc, NULL);
+		if (prog->type == BPF_PROG_TYPE_STRUCT_OPS)
+			rcu_assign_pointer(aux->st_ops_assoc, ST_OPS_ASSOC_GONE);
+		else
+			RCU_INIT_POINTER(aux->st_ops_assoc, NULL);
 	}
 
 	if (prog->type != BPF_PROG_TYPE_STRUCT_OPS)
@@ -1863,7 +1873,7 @@ void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux,
 	struct bpf_map *st_ops_assoc;
 
 	st_ops_assoc = rcu_dereference_check(aux->st_ops_assoc, bpf_rcu_lock_held());
-	if (!st_ops_assoc || st_ops_assoc == BPF_PTR_POISON)
+	if (IS_ERR_OR_NULL(st_ops_assoc) || st_ops_assoc == BPF_PTR_POISON)
 		return NULL;
 
 	st_map = (struct bpf_struct_ops_map *)st_ops_assoc;
@@ -1873,6 +1883,18 @@ void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux,
 	return &st_map->kvalue.data;
 }
 EXPORT_SYMBOL_GPL(bpf_prog_get_assoc_struct_ops);
+
+/*
+ * Return true if the struct_ops prog was in exactly one struct_ops map and that map is gone: it
+ * was freed, or the update of the map that took the prog failed. bpf_prog_get_assoc_struct_ops()
+ * returns NULL for such a prog, as for one that was never in a map. An async callback of the prog
+ * can still run. It belongs to the instance of the struct_ops that is gone, not to a later one.
+ * A prog that was in more than one map is not recognized when its maps are gone.
+ */
+bool bpf_prog_assoc_struct_ops_gone(const struct bpf_prog_aux *aux)
+{
+	return rcu_access_pointer(aux->st_ops_assoc) == ST_OPS_ASSOC_GONE;
+}
 
 void bpf_map_struct_ops_info_fill(struct bpf_map_info *info, struct bpf_map *map)
 {

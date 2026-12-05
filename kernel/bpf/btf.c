@@ -227,7 +227,7 @@ enum btf_kfunc_hook {
 };
 
 enum {
-	BTF_KFUNC_SET_MAX_CNT = 256,
+	BTF_KFUNC_SET_MAX_CNT = 1024,
 	BTF_DTOR_KFUNC_MAX_CNT = 256,
 	BTF_KFUNC_FILTER_MAX_CNT = 16,
 };
@@ -9960,7 +9960,6 @@ static int btf_populate_kfunc_set(struct btf *btf, enum btf_kfunc_hook hook,
 {
 	struct btf_kfunc_hook_filter *hook_filter;
 	struct btf_id_set8 *add_set = kset->set;
-	bool vmlinux_set = !btf_is_module(btf);
 	bool add_filter = !!kset->filter;
 	struct btf_kfunc_set_tab *tab;
 	struct btf_id_set8 *set;
@@ -10002,16 +10001,10 @@ static int btf_populate_kfunc_set(struct btf *btf, enum btf_kfunc_hook hook,
 	}
 
 	set = tab->sets[hook];
-	/* Warn when register_btf_kfunc_id_set is called twice for the same hook
-	 * for module sets.
-	 */
-	if (WARN_ON_ONCE(set && !vmlinux_set)) {
-		ret = -EINVAL;
-		goto end;
-	}
 
-	/* In case of vmlinux sets, there may be more than one set being
-	 * registered per hook. To create a unified set, we allocate a new set
+	/*
+	 * There may be more than one set being registered per hook, by vmlinux
+	 * and by a module. To create a unified set, we allocate a new set
 	 * and concatenate all individual sets being registered. While each set
 	 * is individually sorted, they may become unsorted when concatenated,
 	 * hence re-sorting the final set again is required to make binary
