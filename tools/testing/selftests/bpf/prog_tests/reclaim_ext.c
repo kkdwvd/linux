@@ -2575,6 +2575,8 @@ struct batch_run {
 };
 
 static size_t batch_warm_size, batch_target;
+/* The child runs on the CPU of the test and has no workers: no unmap leaves a flush. */
+static bool batch_local;
 
 /*
  * One run: reclaim the memory of a child once, with @map attached unless it is NULL. The
@@ -2603,8 +2605,12 @@ static bool batch_one(struct bpf_map *map, int k, __u32 list, int warm_us, size_
 		if (!ASSERT_OK_FD(child_file, "file"))
 			goto out;
 	}
-	if (!child_start(&c, size, false) || !child_do(&c, CHILD_WORK))
+	child_cpu = batch_local ? 0 : 1;
+	ok = child_start(&c, size, false);
+	child_cpu = 1;
+	if (!ok || (!batch_local && !child_do(&c, CHILD_WORK)))
 		goto out;
+	ok = false;
 	if (map) {
 		link = bpf_map__attach_struct_ops(map);
 		if (!ASSERT_OK_PTR(link, "attach"))
@@ -2688,14 +2694,15 @@ static void batch_line(FILE *f, const char *load, const char *arm, int k, __u32 
  * path with batches of 64. "policy" is the extension whose frames gather 64 and whose
  * continuations write, with @batch 64, and "ext" is the same with the counters that the
  * other subtests read, which cost as much as the path. The loads are cold and warm as above,
- * and "file": the memory is a file that the child has read, and no extension is asked about
- * its folios.
+ * "file": the memory is a file that the child has read, and no extension is asked about its
+ * folios, and "local": the child is on the CPU of the test alone, so no folio has a flush to
+ * wait for.
  * RECLAIM_EXT_ARMS names the arms to run, for a profile of one.
  */
 static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const char *loads)
 {
 	const char *only = getenv("RECLAIM_EXT_ARMS");
-	static const char * const names[] = { "cold", "warm", "file" };
+	static const char * const names[] = { "cold", "warm", "file", "local" };
 	const struct {
 		const char *arm;
 		struct bpf_map *map;
@@ -2715,9 +2722,11 @@ static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const c
 			for (a = 0; a < ARRAY_SIZE(arms); a++) {
 				if (only && !strstr(only, arms[a].arm))
 					continue;
+				batch_local = load == 3;
 				if (ASSERT_TRUE(batch_one(arms[a].map, 64, 0, load == 1 ? warm_us : 0,
 							  size, load == 2, &r), names[load]))
 					batch_line(f, names[load], arms[a].arm, 64, 0, round, &r);
+				batch_local = false;
 			}
 		}
 	}
