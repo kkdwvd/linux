@@ -58,6 +58,13 @@ static const u32 bpf_testmod_item_drop_paths[] = {
 /* One instance of each queue for each key. */
 #define ITEM_QUEUES	ARRAY_SIZE(bpf_testmod_item_kept)
 static struct bpf_coro_instance bpf_testmod_item_insts[ITEM_QUEUES][ITEM_KEYS];
+/*
+ * Many instances of the queue "shelf", for a subsystem that closes many at once. Programs ask
+ * them, and nothing waits in them.
+ */
+static struct bpf_coro_instance bpf_testmod_item_many[BPF_TESTMOD_ITEM_MANY];
+/* How long the last bpf_testmod_item_many_close() took to close them, in ns. */
+static u64 bpf_testmod_item_many_time;
 /* One task closes an instance at a time. */
 static DEFINE_MUTEX(bpf_testmod_item_close_mutex);
 
@@ -215,15 +222,25 @@ static bool bpf_testmod_item_folds(u32 id)
 	return folded;
 }
 
-/* Take back what waits in the queues, and wait for what programs hold. */
+/*
+ * Take back what waits in the queues, and wait for what programs hold. The module shuts the
+ * instances of a queue one after the other, and waits once for those that ask for it.
+ */
 static void bpf_testmod_item_close_all(void)
 {
+	bool wait;
 	u32 i, j;
 
 	mutex_lock(&bpf_testmod_item_close_mutex);
-	for (i = 0; i < ITEM_QUEUES; i++)
+	for (i = 0; i < ITEM_QUEUES; i++) {
+		wait = false;
 		for (j = 0; j < ITEM_KEYS; j++)
-			bpf_coro_instance_close(&bpf_testmod_item_insts[i][j]);
+			wait |= bpf_coro_instance_shut(&bpf_testmod_item_insts[i][j]);
+		for (j = 0; i == ITEM_Q_SHELF && j < BPF_TESTMOD_ITEM_MANY; j++)
+			wait |= bpf_coro_instance_shut(&bpf_testmod_item_many[j]);
+		if (wait)
+			bpf_coro_queue_synchronize(&bpf_testmod_item_kept[i]);
+	}
 	mutex_unlock(&bpf_testmod_item_close_mutex);
 }
 
@@ -235,6 +252,8 @@ static void bpf_testmod_item_open_all(void)
 	for (i = 0; i < ITEM_QUEUES; i++)
 		for (j = 0; j < ITEM_KEYS; j++)
 			bpf_coro_instance_open(&bpf_testmod_item_insts[i][j]);
+	for (j = 0; j < BPF_TESTMOD_ITEM_MANY; j++)
+		bpf_coro_instance_open(&bpf_testmod_item_many[j]);
 	mutex_unlock(&bpf_testmod_item_close_mutex);
 }
 
@@ -545,6 +564,62 @@ __bpf_kfunc int bpf_testmod_item_look(u32 queue, u32 key)
 	return bpf_coro_instance_look(&bpf_testmod_item_insts[queue][key]);
 }
 
+/*
+ * Ask each of the first @nr of the many instances for a continuation. None has one. If the
+ * caller is the body of a BPF kthread, that thread serves them from here on.
+ */
+__bpf_kfunc void bpf_testmod_item_many_ask(u32 nr, struct bpf_prog_aux *aux)
+{
+	u32 i;
+
+	for (i = 0; i < nr && i < BPF_TESTMOD_ITEM_MANY; i++)
+		bpf_coro_queue_dequeue(&bpf_testmod_item_many[i], aux);
+}
+
+/*
+ * Close the first @nr of the many instances, and open them again. With
+ * BPF_TESTMOD_ITEM_MANY_EACH in @how the module closes one after the other. Without it the
+ * module shuts each and waits once behind the last shut, if one asked for the wait. With
+ * BPF_TESTMOD_ITEM_MANY_LATER a grace period passes before the module starts.
+ *
+ * Returns the number of instances that asked for a wait: the shuts that returned true, and
+ * with BPF_TESTMOD_ITEM_MANY_EACH every instance. bpf_testmod_item_many_ns() has the time.
+ */
+__bpf_kfunc int bpf_testmod_item_many_close(u32 nr, u32 how)
+{
+	int asked = 0;
+	u64 start;
+	u32 i;
+
+	if (nr > BPF_TESTMOD_ITEM_MANY)
+		return -EINVAL;
+	if (how & BPF_TESTMOD_ITEM_MANY_LATER)
+		synchronize_rcu();
+	mutex_lock(&bpf_testmod_item_close_mutex);
+	start = ktime_get_ns();
+	if (how & BPF_TESTMOD_ITEM_MANY_EACH) {
+		for (i = 0; i < nr; i++)
+			bpf_coro_instance_close(&bpf_testmod_item_many[i]);
+		asked = nr;
+	} else {
+		for (i = 0; i < nr; i++)
+			asked += bpf_coro_instance_shut(&bpf_testmod_item_many[i]);
+		if (asked)
+			bpf_coro_queue_synchronize(&bpf_testmod_item_kept[ITEM_Q_SHELF]);
+	}
+	bpf_testmod_item_many_time = ktime_get_ns() - start;
+	for (i = 0; i < nr; i++)
+		bpf_coro_instance_open(&bpf_testmod_item_many[i]);
+	mutex_unlock(&bpf_testmod_item_close_mutex);
+	return asked;
+}
+
+/* How long the last bpf_testmod_item_many_close() took to close its instances, in ns. */
+__bpf_kfunc u64 bpf_testmod_item_many_ns(void)
+{
+	return bpf_testmod_item_many_time;
+}
+
 __bpf_kfunc_end_defs();
 
 static int bpf_testmod_item_ops__start(struct bpf_testmod_item *item__ref)
@@ -632,6 +707,9 @@ static int bpf_testmod_item_init(void)
 			bpf_coro_instance_init(&bpf_testmod_item_insts[i][j],
 					       &bpf_testmod_item_kept[i]);
 	}
+	for (j = 0; j < BPF_TESTMOD_ITEM_MANY && !ret; j++)
+		bpf_coro_instance_init(&bpf_testmod_item_many[j],
+				       &bpf_testmod_item_kept[ITEM_Q_SHELF]);
 	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_item_struct_ops, bpf_testmod_item_ops);
 	if (ret)
 		bpf_computation_graph_unregister(&bpf_testmod_item_graph);

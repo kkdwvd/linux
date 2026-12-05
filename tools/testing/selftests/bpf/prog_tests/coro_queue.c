@@ -1252,6 +1252,111 @@ out:
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
 
+/* Have the thread @idx ask each of the many instances of the module once. */
+static bool server_asks_many(struct coro_queue *skel, __u32 idx)
+{
+	int i;
+
+	skel->bss->server_ask_many[idx] = 1;
+	for (i = 0; i < 5000 && skel->bss->server_ask_many[idx]; i++)
+		usleep(1000);
+	return !skel->bss->server_ask_many[idx];
+}
+
+/*
+ * The module closes the first @nr of its many instances as @how says. Returns the number of
+ * instances that asked for a wait for a grace period, and the time of the closes in @ns.
+ */
+static int many_close(struct coro_queue *skel, __u32 nr, __u32 how, __u64 *ns)
+{
+	int asked;
+
+	skel->bss->many_nr = nr;
+	skel->bss->many_how = how;
+	asked = run(skel->progs.many_close);
+	if (ns)
+		*ns = skel->bss->many_ns;
+	return asked;
+}
+
+#define MANY		BPF_TESTMOD_ITEM_MANY
+#define MANY_EACH	BPF_TESTMOD_ITEM_MANY_EACH
+#define MANY_LATER	BPF_TESTMOD_ITEM_MANY_LATER
+/* So many closes, one after the other, take longer than the two steps for all instances. */
+#define MANY_FEW	16
+
+/*
+ * A subsystem closes many instances at once: it shuts each of them and waits once. An
+ * instance asks for the wait if a thread that ends may still look at it: it has a server, or
+ * its server ended less than a grace period ago. So the instances that a thread serves are
+ * closed in about one grace period, where a close of each waits for as many.
+ *
+ * A shut that itself takes as long as a grace period asks for none, so the test does not say
+ * how many of the instances with a server ask.
+ */
+static void test_close_many(struct coro_queue *skel)
+{
+	__u64 few_ns = 0, all_ns = 0;
+
+	/* What an earlier subtest left of them. */
+	many_close(skel, MANY, MANY_LATER, NULL);
+	/* Nobody asked them. */
+	ASSERT_EQ(many_close(skel, MANY, 0, NULL), 0, "asked by nobody");
+	/* A task that is no BPF kthread asked them. It is no server. */
+	run(skel->progs.many_ask);
+	ASSERT_EQ(many_close(skel, MANY, 0, NULL), 0, "asked by a syscall program");
+
+	if (!start_server(skel, 0, 0))
+		return;
+	/* A thread serves them, and the module closes a few of them one after the other. */
+	if (!ASSERT_TRUE(server_asks_many(skel, 0), "server_asks_many"))
+		goto stop;
+	ASSERT_EQ(many_close(skel, MANY_FEW, MANY_EACH, &few_ns), MANY_FEW, "close each");
+	/* The thread serves them again, and the module closes all of them in two steps. */
+	if (!ASSERT_TRUE(server_asks_many(skel, 0), "server_asks_many again"))
+		goto stop;
+	ASSERT_GT(many_close(skel, MANY, 0, &all_ns), 0, "served");
+	ASSERT_LT(all_ns, few_ns, "time of all in two steps, below that of a few closes");
+	printf("%s:%d closes took %llu us, the two steps for %d instances took %llu us\n",
+	       __func__, MANY_FEW, few_ns / 1000, MANY, all_ns / 1000);
+	/* They have no server now, and nobody has asked them since. */
+	ASSERT_EQ(many_close(skel, MANY, 0, NULL), 0, "closed before");
+
+	/* The server ends. Another thread serves them then, and it lives when they close. */
+	if (!ASSERT_TRUE(server_asks_many(skel, 0), "server_asks_many before the end"))
+		goto stop;
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	if (!start_server(skel, 0, 0))
+		return;
+	if (!ASSERT_TRUE(server_asks_many(skel, 0), "server_asks_many new"))
+		goto stop;
+	ASSERT_GT(many_close(skel, MANY, MANY_LATER, NULL), 0, "served by a new thread");
+
+	/* The server ends, and the close comes at once: some ask for the wait, or none. */
+	if (!ASSERT_TRUE(server_asks_many(skel, 0), "server_asks_many at once"))
+		goto stop;
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server at once");
+	ASSERT_GE(many_close(skel, MANY, 0, NULL), 0, "server ended just now");
+
+	/* The server ends, and a grace period passes: no thread that ends looks at them. */
+	if (!start_server(skel, 0, 0))
+		return;
+	if (!ASSERT_TRUE(server_asks_many(skel, 0), "server_asks_many last"))
+		goto stop;
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server last");
+	ASSERT_EQ(many_close(skel, MANY, MANY_LATER, NULL), 0, "server ended before");
+	run(skel->progs.open_queues);
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+	return;
+stop:
+	skel->bss->server_end[0] = END_RETURN;
+	stop_server(skel, 0);
+	run(skel->progs.open_queues);
+}
+
 void test_coro_queue(void)
 {
 	struct bpf_link *link = NULL, *back = NULL;
@@ -1311,6 +1416,8 @@ void test_coro_queue(void)
 		test_server_other(skel);
 	if (test__start_subtest("server_close"))
 		test_server_close(skel);
+	if (test__start_subtest("close_many"))
+		test_close_many(skel);
 	if (test__start_subtest("back"))
 		test_back(skel);
 	if (test__start_subtest("reads"))

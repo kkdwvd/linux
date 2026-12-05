@@ -589,6 +589,8 @@ struct server_args {
 __u32 server_key[NR_SERVERS];
 /* The test sets this, and the thread asks its batch once and clears it. */
 __u32 server_ask[NR_SERVERS];
+/* The same for the many instances of the module: the thread asks each of them once. */
+__u32 server_ask_many[NR_SERVERS];
 __u32 server_end[NR_SERVERS];
 
 static int serve_batch(__u64 arg)
@@ -618,6 +620,10 @@ static int serve_batch(__u64 arg)
 				bpf_rcu_read_unlock();
 			}
 			server_ask[idx] = 0;
+		}
+		if (server_ask_many[idx]) {
+			bpf_testmod_item_many_ask(BPF_TESTMOD_ITEM_MANY);
+			server_ask_many[idx] = 0;
 		}
 		bpf_task_park(SERVER_PARK_NS, 0);
 	}
@@ -760,4 +766,28 @@ SEC("syscall")
 int queue_look(void *ctx)
 {
 	return bpf_testmod_item_look(queue, key);
+}
+
+/*
+ * The many instances of the module. A task that is no BPF kthread asks each of them, the
+ * module closes the first @many_nr of them as @many_how says, and @many_ns is the time that
+ * this took. See bpf_testmod_item_many_close().
+ */
+__u32 many_nr, many_how;
+__u64 many_ns;
+
+SEC("syscall")
+int many_ask(void *ctx)
+{
+	bpf_testmod_item_many_ask(BPF_TESTMOD_ITEM_MANY);
+	return 0;
+}
+
+SEC("syscall")
+int many_close(void *ctx)
+{
+	int asked = bpf_testmod_item_many_close(many_nr, many_how);
+
+	many_ns = bpf_testmod_item_many_ns();
+	return asked;
 }

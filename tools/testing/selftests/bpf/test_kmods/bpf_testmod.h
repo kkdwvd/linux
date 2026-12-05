@@ -353,6 +353,11 @@ struct bpf_testmod_item {
 /* One for each request that became part of this item while it waited in a batch. */
 #define BPF_TESTMOD_ITEM_FOLD		0x100000
 
+/* The instances that bpf_testmod_item_many_close() closes, and how it does. */
+#define BPF_TESTMOD_ITEM_MANY		256
+#define BPF_TESTMOD_ITEM_MANY_EACH	0x1	/* one bpf_coro_instance_close() after the other */
+#define BPF_TESTMOD_ITEM_MANY_LATER	0x2	/* a grace period after the call */
+
 /* The queues of the path, for bpf_testmod_item_waiting(). */
 enum {
 	BPF_TESTMOD_ITEM_SHELF,
