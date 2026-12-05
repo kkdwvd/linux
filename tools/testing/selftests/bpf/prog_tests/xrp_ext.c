@@ -14,6 +14,7 @@
 #include <bpf/btf.h>
 
 #include "progs/xrp_ext.h"
+#include "xrp.skel.h"
 #include "xrp_ext.skel.h"
 #include "xrp_ext_fail.skel.h"
 #include "xrp_ext_map.skel.h"
@@ -536,6 +537,100 @@ out:
 		close(works_fd);
 }
 
+/*
+ * Is the key of the path on? The line of the path in debugfs says so. -1 if nothing does.
+ */
+static int key_on(void)
+{
+	char line[256];
+	int on = -1;
+	FILE *f;
+
+	f = fopen("/sys/kernel/debug/bpf_computation_graphs", "r");
+	if (!f)
+		return -1;
+	while (on < 0 && fgets(line, sizeof(line), f)) {
+		if (!strstr(line, " xrp of struct "))
+			continue;
+		if (strstr(line, " key=on"))
+			on = 1;
+		else if (strstr(line, " key=off"))
+			on = 0;
+	}
+	fclose(f);
+	return on;
+}
+
+/* A program that is freed gives up its part of the key after a grace period and a work item. */
+static bool key_goes_off(void)
+{
+	int i;
+
+	for (i = 0; i < 20000 && key_on() == 1; i++)
+		usleep(1000);
+	return key_on() == 0;
+}
+
+/* A plain XRP program follows the chain 0 of @n blocks, and names each next block itself. */
+static void plain_chain(int fd, struct xrp *plain, int n, const char *when)
+{
+	struct xrp_state *state;
+	void *data, *scratch;
+	long ret;
+	int i;
+
+	if (posix_memalign(&data, PAGE, PAGE) || posix_memalign(&scratch, PAGE, PAGE))
+		return;
+	memset(scratch, 0, PAGE);
+	ret = read_xrp(fd, data, BLK, offset_of(0, 1), bpf_program__fd(plain->progs.chain),
+		       scratch);
+	ASSERT_EQ(ret, BLK, when);
+	state = scratch;
+	ASSERT_EQ(state->hops, n, "hops");
+	for (i = 0; i < n; i++)
+		ASSERT_EQ(state->index[i], i + 1, "index");
+	ASSERT_EQ(((struct xrp_block *)data)->index, n, "last block");
+	free(data);
+	free(scratch);
+}
+
+/*
+ * The key of the path is on while a program that calls a kfunc of the graph is loaded, and
+ * the driver looks at the request of a read only then. A plain XRP program calls none. It
+ * follows its chain while the key is off, while a program of the path is loaded beside it,
+ * and when that program is gone again. A coroutine follows the same chain in between.
+ */
+static void test_key(int fd)
+{
+	struct xrp *plain = xrp__open_and_load();
+	struct xrp_ext *skel;
+	/* test_read_entry() writes the chain 0 again, with 12 blocks. */
+	int n = 12;
+
+	if (!ASSERT_OK_PTR(plain, "load the plain program"))
+		return;
+	if (!ASSERT_OK(write_chain(fd, 0, n), "write") || !ASSERT_OK(fsync(fd), "fsync"))
+		goto out;
+	if (!ASSERT_GE(key_on(), 0, "debugfs has the key of the path") ||
+	    !ASSERT_TRUE(key_goes_off(), "off with a plain program alone"))
+		goto out;
+	plain_chain(fd, plain, n, "read_xrp, key off");
+
+	skel = setup(fd);
+	if (!skel)
+		goto out;
+	ASSERT_EQ(key_on(), 1, "on while a program of the path is loaded");
+	plain_chain(fd, plain, n, "read_xrp, key on");
+	test_read_entry(fd, skel);
+	plain_chain(fd, plain, n, "read_xrp after a coroutine");
+	xrp_ext__destroy(skel);
+
+	ASSERT_TRUE(key_goes_off(), "off when the program is freed");
+	plain_chain(fd, plain, n, "read_xrp, key off again");
+out:
+	xrp__destroy(plain);
+}
+
 void test_xrp_ext(void)
 {
 	struct xrp_ext *skel;
@@ -577,5 +672,7 @@ void test_xrp_ext(void)
 		test_closed(fd);
 	if (test__start_subtest("going"))
 		test_going(fd);
+	if (test__start_subtest("key"))
+		test_key(fd);
 	close(fd);
 }
