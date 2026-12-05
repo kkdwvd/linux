@@ -37,6 +37,7 @@
 
 /* Mirror the kernel's enums in linux/netdevice.h. */
 #define BPF_NAPI_POLL_F_BUSY 1
+#define BPF_NAPI_POLL_MORE (1 << 16)
 #define BPF_NAPI_OPS_F_INDIRECT 1
 enum { BPF_NAPI_SCHEDULE, BPF_NAPI_REPOLL };
 enum { BPF_NAPI_SOFTIRQ, BPF_NAPI_THREAD };
@@ -53,6 +54,7 @@ enum {
 	NAPI_TEST_TAIL,
 	NAPI_TEST_OVERLAPS,
 	NAPI_TEST_RX,
+	NAPI_TEST_SCHED,
 };
 
 /* The budget of the test NAPI: the work of a poll that wants another one */
@@ -162,6 +164,8 @@ struct servers {
 	/* The calls of bpf_napi_poll() by the thread, each by enum napi_ext_call */
 	__u64 *calls, *ok, *work, *more;
 	__s64 *last;
+	/* Of those calls, the ones that said "more" with no work */
+	__u64 *none;
 };
 
 #define SERVERS(skel) {							\
@@ -183,6 +187,7 @@ struct servers {
 	.work = (skel)->bss->server_work,				\
 	.more = (skel)->bss->server_more,				\
 	.last = (skel)->bss->server_last,				\
+	.none = (skel)->bss->server_none,				\
 }
 
 /* The servers of the extension under test */
@@ -480,7 +485,7 @@ static void taken_back(void)
 static void queue_thread(void)
 {
 	__u64 declined, resumed, enqueued, handed, polled, taken, destroyed, polls;
-	__u64 destroy_polled;
+	__u64 destroy_polled, of_pool;
 	char buf[16] = "napi";
 	unsigned long frames;
 
@@ -605,18 +610,27 @@ static void queue_thread(void)
 	ASSERT_GT(ext->bss->declined, declined, "declined, unbound");
 
 	/*
-	 * bound to a thread that polls natively: bpf_napi_poll() takes back the poll that
-	 * waits with a frame, and resumes no code of the extension
+	 * bound to a thread that polls natively and never asks the queue: bpf_napi_poll()
+	 * leaves the poll that waits with a frame and says "more". Nobody takes that poll
+	 * out, so it waits for the lease, and the queue declines from there on.
 	 */
 	if (!ASSERT_OK(run_prog(pool->progs.bind_napi, 0, napi_id, 0), "bind to the pool"))
 		goto out;
 	polls = pool->bss->polls[0];
+	of_pool = pool->bss->work[0];
 	enqueued = ext->bss->thread_enqueued;
 	resumed = ext->bss->thread_resumed;
-	ASSERT_TRUE(ping(tx, rx), "ping, polled natively");
+	ASSERT_FALSE(ping(tx, rx), "ping waits for a dequeue");
 	ASSERT_GT(ext->bss->thread_enqueued, enqueued, "enqueued, polled natively");
-	ASSERT_GT(pool->bss->polls[0], polls, "polls of the pool");
+	ASSERT_GT(pool->bss->polls[0], polls, "calls of the pool that said more");
+	ASSERT_EQ(pool->bss->work[0], of_pool, "work of the pool");
+	set_rcvtimeo(rx, 3000);
+	ASSERT_EQ(recv(rx, buf, sizeof(buf), 0), sizeof(buf), "recv after the lease, pool");
+	set_rcvtimeo(rx, 300);
 	ASSERT_EQ(ext->bss->thread_resumed, resumed, "resumed, polled natively");
+	declined = ext->bss->declined;
+	ASSERT_TRUE(ping(tx, rx), "ping, stalled under the pool");
+	ASSERT_GT(ext->bss->declined, declined, "declined, stalled under the pool");
 
 	/* a detach takes back the poll that waits */
 	if (!ASSERT_OK(run_prog(thr.bind_server, 0, napi_id, 0), "bind_server again"))
@@ -1225,21 +1239,22 @@ static void queue_thread_device(struct napi_ext_null *drv, int id)
 	/*
 	 * or the entry ends natively there: that poll is pending natively at the thread that
 	 * polls, which runs it with bpf_napi_poll(). No other task polls before the thread
-	 * is out of the driver. bpf_napi_poll() takes a poll out of the queue as well, if one
-	 * came meanwhile, so the two kinds add up. The thread calls bpf_napi_poll() behind
-	 * each turn too: that call polls nothing, and returns the result of the turn.
+	 * is out of the driver. bpf_napi_poll() leaves a poll that came into the queue
+	 * meanwhile, and polls nothing then: the continuation runs for every poll that the
+	 * entry suspended. The thread calls bpf_napi_poll() behind each turn too: that call
+	 * polls nothing, and returns the result of the turn.
 	 */
 	ext->bss->decline_native = 1;
 	*thr.polls_too = 1;
 	resumed = ext->bss->thread_resumed;
 	declined = ext->bss->declined;
-	polls = thr.ok[CALL_EMPTY];
+	polls = thr.ok[CALL_EMPTY] - thr.none[CALL_EMPTY];
 	results = thr.ok[CALL_TURN];
 	missed(drv, "missed, queue thread, natively", 0);
 	ASSERT_EQ(ext->bss->declined, declined + 20, "declined, missed, natively");
-	ASSERT_EQ(ext->bss->thread_resumed - resumed + thr.ok[CALL_EMPTY] - polls, 40,
-		  "polls of the thread, missed, natively");
-	ASSERT_GE(thr.ok[CALL_EMPTY], polls + 20, "native polls of the thread, missed");
+	ASSERT_EQ(ext->bss->thread_resumed, resumed + 20, "resumed, missed, natively");
+	ASSERT_EQ(thr.ok[CALL_EMPTY] - thr.none[CALL_EMPTY], polls + 20,
+		  "native polls of the thread, missed");
 	wait_ge(&thr.ok[CALL_TURN], results + ext->bss->thread_resumed - resumed,
 		"results, missed, natively");
 	ASSERT_EQ(thr.ok[CALL_TURN] - results, ext->bss->thread_resumed - resumed,
@@ -1287,24 +1302,25 @@ static void queue_thread_device(struct napi_ext_null *drv, int id)
 
 	/*
 	 * the entry leaves the repoll to the kernel: it is pending natively at the thread,
-	 * which polls it with bpf_napi_poll(). That poll takes a poll out of the queue as well,
-	 * if one came meanwhile, so the two kinds add up. The call behind a turn returns the
-	 * result of the turn, and says "more" for the repoll that is pending natively.
+	 * which polls it with bpf_napi_poll(). That call leaves a poll that came into the
+	 * queue meanwhile, so the continuation runs for the first poll of every schedule. The
+	 * call behind a turn returns the result of the turn, and says "more" for the repoll
+	 * that is pending natively.
 	 */
 	*thr.polls_too = 1;
 	ext->bss->mode = MODE_THREAD;
 	ext->bss->repoll_mode = MODE_NATIVE;
 	resumed = ext->bss->thread_resumed;
-	polls = thr.ok[CALL_EMPTY];
+	polls = thr.ok[CALL_EMPTY] - thr.none[CALL_EMPTY];
 	results = thr.ok[CALL_TURN];
 	more = thr.more[CALL_TURN];
 	total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
 	ASSERT_GT(run_null(drv->progs.test_run, 10, NULL), 0, "polls, repolls natively");
 	ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), total + 10,
 		  "polls that completed, repolls natively");
-	ASSERT_EQ(ext->bss->thread_resumed - resumed + thr.ok[CALL_EMPTY] - polls, 40,
-		  "polls of the thread, repolls natively");
-	ASSERT_GE(thr.ok[CALL_EMPTY], polls + 30, "native polls of the thread");
+	ASSERT_EQ(ext->bss->thread_resumed, resumed + 10, "resumed, repolls natively");
+	ASSERT_EQ(thr.ok[CALL_EMPTY] - thr.none[CALL_EMPTY], polls + 30,
+		  "native polls of the thread");
 	wait_ge(&thr.ok[CALL_TURN], results + ext->bss->thread_resumed - resumed,
 		"results, repolls natively");
 	ASSERT_EQ(thr.ok[CALL_TURN] - results, ext->bss->thread_resumed - resumed,
@@ -1319,6 +1335,67 @@ static void queue_thread_device(struct napi_ext_null *drv, int id)
 	ASSERT_EQ(ext->bss->thread_in_softirq, 0, "ran in softirq");
 	ASSERT_EQ(ext->bss->no_frame, 0, "no_frame, queue thread");
 	ASSERT_OK(server_stop(&thr, id), "stop_server");
+out:
+	server_stop(&thr, id);
+}
+
+/* Wait until the test NAPI was polled @want times in all */
+static bool wait_polls(struct napi_ext_null *drv, __u64 want, const char *what)
+{
+	int i;
+
+	for (i = 0; i < 3000 && run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL) < want; i++)
+		usleep(1000);
+	return ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), want, what);
+}
+
+/*
+ * A poll that arrives between a look at the queue "thread" and bpf_napi_poll(). The round
+ * of a program that serves a NAPI is a look at the queue and, where that finds nothing, a
+ * call of bpf_napi_poll() for what is pending natively. The task of the test goes through
+ * that round step by step, and schedules the test NAPI between the two: the entry suspends
+ * the poll into the queue. bpf_napi_poll() leaves it there, polls nothing and says "more",
+ * and the next look takes the poll out: the continuation runs. The thread of the NAPI is
+ * paused, so nobody else takes the poll.
+ */
+static void looked(struct napi_ext_null *drv, int id)
+{
+	const __u64 flags[] = { 0, BPF_NAPI_POLL_F_BUSY };
+	__u64 total, enqueued, resumed, polled;
+	int i;
+
+	*thr.paused = 1;
+	if (!server_start(&thr, id))
+		goto out;
+	ext->bss->thread_cont = 0;
+	ext->bss->repoll_set = 0;
+	ext->bss->mode = MODE_THREAD;
+	for (i = 0; i < ARRAY_SIZE(flags); i++) {
+		total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
+		enqueued = ext->bss->thread_enqueued;
+		resumed = ext->bss->thread_resumed;
+		polled = ext->bss->thread_polled;
+		ASSERT_EQ(run_prog(thr.serve_once, 0, id, 0), 0, "the look finds nothing");
+		run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+		ASSERT_EQ(ext->bss->thread_enqueued, enqueued + 1, "suspended behind the look");
+		ASSERT_EQ(run_prog(pool->progs.poll_napi, 0, id, flags[i]), BPF_NAPI_POLL_MORE,
+			  "bpf_napi_poll() says more, and no work");
+		ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), total,
+			  "bpf_napi_poll() polled nothing");
+		ASSERT_EQ(ext->bss->thread_resumed, resumed, "resumed by bpf_napi_poll()");
+		/* and again: the poll stays where it is */
+		ASSERT_EQ(run_prog(pool->progs.poll_napi, 0, id, flags[i]), BPF_NAPI_POLL_MORE,
+			  "bpf_napi_poll() says more, again");
+		ASSERT_EQ(run_prog(thr.serve_once, 0, id, 0), 1, "the next look finds the poll");
+		ASSERT_EQ(ext->bss->thread_resumed, resumed + 1, "resumed by the look");
+		ASSERT_EQ(ext->bss->thread_polled, polled + 1, "polled by the continuation");
+		ASSERT_EQ(ext->bss->thread_tid, sys_gettid(), "ran in the task of the test");
+		wait_polls(drv, total + 1, "polls, behind the look");
+		ASSERT_EQ(run_prog(pool->progs.poll_napi, 0, id, flags[i] & ~BPF_NAPI_POLL_F_BUSY),
+			  -EAGAIN, "nothing waits, and nothing is pending");
+	}
+	ASSERT_EQ(ext->bss->destroyed + ext->bss->destroy_polled, 0, "destroy functions");
+	ASSERT_OK(server_stop(&thr, id), "stop_server, looked");
 out:
 	server_stop(&thr, id);
 }
@@ -1366,6 +1443,7 @@ static void test_device(void)
 	repolls(drv);
 	ASSERT_OK(run_prog(pool->progs.unbind_napi, 0, id, 0), "unbind");
 	queue_thread_device(drv, id);
+	looked(drv, id);
 	ext->bss->mode = MODE_ENQUEUE;
 	ext->bss->where = BPF_NAPI_SOFTIRQ;
 
