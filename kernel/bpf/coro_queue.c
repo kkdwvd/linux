@@ -78,6 +78,9 @@
 #include <linux/rculist.h>
 #include <linux/sched.h>
 
+#define CREATE_TRACE_POINTS
+#include <trace/events/bpf_coro_queue.h>
+
 enum {
 	CORO_LINK_IDLE,
 	CORO_LINK_PENDING,
@@ -196,6 +199,8 @@ static void coro_queue_work(struct work_struct *work)
 		raw_spin_lock_irqsave(&inst->lock, flags);
 		coro_link_idle(link);
 		raw_spin_unlock_irqrestore(&inst->lock, flags);
+		/* The object is still there: the callback has yet to end it. */
+		trace_bpf_coro_queue_back(q, inst, link, cause);
 		q->drop(inst, link, cause);
 		rcu_read_unlock();
 
