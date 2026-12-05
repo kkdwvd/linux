@@ -194,7 +194,7 @@ struct bpf_tcp_tx_ops tcp_tx_ext = {
 /*
  * The body of the executor: take the pushes out of the queue and call them, with bottom
  * halves off, then park until the entry wakes the thread. The body is code of the syscall
- * program that created the thread, which the test binds to the program of push().
+ * program that created the thread, which names the program of push(): libbpf binds it.
  */
 static int executor(__u64 arg)
 {
@@ -220,6 +220,7 @@ static int executor(__u64 arg)
 }
 
 SEC("syscall")
+__coro_prog(push)
 int start_executor(void *ctx)
 {
 	struct thread_slot *slot;
@@ -287,10 +288,11 @@ int wake_executor(void *ctx)
 
 /*
  * The task of the test serves the queue itself. Each program takes one continuation out,
- * with bottom halves off, and returns how many it got. The test binds them to the program
- * of push().
+ * with bottom halves off, and returns how many it got. They name the program of push(), so
+ * libbpf binds them to it.
  */
 SEC("syscall")
+__coro_prog(push)
 int take_resume(struct tcp_tx_ext_args *args)
 {
 	struct bpf_tcp_tx_cont *c;
@@ -308,6 +310,7 @@ int take_resume(struct tcp_tx_ext_args *args)
 
 /* It gives the continuation back unresumed. */
 SEC("syscall")
+__coro_prog(push)
 int take_drop(struct tcp_tx_ext_args *args)
 {
 	struct bpf_tcp_tx_cont *c;
@@ -325,6 +328,7 @@ int take_drop(struct tcp_tx_ext_args *args)
 
 /* It calls the destroy function of the frame. */
 SEC("syscall")
+__coro_prog(push)
 int take_destroy(struct tcp_tx_ext_args *args)
 {
 	struct bpf_tcp_tx_cont *c;
@@ -340,7 +344,11 @@ int take_destroy(struct tcp_tx_ext_args *args)
 	return n;
 }
 
-/* The test does not bind this one, so the queue has nothing for it. */
+/*
+ * This one names stop_executor(), which suspends nothing, and not the program of push(): the
+ * queue has nothing for it. A program that names no program and that the loader binds to none
+ * is not loaded, see progs/verifier_coro_queue.c.
+ */
 SEC("syscall")
 __coro_prog(stop_executor)
 int take_stranger(struct tcp_tx_ext_args *args)

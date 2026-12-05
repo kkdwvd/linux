@@ -468,18 +468,9 @@ static void test_refused(const char *name, const char *msg)
 	tcp_tx_ext_fail__destroy(fail);
 }
 
-/* Bind @prog to the program of push(), whose frames it takes out, and load it. */
-static bool bind_load(struct bpf_program *prog)
-{
-	return ASSERT_OK(bpf_program__set_coro_prog_fd(prog, bpf_program__fd(skel->progs.push)),
-			 "set_coro_prog_fd") &&
-	       ASSERT_OK(bpf_program__load(prog), bpf_program__name(prog));
-}
-
 void serial_test_tcp_tx_ext(void)
 {
 	struct bpf_link *sockops = NULL, *link = NULL, *second;
-	struct bpf_program *bound[4];
 	int cg_fd, listen_fd = -1, i;
 	struct sockaddr_in addr;
 	socklen_t len = sizeof(addr);
@@ -496,24 +487,13 @@ void serial_test_tcp_tx_ext(void)
 	if (!ASSERT_OK_PTR(skel, "open"))
 		goto out;
 	/*
-	 * These programs call the frames of push(), so they are bound to push(), and loaded
-	 * after it. The body of the executor is code of start_executor().
+	 * The programs that call the frames of push() name it in their source, so libbpf
+	 * loads push() first and binds them. The body of the executor is code of
+	 * start_executor().
 	 */
-	bound[0] = skel->progs.start_executor;
-	bound[1] = skel->progs.take_resume;
-	bound[2] = skel->progs.take_drop;
-	bound[3] = skel->progs.take_destroy;
-	for (i = 0; i < ARRAY_SIZE(bound); i++)
-		if (!ASSERT_OK(bpf_program__set_load_strategy(bound[i],
-							      BPF_PROG_LOAD_STRATEGY_MANUAL),
-			       "set_load_strategy"))
-			goto out;
 	skel->bss->label = QUEUE + 1;
 	if (!ASSERT_OK(tcp_tx_ext__load(skel), "load"))
 		goto out;
-	for (i = 0; i < ARRAY_SIZE(bound); i++)
-		if (!bind_load(bound[i]))
-			goto out;
 
 	link = bpf_map__attach_struct_ops(skel->maps.tcp_tx_ext);
 	if (!ASSERT_OK_PTR(link, "attach"))
