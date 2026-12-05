@@ -545,3 +545,13 @@ int turn_result(void *ctx)
 {
 	return bpf_testmod_turn_result();
 }
+
+/* The graph that graph_lists() asks the module to register, an enum bpf_testmod_graph_list. */
+__u32 list_how;
+
+/* Returns what the registration of that graph returned. */
+SEC("syscall")
+int graph_lists(void *ctx)
+{
+	return bpf_testmod_graph_lists(list_how);
+}

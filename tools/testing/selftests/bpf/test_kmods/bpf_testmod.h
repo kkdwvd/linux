@@ -264,6 +264,25 @@ struct bpf_testmod_turn {
 struct bpf_testmod_turn_cont {
 };
 
+/*
+ * The graphs that bpf_testmod_graph_lists() tries to register. Each lists kfuncs that take
+ * no invocation in its own way, and none of them registers.
+ */
+enum bpf_testmod_graph_list {
+	/* a kfunc that the path "testmod_job" lists: the rules pass, and the kfunc is taken */
+	BPF_TESTMOD_LIST_TAKEN,
+	/* a kfunc twice */
+	BPF_TESTMOD_LIST_TWICE,
+	/* no kfunc, and an edge of the path "testmod_job": the rules pass, as above */
+	BPF_TESTMOD_LIST_ONLY_EDGE,
+	/* that edge, and its kfunc */
+	BPF_TESTMOD_LIST_EDGE,
+	/* a kfunc that takes a job */
+	BPF_TESTMOD_LIST_JOB,
+	/* a function that does not exist */
+	BPF_TESTMOD_LIST_MISSING,
+};
+
 struct bpf_testmod_job_ops {
 	/* The kernel starts a job. The member owns it: it ends it, or suspends it. */
 	int (*start)(struct bpf_testmod_job *job);

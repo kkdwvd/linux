@@ -2317,6 +2317,7 @@ BTF_ID_FLAGS(func, bpf_testmod_turn_abandon, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_testmod_turn_mark)
 BTF_ID_FLAGS(func, bpf_testmod_turn_unmark)
 BTF_ID_FLAGS(func, bpf_testmod_turn_result)
+BTF_ID_FLAGS(func, bpf_testmod_graph_lists, KF_SLEEPABLE)
 /* The path "testmod_item", see bpf_testmod_item.c */
 BTF_ID_FLAGS(func, bpf_testmod_item_id)
 BTF_ID_FLAGS(func, bpf_testmod_item_nap, KF_SLEEPABLE)

@@ -751,6 +751,56 @@ __bpf_kfunc int bpf_testmod_turn_result(void)
 	return atomic_read(&bpf_testmod_turn_last);
 }
 
+static const char *const bpf_testmod_list_nodes[] = { "any" };
+
+static const struct bpf_compute_edge bpf_testmod_list_edges[] = {
+	BPF_COMPUTE_READ("bpf_testmod_job_id"),
+};
+
+/* The kfuncs that each graph of bpf_testmod_graph_lists() lists, and if it has the edge. */
+static const struct {
+	const char *kfuncs[2];
+	u8 nr_kfuncs;
+	bool edge;
+} bpf_testmod_lists[] = {
+	[BPF_TESTMOD_LIST_TAKEN] = { { "bpf_testmod_job_flush" }, 1 },
+	[BPF_TESTMOD_LIST_TWICE] = { { "bpf_testmod_job_pending", "bpf_testmod_job_pending" }, 2 },
+	[BPF_TESTMOD_LIST_ONLY_EDGE] = { .edge = true },
+	[BPF_TESTMOD_LIST_EDGE] = { { "bpf_testmod_job_id" }, 1, true },
+	[BPF_TESTMOD_LIST_JOB] = { { "bpf_testmod_job_id" }, 1 },
+	[BPF_TESTMOD_LIST_MISSING] = { { "bpf_testmod_job_missing" }, 1 },
+};
+
+/*
+ * Register a graph of jobs with one node that lists kfuncs as @how says, an enum
+ * bpf_testmod_graph_list. Returns what registration returns, with the warning in the log.
+ * No such graph registers: one that did is removed, and 1 is returned.
+ */
+__bpf_kfunc int bpf_testmod_graph_lists(u32 how)
+{
+	struct bpf_computation_graph g = {
+		.name = "testmod_list",
+		.owner = THIS_MODULE,
+		.obj = "bpf_testmod_job",
+		BPF_COMPUTE_NODES(bpf_testmod_list_nodes),
+	};
+	int ret;
+
+	if (how >= ARRAY_SIZE(bpf_testmod_lists))
+		return -ERANGE;
+	g.kfuncs = bpf_testmod_lists[how].kfuncs;
+	g.nr_kfuncs = bpf_testmod_lists[how].nr_kfuncs;
+	if (bpf_testmod_lists[how].edge) {
+		g.edges = bpf_testmod_list_edges;
+		g.nr_edges = ARRAY_SIZE(bpf_testmod_list_edges);
+	}
+	ret = bpf_computation_graph_register(&g);
+	if (ret)
+		return ret;
+	bpf_computation_graph_unregister(&g);
+	return 1;
+}
+
 __bpf_kfunc_end_defs();
 
 static int bpf_testmod_job_ops__start(struct bpf_testmod_job *job__ref)
