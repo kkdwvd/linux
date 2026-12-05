@@ -8148,21 +8148,22 @@ int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task)
 	return 0;
 }
 
-/**
- * napi_bpf_unbind_locked() - return a NAPI from its BPF kthread to softirq
- * @napi: NAPI context
- *
- * Does nothing for a NAPI that is not bound.
+/*
+ * napi_bpf_unbind_locked() but for the wait that ends it. Returns true if that wait is due:
+ * the caller calls napi_ext_unbound() before it lets go of the lock of the device, so that
+ * nothing changes how the NAPI is polled before the wait is over. A caller that unbinds many
+ * NAPIs of a device waits once, behind the last of them.
  */
-void napi_bpf_unbind_locked(struct napi_struct *napi)
+static bool __napi_bpf_unbind_locked(struct napi_struct *napi)
 {
 	struct task_struct *thread;
+	bool wait;
 
 	/* Callers that change the threaded setting of a device nobody can
 	 * see yet hold no lock, and such a device has no bound NAPI.
 	 */
 	if (!test_bit(NAPI_STATE_BPF, &napi->state))
-		return;
+		return false;
 
 	netdev_assert_locked(napi->dev);
 	thread = napi->thread;
@@ -8177,9 +8178,11 @@ void napi_bpf_unbind_locked(struct napi_struct *napi)
 
 	/*
 	 * A poll that waits in the queue "thread" with a frame of an extension goes to softirq
-	 * as well. This waits for a continuation that a thread took out of the queue.
+	 * as well. This waits for a continuation that a thread took out of the queue, until
+	 * the kfunc that ends the poll has taken it from the program. That kfunc may still run,
+	 * and call the driver, until the wait that the caller owes is over.
 	 */
-	napi_ext_unbind(napi);
+	wait = napi_ext_unbind(napi);
 
 	/* A poller that was in the driver's poll at the revocation finishes
 	 * that call.
@@ -8187,7 +8190,7 @@ void napi_bpf_unbind_locked(struct napi_struct *napi)
 	might_sleep();
 	while (test_bit(NAPI_STATE_BPF_POLLING, &napi->state))
 		usleep_range(20, 200);
-	/* No poller is left to write it. */
+	/* The next bind forgets what a kfunc of the queue leaves behind this. */
 	napi_bpf_forget_work(napi);
 
 	/* The watchdog does not start itself again once it has seen
@@ -8198,6 +8201,47 @@ void napi_bpf_unbind_locked(struct napi_struct *napi)
 	WRITE_ONCE(napi->thread, NULL);
 	put_task_struct_rcu_user(thread);
 	napi_bpf_bound_dec();
+	return wait;
+}
+
+/**
+ * napi_bpf_unbind_locked() - return a NAPI from its BPF kthread to softirq
+ * @napi: NAPI context
+ *
+ * Does nothing for a NAPI that is not bound.
+ */
+void napi_bpf_unbind_locked(struct napi_struct *napi)
+{
+	if (__napi_bpf_unbind_locked(napi))
+		napi_ext_unbound();
+}
+
+/*
+ * Unbind the NAPIs of @dev that are bound to @task, or all that are bound for NULL, and
+ * wait once for all of them. napi_bpf_unbind_locked() for each would wait as often.
+ */
+static void napi_bpf_unbind_many(struct net_device *dev, const struct task_struct *task)
+{
+	struct napi_struct *napi;
+	bool wait = false;
+
+	list_for_each_entry(napi, &dev->napi_list, dev_list) {
+		if (!task || napi->thread == task)
+			wait |= __napi_bpf_unbind_locked(napi);
+	}
+	if (wait)
+		napi_ext_unbound();
+}
+
+/**
+ * napi_bpf_unbind_dev() - return every NAPI of a device from its BPF kthread to softirq
+ * @dev: the device. The caller has its lock, or nobody can see the device yet.
+ *
+ * For a caller that goes over the NAPIs of the device: one wait for all of them.
+ */
+void napi_bpf_unbind_dev(struct net_device *dev)
+{
+	napi_bpf_unbind_many(dev, NULL);
 }
 
 /**
@@ -8239,14 +8283,15 @@ void napi_bpf_release_task(struct task_struct *task)
 {
 	struct napi_struct *napi;
 	struct net_device *dev;
-	unsigned int napi_id;
 	int bkt;
 
 	might_sleep();
 
-	/* One NAPI per pass, since the netdev lock is taken outside of the RCU
-	 * read section that finds it. Every pass ends with one NAPI fewer
-	 * bound to @task: this unbinds it, or its device did meanwhile.
+	/*
+	 * One device per pass, since the netdev lock is taken outside of the RCU read section
+	 * that finds a NAPI. The lock keeps the NAPIs of @dev, and the pass unbinds those that
+	 * are bound to @task, with one wait. Every pass ends with one NAPI fewer bound to
+	 * @task: this unbinds the one that was found, or its device did meanwhile.
 	 */
 	for (;;) {
 		dev = NULL;
@@ -8254,7 +8299,6 @@ void napi_bpf_release_task(struct task_struct *task)
 		hash_for_each_rcu(napi_hash, bkt, napi, napi_hash_node) {
 			if (READ_ONCE(napi->thread) != task)
 				continue;
-			napi_id = napi->napi_id;
 			dev = napi->dev;
 			dev_hold(dev);
 			break;
@@ -8264,14 +8308,7 @@ void napi_bpf_release_task(struct task_struct *task)
 			return;
 
 		netdev_lock(dev);
-		rcu_read_lock();
-		napi = napi_by_id(napi_id);
-		if (napi && (napi->dev != dev || napi->thread != task))
-			napi = NULL;
-		rcu_read_unlock();
-		/* The lock keeps a NAPI of @dev from being deleted. */
-		if (napi)
-			napi_bpf_unbind_locked(napi);
+		napi_bpf_unbind_many(dev, task);
 		netdev_unlock(dev);
 		dev_put(dev);
 	}
@@ -8377,9 +8414,11 @@ int netif_set_threaded(struct net_device *dev,
 
 	netdev_assert_locked_or_invisible(dev);
 
+	/* The setting is the administrator's: the BPF threads give way, with one wait. */
+	napi_bpf_unbind_dev(dev);
+
 	if (threaded) {
 		list_for_each_entry(napi, &dev->napi_list, dev_list) {
-			napi_bpf_unbind_locked(napi);
 			if (!napi->thread) {
 				err = napi_kthread_create(napi);
 				if (err) {

@@ -395,6 +395,7 @@ int napi_set_threaded(struct napi_struct *n,
 #ifdef CONFIG_BPF_SYSCALL
 int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task);
 void napi_bpf_unbind_locked(struct napi_struct *napi);
+void napi_bpf_unbind_dev(struct net_device *dev);
 struct napi_struct *napi_bpf_by_id_lock(unsigned int napi_id);
 int napi_bpf_poll(unsigned int napi_id, u64 flags);
 bool napi_bpf_schedule(struct napi_struct *napi);
@@ -443,6 +444,10 @@ static inline void napi_bpf_forget_work(struct napi_struct *napi)
 }
 #else
 static inline void napi_bpf_unbind_locked(struct napi_struct *napi)
+{
+}
+
+static inline void napi_bpf_unbind_dev(struct net_device *dev)
 {
 }
 
@@ -502,7 +507,8 @@ void napi_ext_add(struct napi_struct *napi);
 void napi_ext_del(struct napi_struct *napi);
 int napi_ext_bind_alloc(struct napi_struct *napi);
 void napi_ext_bind(struct napi_struct *napi);
-void napi_ext_unbind(struct napi_struct *napi);
+bool napi_ext_unbind(struct napi_struct *napi);
+void napi_ext_unbound(void);
 
 /* Is an extension attached, to some device? */
 static inline bool napi_ext_attached(void)
@@ -610,7 +616,12 @@ static inline void napi_ext_bind(struct napi_struct *napi)
 {
 }
 
-static inline void napi_ext_unbind(struct napi_struct *napi)
+static inline bool napi_ext_unbind(struct napi_struct *napi)
+{
+	return false;
+}
+
+static inline void napi_ext_unbound(void)
 {
 }
 
