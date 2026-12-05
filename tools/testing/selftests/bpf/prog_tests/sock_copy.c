@@ -10,6 +10,7 @@
  * pieces that the extension leaves to the sender, that a queue declines, that a thread
  * drops, that a thread ends with the destroy function and that nobody takes, for a send
  * that faults halfway, and for an instance that is full. A plain TCP connection cannot ask.
+ * A task without CAP_NET_ADMIN loads no program of the extension.
  *
  * The programs of progs/sock_copy_fail.c leave the graphs of the split copy, and the verifier
  * does not load them.
@@ -19,6 +20,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <test_progs.h>
+#include "cap_helpers.h"
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 #include "sock_copy.skel.h"
@@ -497,6 +499,61 @@ out:
 	}
 }
 
+static char cap_log[16 * 1024];
+
+/*
+ * Load the program @name of progs/sock_copy.c alone, as a task without CAP_NET_ADMIN. A member
+ * is loaded with the struct_ops map @map, and with the other members of that map. The load
+ * fails with @err, and with @msg in the log of the program.
+ */
+static void load_without_cap(const char *name, const char *map, int err, const char *msg)
+{
+	struct sock_copy *skel = sock_copy__open();
+	struct bpf_program *prog, *other;
+	struct bpf_map *m;
+	__u64 caps = 0;
+	int ret;
+
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return;
+	prog = bpf_object__find_program_by_name(skel->obj, name);
+	if (!ASSERT_OK_PTR(prog, name))
+		goto out;
+	bpf_object__for_each_program(other, skel->obj)
+		bpf_program__set_autoload(other, other == prog);
+	bpf_object__for_each_map(m, skel->obj)
+		if (bpf_map__type(m) == BPF_MAP_TYPE_STRUCT_OPS)
+			bpf_map__set_autocreate(m, map && !strcmp(bpf_map__name(m), map));
+	cap_log[0] = '\0';
+	bpf_program__set_log_buf(prog, cap_log, sizeof(cap_log));
+	if (!ASSERT_OK(cap_disable_effective(1ULL << CAP_NET_ADMIN, &caps), "drop CAP_NET_ADMIN"))
+		goto out;
+	ret = sock_copy__load(skel);
+	ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_NET_ADMIN");
+	if (ASSERT_EQ(ret, err, name))
+		ASSERT_HAS_SUBSTR(cap_log, msg, "log");
+out:
+	sock_copy__destroy(skel);
+}
+
+/*
+ * The graphs of the split copy state CAP_NET_ADMIN. A task without it loads no program that
+ * takes part in a path: a member, the program whose threads take the pieces out, which is
+ * never attached, and the sockops program. The kfunc of the sockops program is no edge. The
+ * graph of "sock_copy" lists it.
+ */
+static void test_capability(void)
+{
+	load_without_cap("copy_run", "copy_ops", -EPERM,
+			 "the program is an entry of path sock_copy, which needs capability 12");
+	load_without_cap("copy_piece", "copy_ops_label", -EPERM,
+			 "the program is an entry of path sock_copy_piece, which needs capability 12");
+	load_without_cap("create_worker", NULL, -EPERM,
+			 "the program calls a kfunc of path sock_copy_piece, which needs capability 12");
+	load_without_cap("split_sock", NULL, -EPERM,
+			 "the program calls a kfunc of path sock_copy, which needs capability 12");
+}
+
 static struct bpf_link *attach(struct bpf_map *map)
 {
 	struct bpf_link *link = bpf_map__attach_struct_ops(map);
@@ -514,6 +571,8 @@ void serial_test_sock_copy(void)
 	int cg_fd, i;
 
 	RUN_TESTS(sock_copy_fail);
+	if (test__start_subtest("capability"))
+		test_capability();
 
 	cg_fd = test__join_cgroup(CG_NAME);
 	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
