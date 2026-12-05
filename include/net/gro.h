@@ -14,6 +14,9 @@
 /* This should be increased if a protocol with a bigger head is added. */
 #define GRO_MAX_HEAD (MAX_HEADER + 128)
 
+/* The packets that one list of a node holds at most */
+#define MAX_GRO_SKBS 8
+
 struct napi_gro_cb {
 	union {
 		struct {
@@ -45,7 +48,11 @@ struct napi_gro_cb {
 	/* Used in ipv6_gro_receive() and foo-over-udp and esp-in-udp */
 	u16	proto;
 
-	u16	pad;
+	/* A held packet: the coroutine frame of an extension is suspended in
+	 * its head, and gro_complete() resumes it, see net/core/napi_bpf.c.
+	 * Valid only together with napi_struct::bpf_held.
+	 */
+	u16	bpf_frame;
 
 /* Used in napi_gro_cb::free */
 #define NAPI_GRO_FREE             1
