@@ -368,6 +368,51 @@ queue while its opener does other work, and that time does not count. Once
 the opener is at the join, a child may stay pending for the keep time of the
 resource. Then the kernel takes it back.
 
+2.7 Capability
+--------------
+
+A path can state the capability of whoever loads a program that takes part in
+it, in ``capability`` of its graph:
+
+.. code-block:: c
+
+	static struct bpf_computation_graph bpf_testmod_job_graph = {
+		.name = "testmod_job",
+		.obj = "bpf_testmod_job",
+		.capability = CAP_NET_ADMIN,
+		...
+	};
+
+A struct_ops program is loaded with ``CAP_BPF`` and ``CAP_PERFMON``, and a
+path may steer objects of every user: all sockets, all devices. The path
+states once what it asks for beyond that, and has no check of its own. It
+needs no filter on its kfuncs and no ``capable()`` where its struct_ops is
+registered.
+
+A program takes part in a path if one of these holds:
+
+- It is an entry or a server of the path.
+- It calls a kfunc that is an edge of the path.
+- It is bound to a program that takes part, with ``coro_prog_fd`` or
+  ``coro_prog_fds``. It calls the frames of that program.
+- It extends a program that takes part. An extension is code of the program
+  that it extends.
+
+The verifier refuses the load of such a program if the loader lacks the
+capability. The message is "the program is an entry of path ..., which needs
+capability ...", with the number of the capability. An extension is asked
+again where it is attached to another program.
+
+The loader has the capability in the initial user namespace. A BPF token
+delegates within one user namespace, and a path acts on objects that no
+namespace owns, so a token does not stand for the capability. The check is
+made when the program is loaded. At run time the caller of a kfunc may be a
+thread of the kernel, which has every capability.
+
+A kfunc that is no edge of a graph is not held to the capability, and
+neither is a struct_ops member that the graph does not list. A subsystem
+states such a kfunc as an edge, and such a member as a server.
+
 3. Who enforces what
 ====================
 
@@ -412,6 +457,7 @@ message. The rules are:
    programs resume is of struct_ops type.
 9. A queue whose continuations may sleep is served in a task, in a context
    with no atomic property. A custom queue cannot have such continuations.
+10. A capability that the graph states is one that the kernel has.
 
 Registration also resolves the names against BTF and checks the prototypes of
 the kfuncs.
@@ -505,6 +551,8 @@ the code started in. It checks that:
 - The body of a BPF kthread starts in a context with
   ``BPF_COMPUTE_CTX_TASK``, and it is code of a syscall program. Every other
   async callback starts with no context, like a global function.
+- Whoever loads a program that takes part in a path has the capability that
+  the path states, see 2.7.
 
 The verifier log shows the role behind the id of a reference, and the
 context that the code started in::

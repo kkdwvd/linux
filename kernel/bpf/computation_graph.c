@@ -842,7 +842,10 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 	char buf[80];
 	u32 i;
 
-	seq_printf(m, "path %u %s of struct %s\n", g->info->path, g->name, g->obj);
+	seq_printf(m, "path %u %s of struct %s", g->info->path, g->name, g->obj);
+	if (g->capability)
+		seq_printf(m, " capability=%u", g->capability);
+	seq_puts(m, "\n");
 	for (i = 0, r = g->res; i < g->nr_res; i++, r++) {
 		seq_printf(m, "  resource %s%s ctx=%s keep=", r->name, r->borrowed ? " borrowed" : "",
 			   bpf_compute_ctx_str(r->ctx, buf, sizeof(buf)));

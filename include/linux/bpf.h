@@ -2124,6 +2124,12 @@ struct bpf_prog_aux {
 	struct bpf_map __rcu *st_ops_assoc;
 	struct list_head kthreads; /* BPF kthreads of the prog, see kernel/bpf/kthread.c */
 	atomic_t kthread_seq; /* index of the prog's next BPF kthread, in its name */
+	/*
+	 * The capabilities that the paths which it takes part in state, one bit each: whoever
+	 * loaded it had them, see check_compute_capability() in verifier.c. Only a load reads
+	 * it: it is last, so that no other field moves for it.
+	 */
+	u64 compute_caps;
 };
 
 struct bpf_prog {
