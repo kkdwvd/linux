@@ -58,6 +58,14 @@ bool bad_queue;		/* piece() offers the piece to an instance that does not exist 
 bool drop_it;		/* a worker drops the continuation */
 bool destroy_it;	/* a worker calls the destroy function of the continuation */
 bool idle;		/* a worker does not look at its queue */
+/*
+ * Set by the test: the senders that fill one instance. Each cuts one run, and piece() offers
+ * every piece to the instance of worker 0. run() keeps a sender behind its cut until all of
+ * them are there, see fill_hold(). So no sender is at its join, and takes a piece back, while
+ * another one still offers.
+ */
+__u32 fill;
+__u32 fill_holding;	/* of them, the senders that are behind their cut */
 
 __u64 cut_runs;		/* runs that run() cut */
 __u64 plain_runs;	/* runs that run() ended without a cut */
@@ -74,6 +82,36 @@ __u64 piece_bytes;	/* the bytes of the pieces that piece() saw */
 static __u32 load(__u32 *p)
 {
 	return *(volatile __u32 *)p;
+}
+
+/* How long a sender waits behind its cut for the others at most. */
+#define FILL_HOLD_NS (1000ULL * 1000 * 1000)
+
+/* The senders that fill an instance all have cut their run. The runs after that are not cut. */
+static bool fill_done(void)
+{
+	__u32 senders = load(&fill);
+
+	return senders && load(&fill_holding) >= senders;
+}
+
+/*
+ * A sender that fills an instance has cut its run, and its pieces are pending. It cannot
+ * sleep in run(). It spins until the other senders have cut theirs.
+ */
+static __always_inline void fill_hold(void)
+{
+	__u32 senders = load(&fill);
+	__u64 until;
+
+	if (!senders)
+		return;
+	__sync_fetch_and_add(&fill_holding, 1);
+	until = bpf_ktime_get_ns() + FILL_HOLD_NS;
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (load(&fill_holding) >= senders || bpf_ktime_get_ns() > until)
+			break;
+	}
 }
 
 /* A worker called the continuation: the worker copies the piece. */
@@ -116,20 +154,21 @@ void BPF_PROG(copy_run, struct sock_copy *copy)
 {
 	label_first = copy->first;
 	label_nr = copy->nr;
-	if (no_cut) {
+	if (no_cut || fill_done()) {
 		plain_runs++;
 	} else {
 		bpf_sock_copy_cut(copy, fan < 0 ? copy->nr : fan);
 		cut_runs++;
+		fill_hold();
 	}
 	bpf_sock_copy_finish(copy);
 }
 
-/* The pieces of a run go to the two workers in turn. */
+/* The pieces of a run go to the two workers in turn. Senders that fill an instance share it. */
 SEC("struct_ops/piece")
 void BPF_PROG(copy_piece, struct sock_copy_piece *piece)
 {
-	__u32 w = (piece->index - 1) & (WORKERS - 1);
+	__u32 w = load(&fill) ? 0 : (piece->index - 1) & (WORKERS - 1);
 	__u64 *f;
 
 	piece_bytes += piece->len;
@@ -148,11 +187,11 @@ void BPF_PROG(copy_piece, struct sock_copy_piece *piece)
 	f[2] = (__u64)piece;
 	/* The queue does not take the piece: the program goes on with it, and ends it here. */
 	if (!bpf_sock_copy_enqueue(f, bad_queue ? 1 << 20 : load(&queues[w]))) {
-		declined++;
+		__sync_fetch_and_add(&declined, 1);
 		bpf_sock_copy_piece_run(piece);
 		return;
 	}
-	offered++;
+	__sync_fetch_and_add(&offered, 1);
 	wake(w);
 }
 

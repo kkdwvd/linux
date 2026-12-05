@@ -8,8 +8,8 @@
  * copy of each send into pieces and offers them to two queues, which two BPF threads serve.
  * The test checks what arrives, byte by byte, and who copied it: for every fan-out, for
  * pieces that the extension leaves to the sender, that a queue declines, that a thread
- * drops, that a thread ends with the destroy function and that nobody takes, and for a send
- * that faults halfway. A plain TCP connection cannot ask.
+ * drops, that a thread ends with the destroy function and that nobody takes, for a send
+ * that faults halfway, and for an instance that is full. A plain TCP connection cannot ask.
  *
  * The programs of progs/sock_copy_fail.c leave the graphs of the split copy, and the verifier
  * does not load them.
@@ -35,6 +35,10 @@
 #define TOTAL (8 << 20)
 /* As the kernel has it in net/sock_copy.h. */
 #define SOCK_COPY_MAX 7
+/* As the kernel has it in net/core/sock_copy_graph.h. */
+#define SOCK_COPY_QUEUE_CAP 16
+/* The senders that fill one instance: together their runs cut more pieces than it holds. */
+#define FILLERS 3
 
 /* Mirrors struct copy_args in progs/sock_copy.c. */
 struct copy_args {
@@ -425,6 +429,74 @@ static void test_fault(struct copy_test *t)
 	munmap(half, WRITE);
 }
 
+/*
+ * An instance of the queue holds SOCK_COPY_QUEUE_CAP pieces and declines the next one. One
+ * run cuts SOCK_COPY_MAX pieces at most, so it takes the runs of three senders to fill an
+ * instance. Each sends one write on a connection of its own, and the extension offers every
+ * piece to one instance, which no thread serves. run() keeps each sender behind its cut until
+ * all three have cut, so that none takes its pieces back before the last one offers. The
+ * instance takes as many pieces as it holds and declines the others, which their senders
+ * copy. Then the senders take back what the instance took.
+ */
+static void test_full(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 pieces[2] = { bss->pieces[0], bss->pieces[1] };
+	__u64 offered, declined;
+	struct sender s[FILLERS];
+	pthread_t thread[FILLERS];
+	int server[FILLERS], i, n = 0;
+	long taken;
+
+	for (i = 0; i < FILLERS; i++) {
+		s[i] = (struct sender){ .fd = -1, .buf = t->buf, .len = WRITE };
+		server[i] = -1;
+	}
+	for (i = 0; i < FILLERS; i++) {
+		s[i].fd = connect_to_fd(t->listen_fd, 0);
+		if (!ASSERT_GE(s[i].fd, 0, "connect"))
+			goto out;
+		server[i] = accept(t->listen_fd, NULL, NULL);
+		if (!ASSERT_GE(server[i], 0, "accept"))
+			goto out;
+	}
+
+	offered = bss->offered;
+	declined = bss->declined;
+	taken = mptcp_mib("CopyTaken");
+	bss->idle = true;
+	t->skel->data->fan = SOCK_COPY_MAX;
+	bss->fill_holding = 0;
+	bss->fill = FILLERS;
+	for (n = 0; n < FILLERS; n++)
+		if (!ASSERT_OK(pthread_create(&thread[n], NULL, send_all, &s[n]), "pthread_create"))
+			break;
+	for (i = 0; i < n; i++)
+		ASSERT_TRUE(recv_check(server[i], WRITE), "recv_check");
+	for (i = 0; i < n; i++) {
+		pthread_join(thread[i], NULL);
+		ASSERT_EQ(s[i].sent, WRITE, "sent");
+	}
+	bss->fill = 0;
+	t->skel->data->fan = -1;
+	bss->idle = false;
+
+	ASSERT_EQ(bss->fill_holding, FILLERS, "senders_held");
+	ASSERT_EQ(bss->offered - offered, SOCK_COPY_QUEUE_CAP, "instance_took_its_capacity");
+	ASSERT_EQ(bss->declined - declined, FILLERS * SOCK_COPY_MAX - SOCK_COPY_QUEUE_CAP,
+		  "declined_the_others");
+	ASSERT_EQ(mptcp_mib("CopyTaken") - taken, SOCK_COPY_QUEUE_CAP, "taken_back");
+	ASSERT_EQ(bss->pieces[0], pieces[0], "pieces_q0");
+	ASSERT_EQ(bss->pieces[1], pieces[1], "pieces_q1");
+out:
+	for (i = 0; i < FILLERS; i++) {
+		if (s[i].fd >= 0)
+			close(s[i].fd);
+		if (server[i] >= 0)
+			close(server[i]);
+	}
+}
+
 static struct bpf_link *attach(struct bpf_map *map)
 {
 	struct bpf_link *link = bpf_map__attach_struct_ops(map);
@@ -544,6 +616,8 @@ void serial_test_sock_copy(void)
 		test_take_back(&t);
 	if (test__start_subtest("fault"))
 		test_fault(&t);
+	if (test__start_subtest("full"))
+		test_full(&t);
 out:
 	if (t.buf != MAP_FAILED)
 		munmap(t.buf, TOTAL);
