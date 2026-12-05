@@ -25,6 +25,16 @@
 #include "nvme.h"
 #include "fabrics.h"
 
+/* What the driver has for BPF programs needs struct_ops, see "The struct_ops of a controller". */
+#if defined(CONFIG_BPF_JIT) && defined(CONFIG_BPF_SYSCALL)
+#define NVME_TCP_BPF
+#include <linux/bpf.h>
+#include <linux/btf.h>
+#include <linux/btf_ids.h>
+#include <linux/static_call.h>
+#include "tcp_graph.h"
+#endif
+
 struct nvme_tcp_queue;
 
 /*
@@ -214,6 +224,12 @@ static struct workqueue_struct *nvme_tcp_wq;
 static const struct blk_mq_ops nvme_tcp_mq_ops;
 static const struct blk_mq_ops nvme_tcp_admin_mq_ops;
 static int nvme_tcp_try_send(struct nvme_tcp_queue *queue);
+
+#ifdef NVME_TCP_BPF
+/* A struct_ops is entered with each request, see "The struct_ops of a controller". */
+static DEFINE_STATIC_KEY_FALSE(nvme_tcp_ext_key);
+static void nvme_tcp_ext_arrive(struct nvme_tcp_request *req);
+#endif
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 /* lockdep can detect a circular dependency of the form
@@ -3181,6 +3197,10 @@ static blk_status_t nvme_tcp_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	nvme_start_request(rq);
 
+#ifdef NVME_TCP_BPF
+	if (static_branch_unlikely(&nvme_tcp_ext_key))
+		nvme_tcp_ext_arrive(req);
+#endif
 	nvme_tcp_queue_request(req, bd->last);
 
 	return BLK_STS_OK;
@@ -3437,6 +3457,290 @@ static struct nvmf_transport_ops nvme_tcp_transport = {
 	.create_ctrl	= nvme_tcp_create_ctrl,
 };
 
+#ifdef NVME_TCP_BPF
+/*
+ * The struct_ops of a controller.
+ *
+ * A struct_ops program can decide what happens to the requests of the I/O queues of one
+ * controller. struct bpf_nvme_tcp_ops is attached to the controller, and nvme_tcp_queue_rq()
+ * enters its arrive() with each request where the request would join the list of its queue.
+ * tcp_graph.h has the computation graph of this path. It says what a program may do with a
+ * request, and the verifier holds every program to it.
+ *
+ * The program gets the request as a reference, which it has to give up. bpf_nvme_tcp_send()
+ * takes the reference. The kernel then queues the request as it would have without the
+ * program, and sends it in line where the native code does.
+ *
+ * One extension is attached at a time, to one controller. It holds the controller while it is
+ * attached. arrive() is called as the function of the program, with no trampoline in between.
+ * Bottom halves are off around the call, which makes it a read section of RCU for the
+ * attachment and for the program.
+ */
+
+/**
+ * struct bpf_nvme_tcp_ops - an extension that the requests of a controller pass
+ * @arrive: A request of an I/O queue of the controller is about to be queued. It is started,
+ *	and its command is set up. Every command of the queue comes here, not only reads and
+ *	writes. The program gives @rq up with bpf_nvme_tcp_send(). The member runs in the task
+ *	that dispatches the request, with bottom halves off, and cannot sleep.
+ * @ctrl: the instance of the controller, the N of /dev/nvmeN
+ * @flags: 0
+ */
+struct bpf_nvme_tcp_ops {
+	void (*arrive)(struct request *rq);
+	u32 ctrl;
+	u32 flags;
+};
+
+/* The attached extension. */
+struct nvme_tcp_ext {
+	const struct bpf_nvme_tcp_ops *ops;
+	struct nvme_tcp_ctrl *ctrl;	/* a reference is held */
+	const struct bpf_prog *prog;	/* arrive() */
+};
+
+static struct nvme_tcp_ext __rcu *nvme_tcp_ext;
+/* Serializes attach and detach. */
+static DEFINE_MUTEX(nvme_tcp_ext_mutex);
+
+static unsigned int nvme_tcp_ext_no_arrive(const void *ctx, const struct bpf_insn *insn)
+{
+	return 0;
+}
+
+/* arrive() of the attached extension: the function of the program. */
+DEFINE_STATIC_CALL(nvme_tcp_ext_arrive_call, nvme_tcp_ext_no_arrive);
+
+/*
+ * Enter arrive() of the attached extension with @req, if it is a request of an I/O queue of
+ * the controller of the extension. The kernel queues the request when this returns.
+ */
+static noinline void nvme_tcp_ext_arrive(struct nvme_tcp_request *req)
+{
+	struct request *rq = blk_mq_rq_from_pdu(req);
+	struct nvme_tcp_queue *queue = req->queue;
+	/* The context of a struct_ops program is the arguments of its member. */
+	u64 ctx[1] = { (unsigned long)rq };
+	struct nvme_tcp_ext *ext;
+
+	local_bh_disable();
+	ext = rcu_dereference_bh(nvme_tcp_ext);
+	/* The requests of the admin queue come through nvme_tcp_queue_rq() too. */
+	if (ext && ext->ctrl == queue->ctrl && nvme_tcp_queue_id(queue))
+		static_call(nvme_tcp_ext_arrive_call)(ctx, ext->prog->insnsi);
+	local_bh_enable();
+}
+
+static int nvme_tcp_ext_first_prog(struct bpf_prog *prog, void *data)
+{
+	*(const struct bpf_prog **)data = prog;
+	return 1;
+}
+
+/* Find the controller with @instance and take a reference on it. */
+static struct nvme_tcp_ctrl *nvme_tcp_ext_get_ctrl(u32 instance)
+{
+	struct nvme_tcp_ctrl *ctrl, *found = NULL;
+
+	mutex_lock(&nvme_tcp_ctrl_mutex);
+	list_for_each_entry(ctrl, &nvme_tcp_ctrl_list, list) {
+		/* A controller is on the list until it is freed, so its last reference may be gone. */
+		if (ctrl->ctrl.instance == instance &&
+		    nvme_ctrl_state(&ctrl->ctrl) < NVME_CTRL_DELETING &&
+		    kobject_get_unless_zero(&ctrl->ctrl.device->kobj)) {
+			found = ctrl;
+			break;
+		}
+	}
+	mutex_unlock(&nvme_tcp_ctrl_mutex);
+	return found;
+}
+
+static int bpf_nvme_tcp_ops_reg(void *kdata, struct bpf_link *link)
+{
+	struct bpf_nvme_tcp_ops *ops = kdata;
+	const struct bpf_prog *prog = NULL;
+	struct nvme_tcp_ctrl *ctrl;
+	struct nvme_tcp_ext *ext;
+	int err = 0;
+
+	bpf_struct_ops_for_each_prog(kdata, nvme_tcp_ext_first_prog, &prog);
+	if (!prog)
+		return -EINVAL;
+	ctrl = nvme_tcp_ext_get_ctrl(ops->ctrl);
+	if (!ctrl)
+		return -ENODEV;
+	ext = kzalloc(sizeof(*ext), GFP_KERNEL);
+	if (!ext) {
+		nvme_put_ctrl(&ctrl->ctrl);
+		return -ENOMEM;
+	}
+	ext->ops = ops;
+	ext->ctrl = ctrl;
+	ext->prog = prog;
+
+	mutex_lock(&nvme_tcp_ext_mutex);
+	if (rcu_access_pointer(nvme_tcp_ext)) {
+		err = -EBUSY;
+	} else {
+		static_call_update(nvme_tcp_ext_arrive_call, prog->bpf_func);
+		static_branch_inc(&nvme_tcp_ext_key);
+		rcu_assign_pointer(nvme_tcp_ext, ext);
+	}
+	mutex_unlock(&nvme_tcp_ext_mutex);
+	if (err) {
+		nvme_put_ctrl(&ctrl->ctrl);
+		kfree(ext);
+	}
+	return err;
+}
+
+/* The extension goes. No arrive() runs once it is unpublished and its readers are gone. */
+static void bpf_nvme_tcp_ops_unreg(void *kdata, struct bpf_link *link)
+{
+	struct nvme_tcp_ext *ext;
+
+	mutex_lock(&nvme_tcp_ext_mutex);
+	ext = rcu_dereference_protected(nvme_tcp_ext, lockdep_is_held(&nvme_tcp_ext_mutex));
+	if (!ext || ext->ops != kdata) {
+		mutex_unlock(&nvme_tcp_ext_mutex);
+		return;
+	}
+	RCU_INIT_POINTER(nvme_tcp_ext, NULL);
+	synchronize_rcu();
+	static_branch_dec(&nvme_tcp_ext_key);
+	static_call_update(nvme_tcp_ext_arrive_call, nvme_tcp_ext_no_arrive);
+	mutex_unlock(&nvme_tcp_ext_mutex);
+	nvme_put_ctrl(&ext->ctrl->ctrl);
+	kfree(ext);
+}
+
+static void bpf_nvme_tcp_ops__arrive(struct request *rq__ref)
+{
+}
+
+static struct bpf_nvme_tcp_ops __bpf_nvme_tcp_ops_stubs = {
+	.arrive = bpf_nvme_tcp_ops__arrive,
+};
+
+static bool bpf_nvme_tcp_ops_is_valid_access(int off, int size, enum bpf_access_type type,
+					     const struct bpf_prog *prog,
+					     struct bpf_insn_access_aux *info)
+{
+	return bpf_tracing_btf_ctx_access(off, size, type, prog, info);
+}
+
+static const struct bpf_verifier_ops bpf_nvme_tcp_verifier_ops = {
+	.get_func_proto = bpf_base_func_proto,
+	.is_valid_access = bpf_nvme_tcp_ops_is_valid_access,
+};
+
+static int bpf_nvme_tcp_ops_init(struct btf *btf)
+{
+	return 0;
+}
+
+/* arrive() runs with bottom halves off. */
+static int bpf_nvme_tcp_ops_check_member(const struct btf_type *t,
+					 const struct btf_member *member,
+					 const struct bpf_prog *prog)
+{
+	return prog->sleepable ? -EINVAL : 0;
+}
+
+static int bpf_nvme_tcp_ops_init_member(const struct btf_type *t,
+					const struct btf_member *member,
+					void *kdata, const void *udata)
+{
+	const struct bpf_nvme_tcp_ops *uops = udata;
+	struct bpf_nvme_tcp_ops *ops = kdata;
+
+	switch (__btf_member_bit_offset(t, member) / 8) {
+	case offsetof(struct bpf_nvme_tcp_ops, ctrl):
+		ops->ctrl = uops->ctrl;
+		return 1;
+	case offsetof(struct bpf_nvme_tcp_ops, flags):
+		if (uops->flags)
+			return -EINVAL;
+		return 1;
+	}
+	return 0;
+}
+
+static int bpf_nvme_tcp_ops_validate(void *kdata)
+{
+	struct bpf_nvme_tcp_ops *ops = kdata;
+
+	return ops->arrive ? 0 : -EINVAL;
+}
+
+static struct bpf_struct_ops bpf_bpf_nvme_tcp_ops = {
+	.verifier_ops = &bpf_nvme_tcp_verifier_ops,
+	.init = bpf_nvme_tcp_ops_init,
+	.check_member = bpf_nvme_tcp_ops_check_member,
+	.init_member = bpf_nvme_tcp_ops_init_member,
+	.validate = bpf_nvme_tcp_ops_validate,
+	.reg = bpf_nvme_tcp_ops_reg,
+	.unreg = bpf_nvme_tcp_ops_unreg,
+	.cfi_stubs = &__bpf_nvme_tcp_ops_stubs,
+	.name = "bpf_nvme_tcp_ops",
+	.owner = THIS_MODULE,
+};
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_nvme_tcp_send - Give a request to the kernel, which sends it
+ * @rq: the request
+ *
+ * The end of the path. The kernel queues the request as it would have without the program,
+ * when arrive() returns.
+ */
+__bpf_kfunc void bpf_nvme_tcp_send(struct request *rq)
+{
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(nvme_tcp_ext_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_nvme_tcp_send, KF_RELEASE)
+BTF_KFUNCS_END(nvme_tcp_ext_kfunc_ids)
+
+static const struct btf_kfunc_id_set nvme_tcp_ext_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_tcp_ext_kfunc_ids,
+};
+
+/*
+ * The graph comes first: no program must get a request before the verifier knows the graph.
+ * The driver works without the extension, so a failure here only says so.
+ */
+static void __init nvme_tcp_ext_init(void)
+{
+	int err;
+
+	nvme_tcp_rq_graph.owner = THIS_MODULE;
+	err = bpf_computation_graph_register(&nvme_tcp_rq_graph);
+	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &nvme_tcp_ext_kfunc_set);
+	err = err ?: register_bpf_struct_ops(&bpf_bpf_nvme_tcp_ops, bpf_nvme_tcp_ops);
+	if (err)
+		pr_warn("no struct_ops for the requests of a controller (%d)\n", err);
+}
+
+static void __exit nvme_tcp_ext_exit(void)
+{
+	bpf_computation_graph_unregister(&nvme_tcp_rq_graph);
+}
+#else
+static inline void nvme_tcp_ext_init(void)
+{
+}
+
+static inline void nvme_tcp_ext_exit(void)
+{
+}
+#endif /* NVME_TCP_BPF */
+
 static int __init nvme_tcp_init_module(void)
 {
 	unsigned int wq_flags = WQ_MEM_RECLAIM | WQ_HIGHPRI | WQ_SYSFS;
@@ -3463,6 +3767,7 @@ static int __init nvme_tcp_init_module(void)
 	for_each_possible_cpu(cpu)
 		nvme_tcp_cpu_queues[cpu] = 0;
 
+	nvme_tcp_ext_init();
 	nvmf_register_transport(&nvme_tcp_transport);
 	return 0;
 }
@@ -3479,6 +3784,7 @@ static void __exit nvme_tcp_cleanup_module(void)
 	mutex_unlock(&nvme_tcp_ctrl_mutex);
 	flush_workqueue(nvme_delete_wq);
 
+	nvme_tcp_ext_exit();
 	destroy_workqueue(nvme_tcp_wq);
 }
 
