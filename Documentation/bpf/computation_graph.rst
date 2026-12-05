@@ -706,7 +706,11 @@ The lease.
   stalled then: it takes no invocation until a program asks it for a
   continuation again, because the programs did not serve it in time and the
   next invocation would wait as long. A borrowed resource does not count for
-  the lease: its lease runs from the join of the opener.
+  the lease: its lease runs from the join of the opener. The lease covers an
+  invocation while it waits in the queue. It does not cover a continuation
+  in the hands of a program, which the keeper cannot take back. That time
+  is bounded by another rule: a program does not sleep with a continuation
+  that it took out, see 3.2.
 
 Taking back.
   The keeper takes a pending invocation back when its lease runs out, when
@@ -824,6 +828,17 @@ Reads.
   snapshot. The number and the stall are read without a lock. The age takes
   the lock of the instance, because the links at the heads of the levels
   are not safe to read without it.
+
+Waking.
+  The keeper wakes nobody. An invocation that is suspended into an instance
+  waits there until a program asks for it, and the keeper does not wake the
+  thread that would. Waking an executor is the decision of the extension:
+  its program calls ``bpf_task_wake()`` on a task that is parked in
+  ``bpf_task_park()``. Whether a wake is worth its cost depends on what the
+  executor is doing, and only the extension knows that. The end of a server
+  wakes nobody either. A stalled instance takes invocations again when a
+  program asks it, so an extension whose other threads are parked until
+  somebody wakes them wakes one of them, or starts a new thread.
 
 All functions except ``bpf_coro_instance_close()`` and
 ``bpf_coro_queue_synchronize()`` can be called from process context, from
