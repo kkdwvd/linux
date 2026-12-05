@@ -76,6 +76,7 @@ bool bpf_nvme_tcp_hold(void *frame, __u32 level) __ksym;
 struct bpf_nvme_tcp_cont *bpf_nvme_tcp_dequeue(__u32 ctrl, __u32 qid) __ksym;
 void bpf_nvme_tcp_drop(struct bpf_nvme_tcp_cont *cont) __ksym;
 int bpf_nvme_tcp_held(__u32 ctrl, __u32 qid) __ksym;
+__u64 bpf_nvme_tcp_held_age(__u32 ctrl, __u32 qid) __ksym;
 int bpf_nvme_tcp_bind(__u32 ctrl, __u32 qid, struct task_struct *task) __ksym;
 int bpf_nvme_tcp_unbind(__u32 ctrl, __u32 qid) __ksym;
 int bpf_nvme_tcp_round(__u32 ctrl, __u32 qid, __u32 budget) __ksym;
