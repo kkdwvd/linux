@@ -3078,6 +3078,10 @@ void bpf_prog_put(struct bpf_prog *prog);
 
 void bpf_prog_free_id(struct bpf_prog *prog);
 void bpf_prog_free_kthreads(struct bpf_prog_aux *aux);
+struct notifier_block;
+bool bpf_kthread_in_body(void);
+int bpf_kthread_end_notifier_register(struct notifier_block *nb);
+int bpf_kthread_end_notifier_unregister(struct notifier_block *nb);
 bool bpf_is_kthread_kfunc(u32 kfunc_id);
 int bpf_task_wake_direct(struct task_struct *task);
 void bpf_map_free_id(struct bpf_map *map);

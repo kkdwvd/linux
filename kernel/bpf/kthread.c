@@ -9,6 +9,7 @@
 #include <linux/cpuset.h>
 #include <linux/filter.h>
 #include <linux/kthread.h>
+#include <linux/notifier.h>
 #include <linux/rcupdate_trace.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
@@ -79,7 +80,17 @@ struct bpf_kthread {
 	struct bpf_kthread *waits_for;	/* the thread this one is stopping, under the lock */
 	void *callback_fn;
 	u64 arg;
+	bool in_body;			/* its callback runs; the thread alone writes and reads it */
 };
+
+/*
+ * Kernel code that relies on the body of a thread, as a queue relies on the
+ * thread that takes work out of it, has to learn when the body is over: nobody
+ * does that work from then on, and the task may stay for as long as its
+ * program lives. The chain is called in the thread, where its callback has
+ * returned. See bpf_kthread_end_notifier_register().
+ */
+static ATOMIC_NOTIFIER_HEAD(bpf_kthread_end_notifiers);
 
 /*
  * Both lists, and every object on them, are under this lock. It is a raw lock
@@ -126,7 +137,11 @@ static int bpf_kthread_fn(void *data)
 	migrate_disable();
 	/* The body is an invocation of its own, and no caller of it sets its time slice. */
 	bpf_timed_may_goto_rearm(kthread->aux);
+	kthread->in_body = true;
 	ret = callback_fn(kthread->arg, 0, 0, 0, 0);
+	kthread->in_body = false;
+	/* The body is over, however it ended. Tell whoever relied on it. */
+	atomic_notifier_call_chain(&bpf_kthread_end_notifiers, 0, current);
 	migrate_enable();
 	rcu_read_unlock_trace();
 	no_notify_signal_restore(pflags);
@@ -177,6 +192,82 @@ static struct bpf_kthread *bpf_kthread_self(void)
 		return NULL;
 	return kthread_data(current);
 }
+
+/**
+ * bpf_kthread_in_body - Whether the caller is the body of a BPF kthread
+ *
+ * For kernel code that a program calls and that relies on its caller to call
+ * again, as a queue relies on the thread that takes work out of it. Such code
+ * learns from the notifier of bpf_kthread_end_notifier_register() when the
+ * body is over.
+ *
+ * Return: true in the task context of a BPF kthread whose callback runs. False
+ * in an interrupt on top of it, before the callback is called, and once it has
+ * returned. It is false in the notifier too, so nothing comes to rely on a body
+ * that is over.
+ */
+bool bpf_kthread_in_body(void)
+{
+	struct bpf_kthread *kthread = bpf_kthread_self();
+
+	return kthread && kthread->in_body && in_task();
+}
+EXPORT_SYMBOL_GPL(bpf_kthread_in_body);
+
+/**
+ * bpf_kthread_end_notifier_register - Learn when the body of a BPF kthread ends
+ * @nb: the notifier
+ *
+ * The notifier is called in every BPF kthread whose callback has returned: on
+ * its own, after a stop, or unwound by an exception or a cancellation. The body
+ * is over then, and the task may stay long after that, until bpf_kthread_stop()
+ * collects it, so the exit of the task is the wrong moment for whoever waits
+ * for the body's work. The data of the call is the task of the thread, which is
+ * current. A thread that was stopped before it was started has no body, and no
+ * call is made for it.
+ *
+ * The notifier runs in the task context of the thread, with migration disabled,
+ * in a read section of RCU and in the Tasks Trace read section of the body. It
+ * does not sleep. It may take spinlocks, queue work and wake tasks. It may run
+ * in several threads at once. It does not unregister itself, because
+ * bpf_kthread_end_notifier_unregister() waits for it. It returns NOTIFY_DONE:
+ * a notifier that stops the chain hides the end of the body from the notifiers
+ * behind it. The task is safe to use until the notifier returns. Whoever needs
+ * it for longer takes a reference.
+ *
+ * A module unregisters the notifier before its code goes, see
+ * bpf_kthread_end_notifier_unregister().
+ *
+ * Return: 0, or -EEXIST if @nb is registered already.
+ */
+int bpf_kthread_end_notifier_register(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_register(&bpf_kthread_end_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(bpf_kthread_end_notifier_register);
+
+/**
+ * bpf_kthread_end_notifier_unregister - Stop learning when bodies end
+ * @nb: the notifier
+ *
+ * Takes @nb off the chain, and waits for a grace period of RCU. Every call of
+ * the notifier is in a read section of RCU. So when this returns, no call of
+ * @nb is running in any thread, and none starts. A module calls it in its exit
+ * function, and its code may go behind it.
+ *
+ * The call does not wait for the bodies. A thread whose body runs on ends
+ * later without a call of @nb, so the caller undoes by itself what relied on
+ * such a thread.
+ *
+ * Process context, and the call sleeps. Not from the notifier.
+ *
+ * Return: 0, or -ENOENT if @nb is not registered.
+ */
+int bpf_kthread_end_notifier_unregister(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&bpf_kthread_end_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(bpf_kthread_end_notifier_unregister);
 
 /*
  * Whether a stop of @kthread would wait, through the chain of threads each of
