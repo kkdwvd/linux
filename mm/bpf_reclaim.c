@@ -625,25 +625,25 @@ enum reclaim_ext_verdict reclaim_ext_ready(struct reclaim_ext_call *call, struct
 
 /*
  * Give a folio that was with the executors back to its scan. The caller has the folio: an
- * executor that ends or drops it, or the keeper. The scanning task may give the slot to
- * another folio and return as soon as it sees @back, so nothing here touches the slot or
- * the call after that. The task itself is freed after a grace period of RCU.
+ * executor that ends or drops it, or the keeper.
+ *
+ * The scanning task is woken only if it sleeps. It names itself in the slot before it looks
+ * at @back for the last time, see reclaim_ext_join(). So it sees @back, or it is seen here.
+ * A task that works on its list, takes folios back or spins is not there, and this is a
+ * store and a load in the slot. The wake-up is in a read section of RCU, which keeps the
+ * task for it: the task may leave the join, return and exit once it sees @back.
+ *
+ * The scanning task may also give the slot to another folio as soon as it sees @back, so
+ * nothing here touches the state or the call after that, and the waiter that this finds may
+ * be the task of that folio, which looks at its folios again. The slots themselves stay
+ * until the detach, and the close of the queue waits for the callers of this function, see
+ * bpf_coro_queue_synchronize().
  */
 static void reclaim_ext_give_back(struct reclaim_ext_slot *slot)
 {
-	struct task_struct *owner;
-
-	rcu_read_lock();
-	owner = slot->st.call->owner;
-	smp_store_release(&slot->back, true);
-	/*
-	 * The scanning task sets its state before it looks at @back for the last time, see
-	 * reclaim_ext_join(). So it sees @back, or its state is seen here. Mostly it runs.
-	 */
-	smp_mb();
-	if (READ_ONCE(owner->__state) != TASK_RUNNING)
-		wake_up_process(owner);
-	rcu_read_unlock();
+	smp_store_mb(slot->back, true);
+	if (rcuwait_active(&slot->wait))
+		rcuwait_wake_up(&slot->wait);
 }
 
 /*
@@ -724,7 +724,8 @@ static struct reclaim_ext_slot **reclaim_ext_join_find(struct reclaim_ext_call *
  * that an executor dropped or that the keeper gave back. No code has ended such a folio, so
  * the destroy function of its frame runs here first, see reclaim_ext_destroy(). If neither
  * is there, executors have every folio that is left in their hands. The task waits for one
- * of them, for RECLAIM_EXT_JOIN_SPIN_NS without a sleep and then asleep.
+ * of them, for RECLAIM_EXT_JOIN_SPIN_NS without a sleep and then asleep. Only a task that
+ * sleeps is woken, see reclaim_ext_give_back().
  *
  * Returns the folio, locked or as its end left it.
  */
@@ -744,12 +745,20 @@ struct folio *reclaim_ext_join(struct reclaim_ext_call *call, enum reclaim_ext_v
 			pp = reclaim_ext_join_find(call, false);
 			continue;
 		}
-		/* Before the look at @back, so that the wake-up of a folio that comes is not lost. */
+		/*
+		 * The task names itself in the folios that it waits for before it looks at
+		 * @back, so that the wake-up of a folio that comes is not lost. Its name is
+		 * gone before a slot leaves the call.
+		 */
+		for (slot = call->queued; slot; slot = slot->next)
+			prepare_to_rcuwait(&slot->wait);
 		set_current_state(TASK_UNINTERRUPTIBLE);
 		pp = reclaim_ext_join_find(call, false);
 		if (!pp)
 			schedule();
 		__set_current_state(TASK_RUNNING);
+		for (slot = call->queued; slot; slot = slot->next)
+			rcu_assign_pointer(slot->wait.task, NULL);
 	}
 	slot = *pp;
 	*pp = slot->next;
@@ -1710,7 +1719,12 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 	for_each_possible_cpu(cpu)
 		memset(per_cpu_ptr(&reclaim_ext_stats, cpu), 0, sizeof(struct reclaim_ext_stats));
 	bpf_struct_ops_for_each_prog(kdata, reclaim_ext_first_prog, &reclaim_ext_prog);
-	/* A program that takes frames has its slots, allocated here in the attaching task. */
+	/*
+	 * A program that takes frames has its slots, allocated here in the attaching task.
+	 * The reserve zeroes them. So nobody waits for a folio in a slot that is free, and an
+	 * enqueue has nothing to set for it: a scanning task names itself in its slots only
+	 * while it sleeps at its join, see reclaim_ext_join().
+	 */
 	if (reclaim_ext_prog->aux->coro_classes & BIT(0)) {
 		reclaim_ext_slots = bpf_coro_reserve_new(RECLAIM_EXT_NR_SLOTS, RECLAIM_EXT_SLOT);
 		if (!reclaim_ext_slots) {

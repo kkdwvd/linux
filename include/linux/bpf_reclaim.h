@@ -9,6 +9,7 @@
 #include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/jump_label.h>
+#include <linux/rcuwait.h>
 #include <linux/types.h>
 
 struct folio;
@@ -271,6 +272,9 @@ struct reclaim_ext_state {
  *	next one that its scan waits for at its join
  * @frame: the header of the frame and the frame, see bpf_coro_frame_alloc_folio()
  * @link: the place of the folio in the queue "exec"
+ * @wait: the scanning task, while it sleeps at its join or is about to. Whoever gives the
+ *	folio back wakes the task that it finds here, see reclaim_ext_give_back(). Nobody
+ *	is here while the slot is free.
  * @back: the executors have given the folio back to its scan. The scan reads it.
  *
  * The slots are a reserve that the attach allocates, because reclaim cannot allocate.
@@ -282,6 +286,7 @@ struct reclaim_ext_slot {
 	struct reclaim_ext_slot *next;
 	u64 frame[(BPF_CORO_FRAME_HDR + BPF_RECLAIM_FRAME_ROOM) / sizeof(u64)];
 	struct bpf_coro_link link;
+	struct rcuwait wait;
 	bool back;
 };
 
@@ -303,7 +308,6 @@ struct reclaim_ext_slot {
  * @queued_tail: where the next one goes
  * @enqueued: bpf_reclaim_enqueue() gave the folio that is in the code of the extension to an
  *	executor. The scanning task does not look at the folio again before its join.
- * @owner: the scanning task, which executors wake when they give a folio back
  * @round: this is the round of an executor, see bpf_reclaim_round_begin(). Only @ctx is
  *	used.
  *
@@ -324,7 +328,6 @@ struct reclaim_ext_call {
 	struct bpf_reclaim_scan *scan;
 	struct reclaim_ext_slot *queued;
 	struct reclaim_ext_slot **queued_tail;
-	struct task_struct *owner;
 };
 
 /* mm/vmscan.c asks RECLAIM_EXT before it names any of this. */

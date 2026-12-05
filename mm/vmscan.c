@@ -1563,7 +1563,6 @@ reclaim_ext_enter(struct reclaim_ext_call *call, struct folio *folio,
 		call->queued_tail = &call->queued;
 		call->enqueued = false;
 		call->round = false;
-		call->owner = current;
 	}
 	return reclaim_ext_folio(call, folio, unmapped);
 }
