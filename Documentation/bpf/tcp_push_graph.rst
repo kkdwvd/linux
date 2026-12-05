@@ -19,9 +19,11 @@ write queue, the socket lock and the push itself stay the kernel's.
 program may do at each node.
 
 A program gets the path as the struct_ops ``bpf_tcp_tx_ops``. One extension is
-attached at a time. Its kfuncs are for a loader with ``CAP_NET_ADMIN`` in the
-initial user namespace: the extension gets the pushes of every socket in
-scope, whoever owns the socket.
+attached at a time. The graph states ``CAP_NET_ADMIN``: the extension gets the
+pushes of every socket in scope, whoever owns the socket. So the verifier
+refuses the load of the entry, and of a program that calls a kfunc of the path
+or is bound to one that does, for a loader without the capability in the
+initial user namespace.
 
 1. The invocation
 =================

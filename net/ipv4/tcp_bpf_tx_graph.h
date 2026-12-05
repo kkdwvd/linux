@@ -124,6 +124,8 @@ static const struct bpf_compute_entry tcp_tx_entries[] = {
 static struct bpf_computation_graph tcp_tx_graph = {
 	.name = "tcp_tx",
 	.obj = "sock",
+	/* The extension gets the pushes of every socket with a label, whoever owns the socket. */
+	.capability = CAP_NET_ADMIN,
 	.held = BIT(TX_UNSENT),
 	BPF_COMPUTE_NODES(tcp_tx_nodes),
 	BPF_COMPUTE_RESOURCES(tcp_tx_res),
