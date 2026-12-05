@@ -555,3 +555,13 @@ int graph_lists(void *ctx)
 {
 	return bpf_testmod_graph_lists(list_how);
 }
+
+/* The graph that graph_spawns() asks the module to register, an enum bpf_testmod_graph_spawn. */
+__u32 spawn_how;
+
+/* Returns what the registration of that graph returned, and 1 if it registered. */
+SEC("syscall")
+int graph_spawns(void *ctx)
+{
+	return bpf_testmod_graph_spawns(spawn_how);
+}

@@ -811,6 +811,144 @@ __bpf_kfunc int bpf_testmod_graph_lists(u32 how)
 	return 1;
 }
 
+/*
+ * The graphs of bpf_testmod_graph_spawns(). The path "testmod_lot" cuts a lot into kids: it
+ * opens the path "testmod_kid" and lends it the resource "lot". No program takes part in
+ * these paths, and they are registered only while the kfunc runs.
+ */
+enum {
+	LOT_NEW,
+	LOT_CUT,	/* the kids are open */
+	LOT_SOLD,	/* the kids have ended */
+};
+
+enum {
+	LOT_LOT,
+};
+
+static const char *const bpf_testmod_kid_nodes[] = { "open" };
+
+static const struct bpf_compute_resource bpf_testmod_kid_res[] = {
+	[LOT_LOT] = BPF_COMPUTE_RESOURCE("lot", BPF_COMPUTE_KEEP_INF, .borrowed = true),
+};
+
+static const char *const bpf_testmod_lot_nodes[] = {
+	[LOT_NEW] = "new",
+	[LOT_CUT] = "cut",
+	[LOT_SOLD] = "sold",
+};
+
+static const struct bpf_compute_resource bpf_testmod_lot_res[] = {
+	[LOT_LOT] = BPF_COMPUTE_RESOURCE("lot", BPF_COMPUTE_KEEP_INF),
+};
+
+/* The edges that only the module runs. They come first. */
+#define LOT_KERNEL_EDGES	3
+
+static const struct bpf_compute_edge bpf_testmod_lot_edges[] = {
+	/* The module cuts a lot, waits for its kids, and takes the lot back. */
+	BPF_COMPUTE_OP(NULL, LOT_NEW, LOT_CUT, .acq = BIT(LOT_LOT)),
+	BPF_COMPUTE_OP(NULL, LOT_CUT, LOT_SOLD, .rel = BIT(LOT_LOT)),
+	BPF_COMPUTE_OP(NULL, LOT_SOLD, LOT_NEW),
+	/* A program cuts a lot too, and ends it. The end is a join. */
+	BPF_COMPUTE_OP("bpf_testmod_lot_cut", LOT_NEW, LOT_CUT, .acq = BIT(LOT_LOT)),
+	BPF_COMPUTE_END("bpf_testmod_lot_sell", LOT_CUT),
+};
+
+/* The kfuncs of the edges of a lot. No test calls them, and the module opens no kid. */
+__bpf_kfunc void bpf_testmod_lot_cut(struct bpf_testmod_job *lot)
+{
+}
+
+__bpf_kfunc void bpf_testmod_lot_sell(struct bpf_testmod_job *lot)
+{
+}
+
+#define LOT_KIDS		.borrows = BIT(LOT_LOT)
+#define LOT_BY_KFUNC		BPF_COMPUTE_SPAWN("testmod_kid", "bpf_testmod_lot_cut", LOT_KIDS)
+#define LOT_BY_KERNEL		BPF_COMPUTE_KERNEL_SPAWN("testmod_kid", LOT_NEW, LOT_CUT, LOT_KIDS)
+
+/* The spawns of each graph of bpf_testmod_graph_spawns(), and if another path has the kids. */
+static const struct {
+	struct bpf_compute_spawn spawns[2];
+	u8 nr_spawns;
+	bool other;
+} bpf_testmod_spawns[] = {
+	[BPF_TESTMOD_SPAWN_KFUNC] = { { LOT_BY_KFUNC }, 1 },
+	[BPF_TESTMOD_SPAWN_KERNEL] = { { LOT_BY_KERNEL }, 1 },
+	[BPF_TESTMOD_SPAWN_JOIN] = {
+		{ BPF_COMPUTE_KERNEL_SPAWN("testmod_kid", LOT_CUT, LOT_SOLD, LOT_KIDS) }, 1,
+	},
+	[BPF_TESTMOD_SPAWN_NONE] = { { { .child = "testmod_kid", LOT_KIDS } }, 1 },
+	[BPF_TESTMOD_SPAWN_MISSING] = {
+		{ BPF_COMPUTE_SPAWN("testmod_kid", "bpf_testmod_lot_weigh", LOT_KIDS) }, 1,
+	},
+	[BPF_TESTMOD_SPAWN_END] = {
+		{ BPF_COMPUTE_SPAWN("testmod_kid", "bpf_testmod_lot_sell", LOT_KIDS) }, 1,
+	},
+	[BPF_TESTMOD_SPAWN_UNHELD] = {
+		{ BPF_COMPUTE_KERNEL_SPAWN("testmod_kid", LOT_SOLD, LOT_NEW, LOT_KIDS) }, 1,
+	},
+	[BPF_TESTMOD_SPAWN_OPEN] = {
+		{ BPF_COMPUTE_SPAWN("testmod_job", "bpf_testmod_lot_cut") }, 1,
+	},
+	[BPF_TESTMOD_SPAWN_TWICE] = { { LOT_BY_KFUNC, LOT_BY_KERNEL }, 2 },
+	[BPF_TESTMOD_SPAWN_OTHER] = { { LOT_BY_KFUNC }, 1, true },
+};
+
+/*
+ * Register the path "testmod_kid" and then a graph of lots whose spawns are as @how says, an
+ * enum bpf_testmod_graph_spawn. Returns what the registration of the lots returns, with the
+ * warning in the log, and 1 if they registered. -ECHILD if a graph that the case needs
+ * first did not register. Every graph is removed again.
+ */
+__bpf_kfunc int bpf_testmod_graph_spawns(u32 how)
+{
+	struct bpf_computation_graph kid = {
+		.name = "testmod_kid",
+		.owner = THIS_MODULE,
+		.obj = "bpf_testmod_job",
+		BPF_COMPUTE_NODES(bpf_testmod_kid_nodes),
+		BPF_COMPUTE_RESOURCES(bpf_testmod_kid_res),
+		.held = BIT(LOT_LOT),
+	};
+	struct bpf_computation_graph lot = {
+		.name = "testmod_lot",
+		.owner = THIS_MODULE,
+		.obj = "bpf_testmod_job",
+		BPF_COMPUTE_NODES(bpf_testmod_lot_nodes),
+		BPF_COMPUTE_RESOURCES(bpf_testmod_lot_res),
+		BPF_COMPUTE_EDGES(bpf_testmod_lot_edges),
+	};
+	/* Another path that only the module runs, and that has the kids already. */
+	struct bpf_computation_graph other = lot;
+	int ret = -ECHILD;
+
+	if (how >= ARRAY_SIZE(bpf_testmod_spawns))
+		return -ERANGE;
+	lot.spawns = bpf_testmod_spawns[how].spawns;
+	lot.nr_spawns = bpf_testmod_spawns[how].nr_spawns;
+	other.name = "testmod_other";
+	other.nr_edges = LOT_KERNEL_EDGES;
+	other.spawns = bpf_testmod_spawns[BPF_TESTMOD_SPAWN_KERNEL].spawns;
+	other.nr_spawns = 1;
+
+	if (bpf_computation_graph_register(&kid))
+		return ret;
+	if (bpf_testmod_spawns[how].other && bpf_computation_graph_register(&other))
+		goto out;
+	ret = bpf_computation_graph_register(&lot);
+	if (!ret) {
+		bpf_computation_graph_unregister(&lot);
+		ret = 1;
+	}
+	/* This does nothing for a graph that is not registered. */
+	bpf_computation_graph_unregister(&other);
+out:
+	bpf_computation_graph_unregister(&kid);
+	return ret;
+}
+
 __bpf_kfunc_end_defs();
 
 static int bpf_testmod_job_ops__start(struct bpf_testmod_job *job__ref)

@@ -283,6 +283,33 @@ enum bpf_testmod_graph_list {
 	BPF_TESTMOD_LIST_MISSING,
 };
 
+/*
+ * The graphs that bpf_testmod_graph_spawns() tries to register. Each is a path of lots that
+ * names in its own way what opens its children, the kids. The first three register.
+ */
+enum bpf_testmod_graph_spawn {
+	/* the kfunc of the operation that acquires what the kids borrow */
+	BPF_TESTMOD_SPAWN_KFUNC,
+	/* the nodes of such an operation that only the module runs */
+	BPF_TESTMOD_SPAWN_KERNEL,
+	/* the nodes of the operation that releases what the kids borrow: it is their join too */
+	BPF_TESTMOD_SPAWN_JOIN,
+	/* nothing */
+	BPF_TESTMOD_SPAWN_NONE,
+	/* a kfunc that is no edge of the graph */
+	BPF_TESTMOD_SPAWN_MISSING,
+	/* the kfunc of an end */
+	BPF_TESTMOD_SPAWN_END,
+	/* an operation of the module at which a lot does not hold what the kids borrow */
+	BPF_TESTMOD_SPAWN_UNHELD,
+	/* the path "testmod_job" as the children: a program opens a job with a kfunc */
+	BPF_TESTMOD_SPAWN_OPEN,
+	/* the kids twice, by two operations */
+	BPF_TESTMOD_SPAWN_TWICE,
+	/* the kids, which another path opens already */
+	BPF_TESTMOD_SPAWN_OTHER,
+};
+
 struct bpf_testmod_job_ops {
 	/* The kernel starts a job. The member owns it: it ends it, or suspends it. */
 	int (*start)(struct bpf_testmod_job *job);
