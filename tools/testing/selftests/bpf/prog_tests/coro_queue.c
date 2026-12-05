@@ -21,6 +21,7 @@ enum {
 	WAY_BATCH_HOSTED,
 	WAY_DESK,
 	WAY_DESK_HOSTED,
+	WAY_BATCH_STAYS,
 };
 
 enum {
@@ -65,6 +66,7 @@ enum {
 #define ABANDONED	BPF_TESTMOD_ITEM_ABANDONED
 #define COMPLETED	BPF_TESTMOD_ITEM_COMPLETED
 #define HANDED_BACK	BPF_TESTMOD_ITEM_HANDED_BACK
+#define HELD		BPF_TESTMOD_ITEM_HELD
 
 static int run(struct bpf_program *prog)
 {
@@ -1523,6 +1525,91 @@ static int many_close(struct coro_queue *skel, __u32 nr, __u32 how, __u64 *ns)
 	return asked;
 }
 
+/*
+ * Put the item @id into the batch of @key from its own continuation. start() puts it there
+ * with a frame in the item, a program takes it out and calls it, and it goes in again where
+ * it is. It waits at the node that the destroy function of its frame was verified for.
+ */
+static bool stay(struct coro_queue *skel, __u32 id, __u32 key)
+{
+	return ASSERT_OK(run_item(skel, WAY_BATCH_STAYS, id), "run_item stays") &&
+	       ASSERT_EQ(take(skel, skel->progs.take_batch, key), 0, "take_batch stays") &&
+	       ASSERT_EQ(waiting(skel, BATCH, key), 1, "waiting stays");
+}
+
+/*
+ * The keeper holds the program of a frame in a host until the callback of the queue has
+ * returned, so the callback can run the destroy function of the frame. The module does for
+ * an item that stays in its batch, and the item ends as its destroy function ends it, not by
+ * the drop path of the batch. The module also says whether the keeper held the program in
+ * the callback. Here the lease of the item runs out.
+ */
+static void test_stay_lease(struct coro_queue *skel)
+{
+	__u64 stays = skel->bss->destroyed_stays, hosted = skel->bss->destroyed_hosted;
+	__u64 start = now_ms();
+
+	if (!stay(skel, 0, 0))
+		return;
+	ASSERT_EQ(wait_result(skel, 0), ABANDONED | BPF_TESTMOD_ITEM_LEASE | HELD, "result");
+	ASSERT_GE(now_ms() - start, ITEM_LOAN_MS - 1, "not before the lease ran out");
+	ASSERT_EQ(skel->bss->destroyed_stays, stays + 1, "destroyed_stays");
+	ASSERT_EQ(skel->bss->destroyed_hosted, hosted, "destroyed_hosted");
+	/* A program asks the batch for an item, and the stall is over. */
+	ASSERT_EQ(take(skel, skel->progs.take_batch, 0), 1, "take_batch empty");
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
+/* The same where the thread that serves the batch ends. */
+static void test_stay_server(struct coro_queue *skel)
+{
+	__u64 stays = skel->bss->destroyed_stays, start;
+
+	if (!start_server(skel, 0, 0))
+		return;
+	/* The thread takes the item out and calls it, and the item goes into the batch again. */
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH_STAYS, 0), "run_item stays") ||
+	    !ASSERT_TRUE(server_asks(skel, 0), "server_asks stays") ||
+	    !ASSERT_EQ(waiting(skel, BATCH, 0), 1, "waiting stays"))
+		goto out;
+	start = now_ms();
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(wait_result(skel, 0), ABANDONED | BPF_TESTMOD_ITEM_SERVER | HELD, "result");
+	ASSERT_LT(now_ms() - start, ITEM_LOAN_MS, "before the lease ran out");
+	ASSERT_EQ(skel->bss->destroyed_stays, stays + 1, "destroyed_stays");
+out:
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	/* A program asks the batch for an item, and the stall is over. */
+	take(skel, skel->progs.take_batch, 0);
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
+/*
+ * The same where the batch is closed. The keeper holds no program for a handle that a program
+ * drops, so the module runs no destroy function for such an item: it ends by the drop path.
+ */
+static void test_stay_close(struct coro_queue *skel)
+{
+	__u64 stays = skel->bss->destroyed_stays;
+
+	if (!stay(skel, 0, 0))
+		return;
+	close_queues(skel);
+	ASSERT_EQ(item_result(skel, 0), ABANDONED | BPF_TESTMOD_ITEM_CLOSE | HELD, "result");
+	ASSERT_EQ(skel->bss->destroyed_stays, stays + 1, "destroyed_stays");
+	run(skel->progs.open_queues);
+
+	if (!stay(skel, 1, 0))
+		return;
+	skel->bss->drop_it = true;
+	ASSERT_EQ(take(skel, skel->progs.take_batch, 0), 0, "take_batch drops");
+	skel->bss->drop_it = false;
+	ASSERT_EQ(wait_result(skel, 1), HANDED_BACK | BPF_TESTMOD_ITEM_DROP, "result dropped");
+	ASSERT_EQ(skel->bss->destroyed_stays, stays + 1, "destroyed_stays dropped");
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
 #define MANY		BPF_TESTMOD_ITEM_MANY
 #define MANY_EACH	BPF_TESTMOD_ITEM_MANY_EACH
 #define MANY_LATER	BPF_TESTMOD_ITEM_MANY_LATER
@@ -1672,6 +1759,12 @@ void test_coro_queue(void)
 		test_back(skel);
 	if (test__start_subtest("reads"))
 		test_reads(skel);
+	if (test__start_subtest("stay_lease"))
+		test_stay_lease(skel);
+	if (test__start_subtest("stay_server"))
+		test_stay_server(skel);
+	if (test__start_subtest("stay_close"))
+		test_stay_close(skel);
 	if (test__start_subtest("detach"))
 		test_detach(skel, &link);
 	/*

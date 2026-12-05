@@ -332,6 +332,10 @@ struct bpf_testmod_item {
 	u32 id;
 	/* BPF_TESTMOD_ITEM_* bits: what the item went through */
 	u32 steps;
+	/* It waits where the destroy function of its frame runs, see bpf_testmod_item_batch_stay(). */
+	bool stays;
+	/* The references that the program of its frame had before the item went in to stay. */
+	s64 refs;
 };
 
 /* The ids of items. The first half has key 0, the second half has key 1. */
@@ -352,6 +356,8 @@ struct bpf_testmod_item {
 #define BPF_TESTMOD_ITEM_SERVER		BPF_TESTMOD_ITEM_CAUSE(4)
 /* One for each request that became part of this item while it waited in a batch. */
 #define BPF_TESTMOD_ITEM_FOLD		0x100000
+/* The keeper held the program of the frame in the callback of the queue. */
+#define BPF_TESTMOD_ITEM_HELD		0x200000
 
 /* The instances that bpf_testmod_item_many_close() closes, and how it does. */
 #define BPF_TESTMOD_ITEM_MANY		256

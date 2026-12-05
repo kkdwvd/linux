@@ -105,6 +105,13 @@ static const struct bpf_compute_edge bpf_testmod_item_edges[] = {
 	BPF_COMPUTE_ENQ("bpf_testmod_item_batch", ITEM_BATCHED, ITEM_BATCHED, ITEM_Q_BATCH),
 	BPF_COMPUTE_ENQ("bpf_testmod_item_batch_hosted", ITEM_SHELVED, ITEM_BATCHED, ITEM_Q_BATCH,
 			.acq = BIT(ITEM_LOAN)),
+	/*
+	 * A continuation suspends its item into its batch again with the frame in the item. The
+	 * item stays at its node, so the destroy function of the frame is verified for where the
+	 * item waits, and the module runs it for an item that the keeper takes back.
+	 */
+	BPF_COMPUTE_ENQ("bpf_testmod_item_batch_stay", ITEM_BATCHED, ITEM_BATCHED, ITEM_Q_BATCH,
+			.flags = BPF_COMPUTE_E_DECLINES),
 	BPF_COMPUTE_END("bpf_testmod_item_done", ITEM_SHELVED, .ctx = BPF_COMPUTE_CTX_TASK),
 	BPF_COMPUTE_END("bpf_testmod_item_done", ITEM_BATCHED, .ctx = BPF_COMPUTE_CTX_TASK),
 	BPF_COMPUTE_END("bpf_testmod_item_done", ITEM_AT_DESK, .ctx = BPF_COMPUTE_CTX_TASK),

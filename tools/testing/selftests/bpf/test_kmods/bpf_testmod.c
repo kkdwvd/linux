@@ -2337,6 +2337,7 @@ BTF_ID_FLAGS(func, bpf_testmod_item_batch_next,
 	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_testmod_item_batch_drop, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_testmod_item_batch_bind)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_stay, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_testmod_item_desk, KF_CORO_ENQ)
 BTF_ID_FLAGS(func, bpf_testmod_item_desk_hosted, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_testmod_item_desk_next,
