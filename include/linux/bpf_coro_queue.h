@@ -152,7 +152,8 @@ struct bpf_coro_queue {
  *	the invocation from the program may still run when the instance has stopped counting
  *	it, and the next shut asks for the wait for it.
  * @server: the BPF kthread that serves the instance: the one whose body found it empty
- *	last, see bpf_coro_queue_dequeue(). NULL if none did since the last close. If that
+ *	last, see bpf_coro_queue_dequeue(), or that a bind of the path named, see
+ *	bpf_coro_instance_serve(). NULL if there was none since the last close. If that
  *	thread has ended, what the keeper keeps of it, with the low bit set, see
  *	kernel/bpf/coro_queue.c. The pointer is compared with current, and never followed as a
  *	task.
@@ -187,6 +188,7 @@ int bpf_coro_queue_init(struct bpf_coro_queue *q);
 void bpf_coro_instance_init(struct bpf_coro_instance *inst, struct bpf_coro_queue *q);
 void bpf_coro_instance_open(struct bpf_coro_instance *inst);
 bool bpf_coro_instance_shut(struct bpf_coro_instance *inst);
+int bpf_coro_instance_serve(struct bpf_coro_instance *inst);
 void bpf_coro_instance_close(struct bpf_coro_instance *inst);
 void bpf_coro_queue_synchronize(const struct bpf_coro_queue *q);
 
