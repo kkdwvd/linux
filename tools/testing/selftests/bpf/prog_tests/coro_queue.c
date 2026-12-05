@@ -77,15 +77,6 @@ static int run(struct bpf_program *prog)
 	return opts.retval;
 }
 
-/* Load @prog bound to @owner, whose coroutine frames it calls. */
-static int load_bound(struct bpf_program *prog, struct bpf_program *owner)
-{
-	int err;
-
-	err = bpf_program__set_coro_prog_fd(prog, bpf_program__fd(owner));
-	return err ?: bpf_program__load(prog);
-}
-
 /* Start an item with @id on @way. Returns what the member start() returned. */
 static int run_item(struct coro_queue *skel, __u32 way, __u32 id)
 {
@@ -1122,33 +1113,16 @@ out:
 
 void test_coro_queue(void)
 {
-	static const char * const bound_names[] = {
-		"take_shelf", "take_batch", "take_desk", "destroy_next", "close_with_handle",
-		"close_with_batch_handle", "close_with_desk_handle", "start_server",
-		"take_batch_aged",
-	};
-	struct bpf_program *bound[ARRAY_SIZE(bound_names)];
 	struct bpf_link *link = NULL, *back = NULL;
 	struct coro_queue *skel;
-	int i;
 
-	skel = coro_queue__open();
-	if (!ASSERT_OK_PTR(skel, "open"))
+	/*
+	 * The programs that call the frames of start() name the member in their source:
+	 * libbpf loads the member first and binds them.
+	 */
+	skel = coro_queue__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
 		return;
-	/* The programs that call the frames of start() are bound to it, and loaded after it. */
-	for (i = 0; i < ARRAY_SIZE(bound); i++) {
-		bound[i] = bpf_object__find_program_by_name(skel->obj, bound_names[i]);
-		if (!ASSERT_OK_PTR(bound[i], bound_names[i]) ||
-		    !ASSERT_OK(bpf_program__set_load_strategy(bound[i],
-							      BPF_PROG_LOAD_STRATEGY_MANUAL),
-			       "set_load_strategy"))
-			goto out;
-	}
-	if (!ASSERT_OK(coro_queue__load(skel), "load"))
-		goto out;
-	for (i = 0; i < ARRAY_SIZE(bound); i++)
-		if (!ASSERT_OK(load_bound(bound[i], skel->progs.item_start), bound_names[i]))
-			goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.item_ops);
 	if (!ASSERT_OK_PTR(link, "attach"))
 		goto out;
