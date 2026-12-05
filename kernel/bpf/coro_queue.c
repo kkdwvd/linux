@@ -661,6 +661,11 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue);
  * bpf_coro_queue_fold(). -ESHUTDOWN: it is closed. -ETIMEDOUT: it is stalled. -EINVAL: the
  * level is out of range. -ENOENT: the program is going away.
  *
+ * An invocation that waits is in @inst when the call returns, in order with every dequeue of
+ * @inst. So a program that reads a word behind the kfunc sees what an executor stored before
+ * the dequeue that did not find the invocation. The kfunc ends with no memory barrier for
+ * that, see bpf_coro_instance_look().
+ *
  * Any context in which a raw spinlock can be taken.
  */
 int bpf_coro_queue_enqueue_hosted(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
@@ -786,6 +791,10 @@ late_initcall(coro_queue_server_init);
  * instance is stalled. A subsystem writes nothing for this. A task that is not a BPF kthread
  * is never the server, and does not change it: the lease covers the invocations that such a
  * task leaves behind.
+ *
+ * The call looks under the lock of @inst, in order with every enqueue. An executor that
+ * stores that it stops looking and then calls this once more either gets the invocation of
+ * an enqueue, or the caller of that enqueue sees the store, see bpf_coro_instance_look().
  *
  * Any context in which a raw spinlock can be taken.
  */
@@ -1059,6 +1068,38 @@ u64 bpf_coro_instance_age(struct bpf_coro_instance *inst)
 	return max_t(s64, ktime_get_ns() + q->lease_ns - due, 1);
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_age);
+
+/**
+ * bpf_coro_instance_look - count the invocations that wait, in order with the enqueues
+ * @inst: the instance
+ *
+ * For code that a waker must not miss and that takes no continuation out, like kernel code
+ * that binds a thread to an object: it stores what the waker reads, and then it looks here.
+ *
+ * Returns the number of invocations that wait in @inst, read under the lock of the instance.
+ * An enqueue puts its invocation there under that lock. So of an enqueue and a look one is
+ * first. Either the look counts the invocation, or what the caller of the look stored before
+ * it is there for the caller of the enqueue when the enqueue has returned. Neither side needs
+ * a memory barrier for that, on any architecture. bpf_coro_queue_dequeue() looks in the same
+ * order, see "The order of an enqueue and a look" in
+ * Documentation/bpf/computation_graph.rst.
+ *
+ * bpf_coro_instance_pending() takes no lock and is in no such order. Code that pairs it with
+ * a waker needs a full barrier on both sides: behind its store, and behind the enqueue.
+ *
+ * Any context in which a raw spinlock can be taken.
+ */
+u32 bpf_coro_instance_look(struct bpf_coro_instance *inst)
+{
+	unsigned long flags;
+	u32 nr;
+
+	raw_spin_lock_irqsave(&inst->lock, flags);
+	nr = inst->nr;
+	raw_spin_unlock_irqrestore(&inst->lock, flags);
+	return nr;
+}
+EXPORT_SYMBOL_GPL(bpf_coro_instance_look);
 
 /**
  * bpf_coro_queue_fold - make a request part of the pending invocation of its object

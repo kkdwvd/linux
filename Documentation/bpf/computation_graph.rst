@@ -1015,6 +1015,28 @@ Waking.
   program asks it, so an extension whose other threads are parked until
   somebody wakes them wakes one of them, or starts a new thread.
 
+The order of an enqueue and a look.
+  An extension that wakes its executors needs one order from the keeper. An
+  executor that stops looking stores that in a word of the extension, and
+  then asks the instance once more. A program that suspends an invocation
+  reads the word behind the enqueue kfunc, and wakes the executor if the
+  word says that it stopped. One of the two has to see the other: the
+  executor gets the invocation, or the program reads the word. The keeper
+  gives that with the lock of the instance alone. The enqueue puts the
+  invocation into the instance under the lock, and the dequeue looks under
+  it, so one of them is first. If it is the enqueue, the dequeue finds the
+  invocation. If it is the dequeue, the store of the executor came before
+  the dequeue released the lock, and the program reads it behind an
+  enqueue that took the lock after that. This holds on every architecture,
+  and neither side needs a memory barrier: the enqueue kfunc of a path ends
+  with none, and the executor stores its word with a plain store.
+  ``bpf_coro_instance_look()`` counts what waits under the lock, for kernel
+  code that looks and takes nothing out, like the bind of a thread to an
+  object: it stores the thread and looks. ``bpf_coro_instance_pending()``
+  and ``bpf_coro_instance_stalled()`` take no lock and are in no such
+  order. Code that pairs one of them with a waker needs a full barrier
+  behind its own store and one behind the enqueue.
+
 All functions except ``bpf_coro_instance_close()`` and
 ``bpf_coro_queue_synchronize()`` can be called from process context, from
 softirq context and with interrupts off: the lock of an instance is a raw

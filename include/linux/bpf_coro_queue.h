@@ -200,6 +200,7 @@ bool bpf_coro_queue_take_back(struct bpf_coro_link *link);
 bool bpf_coro_queue_fold(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 			 void (*fold)(struct bpf_coro_link *link, void *arg), void *arg);
 u64 bpf_coro_instance_age(struct bpf_coro_instance *inst);
+u32 bpf_coro_instance_look(struct bpf_coro_instance *inst);
 
 /*
  * A host of coroutine frames for the selftests of the keeper. A module cannot register a
@@ -220,7 +221,8 @@ struct bpf_coro_test_host {
  * bpf_coro_instance_pending - the number of invocations that wait in an instance
  * @inst: the instance
  *
- * Any context. The number is a snapshot.
+ * Any context. The number is a snapshot, read without the lock: it is in no order with an
+ * enqueue. Code that a waker must not miss looks with bpf_coro_instance_look().
  */
 static inline u32 bpf_coro_instance_pending(const struct bpf_coro_instance *inst)
 {
