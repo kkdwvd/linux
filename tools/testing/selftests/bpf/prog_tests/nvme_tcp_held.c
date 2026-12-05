@@ -28,6 +28,7 @@
  *   stalled when the thread has ended, and the bind of a new thread ends the stall.
  * - server: the thread that serves a queue ends. The kernel gives back what is held at once,
  *   and the queue is stalled until a program asks it again.
+ * - age: the age of the oldest held request, at whatever level it waits.
  * - thrown: the kernel unwinds arrive() while it has the request in its hands, with the frame
  *   of the request and without. The landing pad sends the request.
  * - attach: one extension is attached at a time, to a controller that is there, and only the
@@ -351,6 +352,14 @@ static int io_run(bool write, off_t block, int n, __u64 salt)
 static int count_held(void)
 {
 	return run_prog(skel->progs.count_held, QID, 0);
+}
+
+/* For how long the oldest request of the queue has waited, in ns. */
+static __u64 held_age(void)
+{
+	skel->bss->held_age_ns = ~0ULL;
+	run_prog(skel->progs.age_held, QID, 0);
+	return skel->bss->held_age_ns;
 }
 
 /* Call up to @n continuations of what is held. Returns how many there were. */
@@ -1268,6 +1277,45 @@ out:
 }
 
 /*
+ * The age of the oldest held request, for a thread that bounds a wait below the lease. It is
+ * the age of the request that waits longest, at whatever level. A younger request of a lower
+ * level leaves first, and the age stays. Nothing held has no age.
+ */
+static void subtest_age(void)
+{
+	const __u64 gap_ns = 100 * 1000000ULL;
+	struct nvme_tcp_held__bss *b = skel->bss;
+	struct bpf_link *link = attach();
+	struct io old, young;
+	__u64 t, age;
+
+	if (!link)
+		return;
+	reset_counts(MODE_HOLD);
+	ASSERT_EQ(held_age(), 0, "no age with nothing held");
+	/* Level 1 first, and level 0 a while later. */
+	t = now_ns();
+	io_start(&old, false, REGION_B + 1, 0xb);
+	ASSERT_TRUE(wait_held(1), "the first one is held");
+	usleep(gap_ns / 1000);
+	io_start(&young, false, REGION_B, 0xb);
+	ASSERT_TRUE(wait_held(2), "the second one is held");
+	age = held_age();
+	ASSERT_GE(age, gap_ns, "the age of the first one");
+	ASSERT_LE(age, now_ns() - t, "no older than its read");
+	ASSERT_LT(age, b->held_ms * 1000000ULL, "below the lease");
+	/* The younger one leaves first, and the oldest one waits on. */
+	ASSERT_EQ(resume_held(1), 1, "resume the one of level 0");
+	ASSERT_OK(io_join(&young, 1), "read of level 0");
+	ASSERT_GE(held_age(), age, "the age of the first one still");
+	ASSERT_EQ(resume_held(1), 1, "resume the first one");
+	ASSERT_OK(io_join(&old, 1), "read of level 1");
+	ASSERT_EQ(held_age(), 0, "no age after the last one left");
+	ASSERT_EQ(b->resumed, 2, "resumed");
+	bpf_link__destroy(link);
+}
+
+/*
  * The kernel unwinds arrive() while it has the request in its hands: the program throws,
  * before it asked for the frame of the request and after. The landing pad sends the request,
  * and the task that dispatches it queues it as if the program had sent it. The extension
@@ -1507,6 +1555,10 @@ void test_nvme_tcp_held(void)
 	if (test__start_subtest("server")) {
 		subtest_server(&executor);
 		ASSERT_EQ(in_flight(), 0, "in flight after server");
+	}
+	if (test__start_subtest("age")) {
+		subtest_age();
+		ASSERT_EQ(in_flight(), 0, "in flight after age");
 	}
 	if (test__start_subtest("thrown")) {
 		subtest_thrown();

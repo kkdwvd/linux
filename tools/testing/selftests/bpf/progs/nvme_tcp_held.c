@@ -305,6 +305,16 @@ int count_held(struct held_args *args)
 	return bpf_nvme_tcp_held(args->ctrl, args->qid);
 }
 
+/* For how long the oldest request of the queue has waited. A test run returns 32 bits. */
+__u64 held_age_ns;
+
+SEC("syscall")
+int age_held(struct held_args *args)
+{
+	held_age_ns = bpf_nvme_tcp_held_age(args->ctrl, args->qid);
+	return 0;
+}
+
 /*
  * What the keeper gave back of the queue "held" because the thread that served it ended. The
  * keeper says so in its tracepoint, right before the driver gets the request.

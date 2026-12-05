@@ -423,6 +423,26 @@ void BPF_PROG(arrive_serves, struct request *rq)
 }
 CASE(arrive_serves);
 
+/*
+ * The age of the oldest held request is for the thread that serves the queue: the kfunc takes
+ * the lock of the queue "held". arrive() has every request, and cannot call it.
+ */
+SEC("struct_ops/arrive")
+void BPF_PROG(arrive_age, struct request *rq)
+{
+	if (bpf_nvme_tcp_held_age(0, 1))
+		buf[0] = 1;
+	bpf_nvme_tcp_send(rq);
+}
+CASE(arrive_age);
+
+/* A syscall program reads it, and how many requests wait. */
+SEC("syscall")
+int ok_age(void *ctx)
+{
+	return bpf_nvme_tcp_held_age(0, 1) > 1000000 && bpf_nvme_tcp_held(0, 1) > 0;
+}
+
 /* A syscall program takes a continuation out and calls it, with bottom halves off. */
 SEC("syscall")
 __coro_prog(owner)
