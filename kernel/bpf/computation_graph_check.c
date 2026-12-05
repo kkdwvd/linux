@@ -52,7 +52,9 @@
  *    and context, as its opener lends it. An edge of the opener releases each resource
  *    that it lends, or ends the invocation at a node that holds it. That edge is the join,
  *    where the kernel waits for the children. Without it nothing says when the children
- *    have to be done.
+ *    have to be done. A spawn names the operation of the opener inside which the kernel
+ *    opens the children, and the opener holds what it lends before that operation or after
+ *    it: a child starts with what it borrows.
  *
  * 8. Order. An invocation cannot pass an ordered queue in line. At a node that suspends
  *    into an ordered queue, the only edges that a program can take are suspensions into
@@ -669,6 +671,47 @@ static bool compute_releases(struct compute_check *c, u32 res)
 	return false;
 }
 
+/*
+ * Is @e the operation that @s names? A kfunc names its operations. The nodes name an
+ * operation that only the kernel runs.
+ */
+static bool compute_spawn_edge(const struct bpf_compute_spawn *s, const struct bpf_compute_edge *e)
+{
+	if (e->kind != BPF_COMPUTE_OP || e->from == BPF_COMPUTE_ANY)
+		return false;
+	if (s->kfunc)
+		return e->kfunc && !strcmp(e->kfunc, s->kfunc);
+	return !e->kfunc && e->from == s->from && e->to == s->to;
+}
+
+/* Rule 7: the operation that opens the children of @s holds what it lends. */
+static void compute_check_spawn_edge(struct compute_check *c, const struct bpf_compute_spawn *s)
+{
+	const struct bpf_computation_graph *g = c->g;
+	const struct bpf_compute_edge *e;
+	u32 i, nr = 0, lacks;
+
+	for (i = 0, e = g->edges; i < g->nr_edges; i++, e++) {
+		if (!compute_spawn_edge(s, e))
+			continue;
+		nr++;
+		/* Held before the operation, or acquired by it. */
+		lacks = s->borrows & ~(c->d->held[e->from] | c->d->held[e->to]);
+		if (lacks)
+			compute_bad(c, "%s opens path %s from %s without the lent resource %s",
+				    compute_edge_str(e), s->child, g->nodes[e->from],
+				    g->res[__builtin_ctz(lacks)].name);
+	}
+	if (nr)
+		return;
+	if (s->kfunc)
+		compute_bad(c, "%s opens path %s, but it is no operation from a node of the graph",
+			    s->kfunc, s->child);
+	else
+		compute_bad(c, "no kfunc and no kernel operation from %s to %s opens path %s",
+			    compute_node_str(g, s->from), compute_node_str(g, s->to), s->child);
+}
+
 /* Rule 7 */
 static void compute_check_spawns(struct compute_check *c)
 {
@@ -682,6 +725,7 @@ static void compute_check_spawns(struct compute_check *c)
 			compute_bad(c, "spawn %u names no path, or a resource that the graph does not have", i);
 			continue;
 		}
+		compute_check_spawn_edge(c, s);
 		child = c->ops->find ? c->ops->find(c->ops->arg, s->child) : NULL;
 		if (!child) {
 			compute_bad(c, "the child path %s is not registered yet", s->child);

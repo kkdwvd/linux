@@ -956,6 +956,7 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 	const struct bpf_compute_queue *q;
 	const struct bpf_compute_entry *n;
 	const struct bpf_compute_edge *e;
+	const struct bpf_compute_spawn *s;
 	char buf[80];
 	u32 i;
 
@@ -1019,9 +1020,13 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 	for (i = 0, n = g->entries; i < g->nr_entries; i++, n++)
 		seq_printf(m, "  entry %s.%s at %s ctx=%s\n", n->ops, n->member,
 			   compute_node(g, n->node), bpf_compute_ctx_str(n->ctx, buf, sizeof(buf)));
-	for (i = 0; i < g->nr_spawns; i++) {
-		seq_printf(m, "  spawn %s borrows=", g->spawns[i].child);
-		compute_show_res(m, g, g->spawns[i].borrows);
+	for (i = 0, s = g->spawns; i < g->nr_spawns; i++, s++) {
+		seq_printf(m, "  spawn %s by %s", s->child, s->kfunc ?: "-");
+		if (!s->kfunc)
+			seq_printf(m, " %s -> %s", compute_node(g, s->from),
+				   compute_node(g, s->to));
+		seq_puts(m, " borrows=");
+		compute_show_res(m, g, s->borrows);
 		seq_puts(m, "\n");
 	}
 	for (i = 0; i < g->nr_kfuncs; i++)
