@@ -6,12 +6,14 @@
  * a struct bpf_mptcp_take_ops: take() suspends the take of a subflow into an instance of the
  * queue "take". Two BPF threads serve one instance each. The body of a thread is code of
  * the syscall program that created it: with bottom halves off it takes the continuations
- * out and calls them, or drops them. See prog_tests/mptcp_take.c.
+ * out and calls them, or drops them. A tracing program counts the takes that the keeper of
+ * the queue gives back. See prog_tests/mptcp_take.c.
  */
 #include <vmlinux.h>
 #include <errno.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 
@@ -71,6 +73,8 @@ __u64 stall_over;	/* of them, takes that went on to their push */
 __u64 takes[WORKERS];	/* continuations that each worker called */
 __u64 looks[WORKERS];	/* times that each worker asked its queue for a continuation */
 __u64 idles[WORKERS];	/* times that each worker found that it is not to ask */
+__u64 back_server;	/* takes that the keeper gave back because their thread ended */
+__u64 back_other;	/* takes that the keeper gave back for another cause */
 /* The CPU that a worker calls a continuation on, with bottom halves off. -1: it calls none. */
 __s32 calling[WORKERS] = { -1, -1 };
 
@@ -274,6 +278,27 @@ int wake_worker(struct take_args *args)
 	bpf_rcu_read_lock();
 	wake(args->worker);
 	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/*
+ * The keeper gives a take back to the kernel, which pushes for it. Count the takes by the
+ * cause. The keeper says the same for the queues of every path.
+ */
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(take_back, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char path[] = "mptcp_take";
+	char graph[16];
+
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0 ||
+	    bpf_strncmp(graph, sizeof(path), path))
+		return 0;
+	if (cause == BPF_CORO_QUEUE_SERVER)
+		__sync_fetch_and_add(&back_server, 1);
+	else
+		__sync_fetch_and_add(&back_other, 1);
 	return 0;
 }
 
