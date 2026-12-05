@@ -457,6 +457,7 @@ extern void bpf_testmod_item_batch_hosted(void *frame,
 extern struct bpf_testmod_item_in_batch *bpf_testmod_item_batch_next(__u32 key) __weak __ksym;
 extern void bpf_testmod_item_batch_drop(struct bpf_testmod_item_in_batch *cont) __weak __ksym;
 extern int bpf_testmod_item_batch_bind(__u32 key) __weak __ksym;
+extern bool bpf_testmod_item_batch_stay(void *frame, struct bpf_testmod_item *item) __weak __ksym;
 extern void bpf_testmod_item_desk(void *frame, struct bpf_testmod_item *item) __weak __ksym;
 extern void bpf_testmod_item_desk_hosted(void *frame,
 					 struct bpf_testmod_item *item) __weak __ksym;

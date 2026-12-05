@@ -36,6 +36,7 @@ enum {
 	WAY_BATCH_HOSTED,	/* a frame in the item, into the queue "batch" */
 	WAY_DESK,		/* a frame of the program, into the queue "desk" */
 	WAY_DESK_HOSTED,	/* a frame in the item, into the queue "desk" */
+	WAY_BATCH_STAYS,	/* the same into "batch", and again from the continuation */
 };
 
 __u32 way;
@@ -69,6 +70,8 @@ int closing_after;
 __u32 order[8];
 __u32 nr_resumed;
 __u64 declined, destroyed, destroyed_hosted, dropped;
+/* How often the module ran the destroy function of an item that stays in its batch. */
+__u64 destroyed_stays;
 /* The destroy function of a frame in an item ends the item as done, and does not abandon it. */
 bool destroy_done;
 /*
@@ -136,6 +139,36 @@ static __noinline __used void item_ends_hosted(void *frame)
 	__u64 *f = frame;
 
 	item_note((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+}
+
+/*
+ * The destroy function of an item that stays in its batch. The module runs it for an item
+ * that the keeper takes back, from the callback of the queue. The keeper has let go of the
+ * item then, and the end kfunc ends it.
+ */
+static __noinline __used void item_destroy_stays(void *frame)
+{
+	__u64 *f = frame;
+
+	destroyed_stays++;
+	bpf_testmod_item_abandon((struct bpf_testmod_item *)f[2]);
+}
+
+/*
+ * A program took an item with a frame in the item out of its batch and called it. The item
+ * goes into the batch again and stays at its node: the destroy function of its frame is
+ * verified for where the item waits.
+ */
+static __noinline __used void item_stays(void *frame)
+{
+	__u64 *f = frame;
+
+	item_note((struct bpf_testmod_item *)f[2]);
+	f[0] = (__u64)item_ends_hosted;
+	f[1] = (__u64)item_destroy_stays;
+	if (bpf_testmod_item_batch_stay(frame, (struct bpf_testmod_item *)f[2]))
+		return;
 	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
 }
 
@@ -253,7 +286,7 @@ int BPF_PROG(item_start, struct bpf_testmod_item *item)
 		return shelve(item, false);
 	if (way == WAY_SHELF_BARE)
 		return shelve(item, true);
-	if (way == WAY_BATCH_HOSTED || way == WAY_DESK_HOSTED) {
+	if (way == WAY_BATCH_HOSTED || way == WAY_DESK_HOSTED || way == WAY_BATCH_STAYS) {
 		f = bpf_kfunc_call_test_coro_host(ITEM_FRAME_SIZE, (void *)item);
 		if (!f) {
 			bpf_testmod_item_abandon(item);
@@ -268,6 +301,8 @@ int BPF_PROG(item_start, struct bpf_testmod_item *item)
 		}
 		bpf_testmod_item_lend(item);
 		f[0] = (__u64)item_ends_hosted;
+		if (way == WAY_BATCH_STAYS)
+			f[0] = (__u64)item_stays;
 		bpf_testmod_item_batch_hosted(f, item);
 		return 0;
 	}

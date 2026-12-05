@@ -142,13 +142,35 @@ static void bpf_testmod_item_end(struct bpf_testmod_item *item, u32 how)
 	kfree(item);
 }
 
-/* The keeper gives an item back: it ends by the drop path of its queue. */
+/*
+ * The keeper gives an item back: it ends by the drop path of its queue.
+ *
+ * An item that stays in its batch ends in code of its program instead, see
+ * bpf_testmod_item_batch_stay(). Its frame is in the item and has a header. The keeper holds
+ * the program of the frame until this returns, so the destroy function is there to run. The
+ * work is a kernel thread, which is the context of the queue. The link is idle, so the end
+ * kfunc that the destroy function calls ends the item like any end. The item records whether
+ * the keeper held the program, for the test.
+ */
 static void bpf_testmod_item_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				     enum bpf_coro_queue_cause cause)
 {
 	struct bpf_testmod_item *item = bpf_testmod_item_of(link);
 
 	item->steps |= BPF_TESTMOD_ITEM_CAUSE(cause);
+	if (item->stays) {
+		item->stays = false;
+		/*
+		 * The keeper took a reference on the program when the item went in. It has it
+		 * still if the program has one more than it had then: the test takes no other.
+		 */
+		if (atomic64_read(&bpf_coro_frame_prog(item->host.frame)->aux->refcnt) ==
+		    item->refs + 1)
+			item->steps |= BPF_TESTMOD_ITEM_HELD;
+		bpf_coro_keep(item->host.frame);
+		bpf_coro_destroy(item->host.frame);
+		return;
+	}
 	bpf_testmod_item_end(item, bpf_testmod_item_drop_paths[inst->queue->queue]);
 }
 
@@ -182,7 +204,14 @@ static void *bpf_testmod_item_next(u32 queue, u32 key, struct bpf_prog_aux *aux)
 	if (key >= ITEM_KEYS)
 		return NULL;
 	link = bpf_coro_queue_dequeue(&bpf_testmod_item_insts[queue][key], aux);
-	return link ? link->frame : NULL;
+	if (!link)
+		return NULL;
+	/*
+	 * A program has the item. The keeper holds no program for a handle that is dropped, and
+	 * a continuation suspends the item as it likes.
+	 */
+	bpf_testmod_item_of(link)->stays = false;
+	return link->frame;
 }
 
 /*
@@ -358,6 +387,29 @@ __bpf_kfunc struct bpf_testmod_item_in_batch *bpf_testmod_item_batch_next(u32 ke
 __bpf_kfunc void bpf_testmod_item_batch_drop(struct bpf_testmod_item_in_batch *cont)
 {
 	bpf_testmod_item_drop(ITEM_Q_BATCH, cont);
+}
+
+/*
+ * A continuation of the batch suspends its item into the batch again, with the frame in the
+ * item. The edge has the same node at both ends, so the destroy function of the frame was
+ * verified for where the item waits. The module runs it for such an item that the keeper
+ * takes back, see bpf_testmod_item_dropped(). The kfunc declines when the keeper does not
+ * let the item wait, and for a frame that is not the frame with a header in the item.
+ */
+__bpf_kfunc bool bpf_testmod_item_batch_stay(void *frame__coro_offer,
+					     struct bpf_testmod_item *item,
+					     struct bpf_prog_aux *aux)
+{
+	if (frame__coro_offer != item->host.frame ||
+	    bpf_coro_frame_prog(frame__coro_offer) != aux->prog)
+		return false;
+	/* The keeper may give the item back as soon as it waits. */
+	item->refs = atomic64_read(&aux->refcnt);
+	item->stays = true;
+	if (bpf_testmod_item_suspend_hosted(ITEM_Q_BATCH, item, frame__coro_offer, 0, aux))
+		return true;
+	item->stays = false;
+	return false;
 }
 
 /*
