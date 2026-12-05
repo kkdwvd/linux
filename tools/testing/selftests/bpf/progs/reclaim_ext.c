@@ -613,6 +613,7 @@ struct {
 	__u64 enqueued, enqueue_declined, dequeued, dropped, taken_back, expired;
 	__u64 requests, requests_folded, requests_handed_back;
 	__u64 destroyed, requests_destroyed, requests_expired;
+	__u64 lists, lists_contended;
 } st;
 
 SEC("syscall")
@@ -650,6 +651,8 @@ int read_stats(void *ctx)
 	st.destroyed = bpf_reclaim_stat(BPF_RECLAIM_STAT_DESTROYED);
 	st.requests_destroyed = bpf_reclaim_stat(BPF_RECLAIM_STAT_REQUESTS_DESTROYED);
 	st.requests_expired = bpf_reclaim_stat(BPF_RECLAIM_STAT_REQUESTS_EXPIRED);
+	st.lists = bpf_reclaim_stat(BPF_RECLAIM_STAT_LISTS);
+	st.lists_contended = bpf_reclaim_stat(BPF_RECLAIM_STAT_LISTS_CONTENDED);
 	return 0;
 }
 
@@ -668,6 +671,7 @@ __u64 scan_reclaimed;
 struct {
 	__u64 scanned, entries, gathered, flushes_full, flushes_end, flushes_early, resumed;
 	__u64 relock_failed, relock_mapped, relock_kept;
+	__u64 lists, lists_contended;
 } req;
 
 SEC("syscall")
@@ -701,6 +705,8 @@ int scan(struct scan_args *ctx)
 	req.relock_failed = scan->stat[BPF_RECLAIM_STAT_RELOCK_FAILED];
 	req.relock_mapped = scan->stat[BPF_RECLAIM_STAT_RELOCK_MAPPED];
 	req.relock_kept = scan->stat[BPF_RECLAIM_STAT_RELOCK_KEPT];
+	req.lists = scan->stat[BPF_RECLAIM_STAT_LISTS];
+	req.lists_contended = scan->stat[BPF_RECLAIM_STAT_LISTS_CONTENDED];
 	bpf_reclaim_scan_done(scan);
 	return ran ? 0 : 4;
 }

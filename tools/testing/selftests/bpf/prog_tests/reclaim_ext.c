@@ -2228,6 +2228,89 @@ static void test_detach(void)
 }
 
 /*
+ * A request counts its lists, and those for which another CPU waited for the lock of the LRU
+ * when the scan released it. The counters of the extension have the same numbers, as only
+ * the lists of requests count.
+ *
+ * A scan that is alone on its memcg keeps nobody waiting. Then the child pages its memory
+ * out and touches it again in a loop, and a thread on another CPU reclaims from the cgroup
+ * with the lists of the LRU. Both take the lock of the same LRU all the time, and wait where
+ * the scan of a request isolates a list of 1024 folios under it.
+ */
+static void *reclaimer_apart(void *arg)
+{
+	pin(nr_cpus > 2 ? 2 : 1);
+	return reclaimer(arg);
+}
+
+static void test_scan_lists(void)
+{
+	struct scan_args args = { .nr_pages = 1024, .list = 64, .swappiness = -1 };
+	typeof(skel->bss->req) *req = &skel->bss->req;
+	__u64 lists, contended = 0, t0;
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	bool threaded = false;
+	pthread_t thread;
+	struct child c;
+	int n = 0;
+
+	counts_reset(MODE_NATIVE);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, "scan"))
+		goto out;
+	lists = req->lists;
+	/* A list has 64 folios at most, and the memory of the child has no large folio. */
+	ASSERT_GT(skel->bss->scan_reclaimed, 0, "reclaimed");
+	ASSERT_GE(lists * 64, skel->bss->scan_reclaimed, "lists");
+	ASSERT_EQ(req->lists_contended, 0, "alone, nobody waited");
+	st = ext_stats();
+	ASSERT_EQ(st->lists, lists, "lists of the extension");
+	ASSERT_EQ(st->lists_contended, 0, "contended lists of the extension");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "scan_lists: alone, %llu pages reclaimed in %llu lists\n",
+			skel->bss->scan_reclaimed, lists);
+	if (nr_cpus < 2)
+		goto out;
+	stop = false;
+	threaded = ASSERT_OK(pthread_create(&thread, NULL, reclaimer_apart, NULL), "pthread_create");
+	if (!threaded)
+		goto out;
+	child_do(&c, CHILD_LOOP);
+	args.list = 1024;
+	/* Until a list is contended, for 20 s at most. */
+	for (t0 = now_ns(); !contended && now_ns() - t0 < 20ULL * 1000 * 1000 * 1000; n++) {
+		if (run_prog(skel->progs.scan, &args, sizeof(args)))
+			break;
+		if (req->lists_contended > req->lists)
+			break;
+		lists += req->lists;
+		contended += req->lists_contended;
+	}
+	stop = true;
+	pthread_join(thread, NULL);
+	threaded = false;
+	ASSERT_LE(req->lists_contended, req->lists, "no more than its lists");
+	ASSERT_GT(contended, 0, "another CPU waited for the lock of a list");
+	st = ext_stats();
+	ASSERT_EQ(st->lists, lists, "lists of the extension");
+	ASSERT_EQ(st->lists_contended, contended, "contended lists of the extension");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "scan_lists: against the child and a thread, %llu of %llu lists "
+			"contended after %d requests\n", contended, lists, n);
+out:
+	stop = true;
+	if (threaded)
+		pthread_join(thread, NULL);
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
  * BPF kthreads serve both queues. The worker thread takes the request out and runs its
  * scan, and the executor thread writes the folios of that scan. Both wait in
  * bpf_task_park(), and the code that gives them work wakes them: the request was posted
@@ -3123,6 +3206,8 @@ void serial_test_reclaim_ext(void)
 		test_kthreads();
 	if (test__start_subtest("exec_detach"))
 		test_exec_detach();
+	if (test__start_subtest("scan_lists"))
+		test_scan_lists();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
