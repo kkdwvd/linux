@@ -1151,9 +1151,9 @@ out:
  * the frame runs. The thread ends, and its stop returns the value that the body threw.
  *
  * The request is on the list of its queue then, and the queue is owed a turn. The kernel
- * does not wake a thread for what the thread itself made owed, and this thread is gone. So
- * the request waits for the next kick or for the unbind, which gives the work to io_work: a
- * binding does not end with the body of its thread.
+ * does not wake a thread for what the thread itself made owed, and this thread is gone. The
+ * binding ends with the body of the thread: io_work gets what the queue was owed, so the read
+ * completes with no unbind and no other kick, and an unbind finds no binding after that.
  *
  * The thread found the queue "held" empty before the read came, as a thread does before it
  * parks. That made it the server of the queue, so the queue is stalled once the thread has
@@ -1185,8 +1185,12 @@ static void subtest_unwound(bool *executor)
 	*executor = false;
 	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), -ECANCELED, "what the body threw");
 	ASSERT_EQ(count_held(), -ETIMEDOUT, "none held, and the queue is stalled");
-	unbind_exec();
-	ASSERT_OK(io_join(&one, 1), "read whose continuation the landing pad dropped");
+	ASSERT_OK(io_join(&one, 1), "read that the end of the thread left to io_work");
+	/* A request that nobody sends times out after 30 s, and the reset sends it again. */
+	ASSERT_LT(one.ns, 5 * 1000000000ULL, "sent at the end of the thread, and by no reset");
+	ASSERT_EQ(run_prog(skel->progs.unbind_queue, QID, 0), -ENOENT, "the binding ended with the body");
+	b->exec_mode = EXEC_SERVE;
+	ASSERT_EQ(b->last_err, 0, "errors of the turns");
 	ASSERT_EQ(b->held, 1, "held");
 	ASSERT_EQ(b->resumed, 0, "none resumed");
 	ASSERT_EQ(b->destroyed, 0, "no destroy function ran");
@@ -1215,7 +1219,7 @@ out:
  *
  * The thread asked the queue and found it empty, which made it the server, and the queue is
  * not bound to it when it ends. So io_work sends what comes back. A queue that is bound to the
- * thread is owed a turn that nobody runs, see subtest_unwound().
+ * thread goes back to io_work at the end of its body, see subtest_unwound().
  */
 static void subtest_server(bool *executor)
 {
