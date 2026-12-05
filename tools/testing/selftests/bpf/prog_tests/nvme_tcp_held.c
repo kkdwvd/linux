@@ -24,7 +24,10 @@
  *   function sends. A look at the queue tells the thread that the queue is owed, and a
  *   thread that parks without the look sleeps on its requests.
  * - unwound: the kernel unwinds such a thread while it has a continuation in its hands. The
- *   landing pad drops the continuation, and the kernel sends the request.
+ *   landing pad drops the continuation, and the kernel sends the request. The queue is
+ *   stalled when the thread has ended, and the bind of a new thread ends the stall.
+ * - server: the thread that serves a queue ends. The kernel gives back what is held at once,
+ *   and the queue is stalled until a program asks it again.
  * - thrown: the kernel unwinds arrive() while it has the request in its hands, with the frame
  *   of the request and without. The landing pad sends the request.
  * - attach: one extension is attached at a time, to a controller that is there, and only the
@@ -534,14 +537,15 @@ static void subtest_lease(void)
 	ASSERT_EQ(b->held, 4, "held");
 	ASSERT_EQ(b->resumed, 0, "none resumed");
 	ASSERT_EQ(b->destroyed, 0, "no destroy function ran");
-	ASSERT_EQ(count_held(), 0, "none held");
 	for (i = 0; i < 4; i++)
 		ASSERT_GE(r[i].ns, b->held_ms * 1000000ULL, "held for the lease");
 	/* The programs let a lease run out. The queue declines until one serves it again. */
+	ASSERT_EQ(count_held(), -ETIMEDOUT, "none held, and the queue is stalled");
 	ASSERT_OK(io_run(false, REGION_B, 2, 0xb), "reads at a queue that nobody serves");
 	ASSERT_EQ(b->declined, 2, "declined");
 	ASSERT_EQ(b->held, 4, "none held since");
 	ASSERT_EQ(resume_held(~0U), 0, "serve the empty queue");
+	ASSERT_EQ(count_held(), 0, "empty, and stalled no more");
 	io_start(&one, false, REGION_B, 0xb);
 	ASSERT_TRUE(wait_held(1), "held again");
 	ASSERT_EQ(resume_held(~0U), 1, "resume");
@@ -765,10 +769,13 @@ static void drop_by_timeout(void)
 		ASSERT_EQ(b->held, 1, "held");
 		ASSERT_EQ(b->resumed, 0, "none resumed");
 		ASSERT_EQ(b->destroyed, 0, "no destroy function ran");
-		ASSERT_EQ(count_held(), 0, "none held after it");
-		if (b->timeouts_back)
+		if (b->timeouts_back) {
+			/* The timeout is no lease that ran out: the queue is not stalled. */
+			ASSERT_EQ(count_held(), 0, "none held after the timeout");
 			break;
+		}
 		/* The lease came first, and the queue declines until a program serves it. */
+		ASSERT_EQ(count_held(), -ETIMEDOUT, "none held, and the queue is stalled");
 		ASSERT_EQ(resume_held(~0U), 0, "serve the empty queue");
 	}
 	ASSERT_EQ(b->timeouts_back, 1, "taken back by the timeout");
@@ -1136,7 +1143,13 @@ out:
  *
  * The request is on the list of its queue then, and the queue is owed a turn. The kernel
  * does not wake a thread for what the thread itself made owed, and this thread is gone. So
- * the request waits for the next kick or for the unbind, which gives the work to io_work.
+ * the request waits for the next kick or for the unbind, which gives the work to io_work: a
+ * binding does not end with the body of its thread.
+ *
+ * The thread found the queue "held" empty before the read came, as a thread does before it
+ * parks. That made it the server of the queue, so the queue is stalled once the thread has
+ * ended. The bind of a new thread ends the stall. That thread asks the queue only when it
+ * finds a request there, and a stalled queue takes none, so nothing else would end it.
  */
 static void subtest_unwound(bool *executor)
 {
@@ -1150,15 +1163,19 @@ static void subtest_unwound(bool *executor)
 	reset_exec_counts();
 	reset_counts(MODE_HOLD);
 	b->thrown = 0;
+	b->found_empty = 0;
 	if (!bind_exec(EXEC_THROW))
 		goto out;
+	for (i = 0; i < WAIT_MS && !b->found_empty; i++)
+		usleep(1000);
+	ASSERT_EQ(b->found_empty, 1, "the executor found its queue empty");
 	io_start(&one, false, REGION_B, 0xb);
 	for (i = 0; i < WAIT_MS && !b->thrown; i++)
 		usleep(1000);
 	ASSERT_EQ(b->thrown, 1, "the executor threw with a continuation");
 	*executor = false;
 	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), -ECANCELED, "what the body threw");
-	ASSERT_EQ(count_held(), 0, "none held");
+	ASSERT_EQ(count_held(), -ETIMEDOUT, "none held, and the queue is stalled");
 	unbind_exec();
 	ASSERT_OK(io_join(&one, 1), "read whose continuation the landing pad dropped");
 	ASSERT_EQ(b->held, 1, "held");
@@ -1170,13 +1187,83 @@ static void subtest_unwound(bool *executor)
 		goto out;
 	*executor = true;
 	reset_counts(MODE_HOLD);
+	ASSERT_EQ(count_held(), -ETIMEDOUT, "stalled until a thread is bound");
 	if (bind_exec(EXEC_RESUME)) {
+		ASSERT_EQ(count_held(), 0, "the bind ended the stall");
 		io_start(&one, false, REGION_B, 0xb);
 		ASSERT_OK(io_join(&one, 1), "read that the new executor resumes");
 		unbind_exec();
 		ASSERT_EQ(b->resumed, 1, "resumed by the new executor");
 	}
 out:
+	bpf_link__destroy(link);
+}
+
+/*
+ * The thread that serves the queue ends while requests are held. The keeper gives them back
+ * at once, and not when their leases run out, and says why in its tracepoint. The queue is
+ * stalled then: it declines until a program asks it for a continuation again.
+ *
+ * The thread asked the queue and found it empty, which made it the server, and the queue is
+ * not bound to it when it ends. So io_work sends what comes back. A queue that is bound to the
+ * thread is owed a turn that nobody runs, see subtest_unwound().
+ */
+static void subtest_server(bool *executor)
+{
+	struct nvme_tcp_held__bss *b = skel->bss;
+	struct bpf_link *link = attach(), *back;
+	struct io r[3], one;
+	__u64 lease_ns, t;
+	int i;
+
+	if (!link)
+		return;
+	lease_ns = b->held_ms * 1000000ULL;
+	back = bpf_program__attach(skel->progs.count_back);
+	if (!ASSERT_OK_PTR(back, "attach count_back"))
+		goto out;
+	reset_exec_counts();
+	reset_counts(MODE_HOLD);
+	b->asked = 0;
+	b->server_backs = 0;
+	/* The bind wakes the thread, which asks. The thread serves the queue after the unbind too. */
+	if (!bind_exec(EXEC_ASK))
+		goto out;
+	for (i = 0; i < WAIT_MS && !b->asked; i++)
+		usleep(1000);
+	ASSERT_EQ(b->asked, 1, "the executor found its queue empty");
+	unbind_exec();
+	for (i = 0; i < 3; i++)
+		io_start(&r[i], false, REGION_B + i, 0xb);
+	ASSERT_TRUE(wait_held(3), "held");
+	t = now_ns();
+	*executor = false;
+	ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), 0, "stop the executor");
+	ASSERT_OK(io_join(r, 3), "reads that the end of the thread gave back");
+	ASSERT_LT(now_ns() - t, lease_ns / 2, "given back at once");
+	for (i = 0; i < 3; i++)
+		ASSERT_LT(r[i].ns, lease_ns, "not held for the lease");
+	ASSERT_EQ(b->server_backs, 3, "given back because the server ended");
+	ASSERT_EQ(b->resumed, 0, "none resumed");
+	ASSERT_EQ(b->destroyed, 0, "no destroy function ran");
+	/* The queue declines until a program serves it again. */
+	ASSERT_EQ(count_held(), -ETIMEDOUT, "none held, and the queue is stalled");
+	ASSERT_OK(io_run(false, REGION_B, 2, 0xb), "reads at a queue whose server ended");
+	ASSERT_EQ(b->declined, 2, "declined");
+	ASSERT_EQ(b->held, 3, "none held since");
+	ASSERT_EQ(resume_held(~0U), 0, "serve the empty queue");
+	ASSERT_EQ(count_held(), 0, "empty, and stalled no more");
+	io_start(&one, false, REGION_B, 0xb);
+	ASSERT_TRUE(wait_held(1), "held again");
+	ASSERT_EQ(resume_held(~0U), 1, "resume");
+	ASSERT_OK(io_join(&one, 1), "read");
+	ASSERT_EQ(b->server_backs, 3, "none given back since");
+
+	/* The subtests after this one have an executor. */
+	if (ASSERT_EQ(run_prog(skel->progs.create_executor, 0, 0), 0, "create_executor again"))
+		*executor = true;
+out:
+	bpf_link__destroy(back);
 	bpf_link__destroy(link);
 }
 
@@ -1416,6 +1503,10 @@ void test_nvme_tcp_held(void)
 	if (test__start_subtest("unwound")) {
 		subtest_unwound(&executor);
 		ASSERT_EQ(in_flight(), 0, "in flight after unwound");
+	}
+	if (test__start_subtest("server")) {
+		subtest_server(&executor);
+		ASSERT_EQ(in_flight(), 0, "in flight after server");
 	}
 	if (test__start_subtest("thrown")) {
 		subtest_thrown();
