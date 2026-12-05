@@ -20,7 +20,9 @@
  * through a static call that the attachment points at its trampoline.
  */
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
 #include <linux/btf.h>
+#include <linux/btf_ids.h>
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/ioprio.h>
@@ -278,3 +280,106 @@ static int __init bpf_blk_mq_ops_register(void)
 	return register_bpf_struct_ops(&bpf_bpf_blk_mq_ops, bpf_blk_mq_ops);
 }
 late_initcall(bpf_blk_mq_ops_register);
+
+/*
+ * Requests as coroutine frames.
+ *
+ * A driver can enter a struct_ops program with each request that it is about to queue. The
+ * request is then the object of an invocation of the driver's computation graph, see
+ * Documentation/bpf/computation_graph.rst, and the program holds it as a reference that it
+ * has to give up. nvme-tcp does this in bpf_nvme_tcp_ops.arrive(). Such an invocation can wait
+ * in a queue of the graph, and its coroutine frame has to be somewhere while it waits. The
+ * request is the HOST of the frame, see "Hosts" in kernel/bpf/coro.c: it lends the 64 bytes
+ * of struct request that only an elevator uses, which are hash or ipi_list, rb_node or
+ * special_vec, and elv.
+ *
+ * A plain read or write of a queue without an elevator leaves these fields alone from its
+ * allocation to its completion:
+ * - hash and rb_node are the elevator's. They are initialised only for a request that has an
+ *   elevator (RQF_USE_SCHED) and for one that blk_rq_init() makes.
+ * - elv is the elevator's.
+ * - special_vec is the payload of a discard or a write of zeroes (RQF_SPECIAL_PAYLOAD).
+ * - ipi_list links a request whose completion goes to another CPU. The driver has completed
+ *   the request by then, and the frame is over.
+ *
+ * The frame is bare, see bpf_coro_register_bare_host(): nothing is written there but what the
+ * coroutine stores. It has no header, so it cannot name its program. The driver that keeps
+ * the queue knows the program, see bpf_coro_queue_enqueue_hosted().
+ *
+ * bpf_coro_frame_alloc_rq() gives the frame. It gives none to a request that is not such a
+ * read or write: a flush, a write with FUA or one in a flush sequence, a request with an
+ * elevator or with a special payload, a polled one, a passthrough or reserved one, and one
+ * of a zoned queue, whose writes must keep their order. A coroutine whose frame is larger
+ * fails to load. No other memory stands in.
+ *
+ * The block layer has the host and nothing else. A program has a request only as an
+ * invocation of a driver's graph, and the graph says what the program may do with it. The
+ * verifier lets a request lend its memory once, see coro_frame_host() in
+ * kernel/bpf/verifier.c.
+ */
+static_assert(offsetof(struct request, rb_node) == offsetofend(struct request, hash));
+static_assert(offsetof(struct request, elv) == offsetofend(struct request, rb_node));
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_coro_frame_alloc_rq - the coroutine frame of a request, in the request
+ * @size__k: the size of the frame, which the verifier checked against BLK_MQ_RQ_FRAME
+ * @rq__coro_host: a request that the program holds as a reference
+ *
+ * The frame is the 64 bytes of the request that only an elevator uses, as they are. It is
+ * there for as long as the program has the request, also in a continuation of the frame. It
+ * is bare: a kfunc of the driver's graph suspends it with the request in it.
+ *
+ * Return: the frame, or NULL for a request that is not a plain read or write of a queue
+ * without an elevator, see "Requests as coroutine frames".
+ */
+__bpf_kfunc void *bpf_coro_frame_alloc_rq(u64 size__k, struct request *rq__coro_host)
+{
+	struct request *rq = rq__coro_host;
+	enum req_op op = req_op(rq);
+
+	if ((op != REQ_OP_READ && op != REQ_OP_WRITE) ||
+	    (rq->cmd_flags & (REQ_PREFLUSH | REQ_FUA | REQ_POLLED)) ||
+	    (rq->rq_flags & (RQF_SCHED_TAGS | RQF_USE_SCHED | RQF_FLUSH_SEQ |
+			     RQF_SPECIAL_PAYLOAD | RQF_RESV)) ||
+	    rq->mq_hctx->type == HCTX_TYPE_POLL || blk_queue_is_zoned(rq->q))
+		return NULL;
+	return blk_mq_rq_frame(rq);
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(blk_mq_rq_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc_rq, KF_ACQUIRE | KF_RET_NULL)
+BTF_KFUNCS_END(blk_mq_rq_kfunc_ids)
+
+BTF_ID_LIST(blk_mq_rq_frame_ids)
+BTF_ID(func, bpf_coro_frame_alloc_rq)
+
+static const struct btf_kfunc_id_set blk_mq_rq_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &blk_mq_rq_kfunc_ids,
+};
+
+/*
+ * The frame needs the alignment of a BPF stack slot. struct request gives it that on 64-bit
+ * architectures. Requests lend nothing elsewhere.
+ *
+ * A driver enters a struct_ops program with a request, so the kfunc is for struct_ops
+ * programs. A continuation has its frame already and cannot ask for another one. The host
+ * also names the struct_ops type for a kept frame that the kernel resumes. A queue that
+ * programs resume states the type of its continuations itself, see push_coro_resume_cb() in
+ * kernel/bpf/verifier.c.
+ */
+static int __init blk_mq_rq_frame_register(void)
+{
+	int ret;
+
+	if (!IS_ALIGNED(offsetof(struct request, hash), sizeof(u64)))
+		return 0;
+	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &blk_mq_rq_kfunc_set);
+	return ret ?: bpf_coro_register_host_type(blk_mq_rq_frame_ids[0], BLK_MQ_RQ_FRAME, true,
+						   BPF_PROG_TYPE_STRUCT_OPS);
+}
+late_initcall(blk_mq_rq_frame_register);
