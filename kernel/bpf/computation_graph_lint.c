@@ -50,6 +50,18 @@ static const struct bpf_computation_graph *lint_find(void *arg, const char *name
 	return NULL;
 }
 
+static const struct bpf_computation_graph *lint_next(void *arg,
+						     const struct bpf_computation_graph *prev)
+{
+	struct lint *lint = arg;
+	unsigned int i = 0;
+
+	if (prev)
+		for (i = 1; graphs[i - 1] != prev; i++)
+			;
+	return i < lint->checked ? graphs[i] : NULL;
+}
+
 static void lint_report(void *arg, const struct bpf_computation_graph *g, const char *fmt, ...)
 {
 	struct lint *lint = arg;
@@ -68,6 +80,7 @@ int main(int argc, char **argv)
 	const struct bpf_compute_check_ops ops = {
 		.find = lint_find,
 		.report = lint_report,
+		.next = lint_next,
 		.arg = &lint,
 	};
 	struct bpf_compute_derived d;

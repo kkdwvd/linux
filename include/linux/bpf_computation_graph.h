@@ -426,6 +426,8 @@ struct bpf_compute_entry {
  *
  * The kernel opens the children inside one operation of the opener's path, and the spawn
  * names it. The opener holds every resource in @borrows before that operation or after it.
+ * Nothing else opens an invocation of the child path: the path has no BPF_COMPUTE_OPEN, and
+ * no other spawn names it.
  *
  * The opener may have children for as long as it holds every resource in @borrows. The
  * edge that releases one of them is the join: the kernel waits there until every child has
@@ -769,11 +771,16 @@ static inline u32 bpf_compute_edge_ctx(const struct bpf_computation_graph *g,
  *	has been checked already. This is used for the children of a struct
  *	bpf_compute_spawn.
  * @report: report a problem with @g
- * @arg: passed to both callbacks
+ * @next: return the graph after @prev among those that have been checked already, or the
+ *	first of them if @prev is NULL. NULL after the last. This is used to find another
+ *	path that opens the same children.
+ * @arg: passed to every callback
  */
 struct bpf_compute_check_ops {
 	const struct bpf_computation_graph *(*find)(void *arg, const char *name);
 	void (*report)(void *arg, const struct bpf_computation_graph *g, const char *fmt, ...);
+	const struct bpf_computation_graph *(*next)(void *arg,
+						    const struct bpf_computation_graph *prev);
 	void *arg;
 };
 

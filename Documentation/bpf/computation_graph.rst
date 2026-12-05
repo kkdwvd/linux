@@ -376,7 +376,8 @@ a batch, and the kernel calls an entry of the path ``foo_piece`` with each
 piece before the kfunc returns. An operation that only the kernel runs has
 no kfunc, so ``BPF_COMPUTE_KERNEL_SPAWN()`` names it by its two nodes. The
 opener holds what it lends before the operation, or the operation acquires
-it.
+it. Nothing else opens an invocation of the child path: the path has no open
+kfunc, and no other spawn names it.
 
 An end at a node that holds a lent resource releases it, so it is a join too.
 The graph has a join for each resource that it lends. The operation that
@@ -388,10 +389,12 @@ queue while its opener does other work, and that time does not count. Once
 the opener is at the join, a child may stay pending for the keep time of the
 resource. Then the kernel takes it back.
 
-Registration and the build check what the graph says: the operation is in
-the graph of the opener, and the opener holds there what it lends. The
-verifier reads no spawn. It holds a program to the operation as to every
-edge. Where the code of the subsystem opens children is not checked: the
+Registration and the build check what the graphs say: the operation is in
+the graph of the opener, the opener holds there what it lends, the child
+path has no open kfunc, and no other spawn names it. The verifier reads no
+spawn. It holds a program to the operation as to every edge, and a program
+has no kfunc that opens a child, so the operation is its only way to
+children. Where the code of the subsystem opens children is not checked: the
 subsystem calls the entry of a child path only inside the operation that the
 spawn names, as it calls every entry only at the node and in the context
 that the graph states.
@@ -565,7 +568,8 @@ message. The rules are:
    as its opener lends it. An edge of the opener releases each resource that
    it lends, or ends the invocation at a node that holds it. A spawn names an
    operation of the graph that starts at a node, and an invocation holds what
-   it lends before that operation or after it.
+   it lends before that operation or after it. The child path has no open,
+   and one spawn names it.
 8. An invocation cannot pass an ordered queue in line. An ordered queue that
    programs resume is of struct_ops type.
 9. A queue whose continuations may sleep is served in a task, in a context
