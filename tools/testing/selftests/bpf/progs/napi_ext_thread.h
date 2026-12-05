@@ -71,6 +71,13 @@ __u64 server_taken;
  */
 __u64 server_calls[NR_CALLS], server_ok[NR_CALLS], server_work[NR_CALLS], server_more[NR_CALLS];
 __s64 server_last[NR_CALLS];
+/*
+ * Of those that returned no error: how many said BPF_NAPI_POLL_MORE with no work. A call
+ * that polled nothing because a poll waits in the queue returns that. So does a poll that
+ * did no work and left the NAPI scheduled. The tests that count this have no such poll where
+ * the thread finds the queue empty.
+ */
+__u64 server_none[NR_CALLS];
 
 /* What the test set, as it is now */
 static __u32 fresh(__u32 *p)
@@ -126,6 +133,8 @@ static __always_inline bool poll_one(__u32 id, __u64 flags, int call)
 	if (!(ret & BPF_NAPI_POLL_MORE))
 		return false;
 	__sync_fetch_and_add(&server_more[call], 1);
+	if (ret == BPF_NAPI_POLL_MORE)
+		__sync_fetch_and_add(&server_none[call], 1);
 	return true;
 }
 
@@ -136,8 +145,9 @@ static __always_inline bool poll_one(__u32 id, __u64 flags, int call)
  *
  * A thread that also polls calls bpf_napi_poll() behind each turn. If the continuation ran
  * the driver's poll, the call polls nothing and returns the result of that poll. Where the
- * queue is empty, the call polls what is pending for the thread natively, and takes back a
- * poll that came into the queue meanwhile.
+ * queue is empty, the call polls what is pending for the thread natively. It leaves a poll
+ * that came into the queue meanwhile and says "more": the thread comes again, and takes that
+ * poll out.
  */
 static int serve(__u64 arg)
 {

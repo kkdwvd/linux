@@ -1328,6 +1328,8 @@ enum {
 	 * means none. The top bit says which half of the flows.
 	 */
 	NAPI_TEST_RX,
+	/* schedule the NAPI once, and do not wait for its poll */
+	NAPI_TEST_SCHED,
 };
 
 /* What a poll receives */
@@ -1620,6 +1622,15 @@ __bpf_kfunc s64 bpf_kfunc_napi_test_ctl(u32 op)
 		break;
 	case NAPI_TEST_POLLS:
 		ret = atomic64_read(&napi_test_polls);
+		break;
+	case NAPI_TEST_SCHED:
+		if (!napi_test_listed) {
+			ret = -ENODEV;
+			break;
+		}
+		local_bh_disable();
+		napi_schedule(&napi_test);
+		local_bh_enable();
 		break;
 	default:
 		ret = -EINVAL;
