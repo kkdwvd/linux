@@ -192,6 +192,12 @@ static const struct {
 	{ "case_ok_queue_type_kfunc" },
 	{ "case_queue_no_type_kfunc",
 	  "calling kernel function bpf_kfunc_coro_result is not allowed" },
+	{ "case_serve_tail_calls",
+	  "tail_calls are not allowed in a program of a computation graph: it is an entry of a path" },
+	{ "open_tail_calls",
+	  "tail_calls are not allowed in a program of a computation graph: it calls a kfunc of a path" },
+	{ "frame_tail_calls",
+	  "tail_calls are not allowed in a program of a computation graph: it has a coroutine" },
 };
 
 static char log_buf[1 << 20];

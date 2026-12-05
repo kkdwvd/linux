@@ -209,6 +209,31 @@ out:
 	local_bh_run__destroy(skel);
 }
 
+/*
+ * The target of a tail call is verified with the context of its own entry, and it runs in
+ * place of its caller: neither sees the regions of the other. A program with a region makes
+ * no tail call, see progs/local_bh.c, and no program array takes it.
+ */
+static void tail_calls(void)
+{
+	struct local_bh_run *skel = load_run();
+	__u32 key = 0, fd;
+	int map;
+
+	if (!skel)
+		return;
+	map = bpf_map_create(BPF_MAP_TYPE_PROG_ARRAY, "jmp", sizeof(key), sizeof(fd), 1, NULL);
+	if (!ASSERT_OK_FD(map, "bpf_map_create"))
+		goto out;
+	fd = bpf_program__fd(skel->progs.unwound_in_regions);
+	ASSERT_EQ(bpf_map_update_elem(map, &key, &fd, 0), -EINVAL, "a program with a region");
+	fd = bpf_program__fd(skel->progs.task_sections);
+	ASSERT_OK(bpf_map_update_elem(map, &key, &fd, 0), "a program without a region");
+	close(map);
+out:
+	local_bh_run__destroy(skel);
+}
+
 static void run_tests(void)
 {
 	if (test__start_subtest("unwound_in_regions"))
@@ -219,6 +244,8 @@ static void run_tests(void)
 		timer_waits();
 	if (test__start_subtest("extension"))
 		extension();
+	if (test__start_subtest("tail_calls"))
+		tail_calls();
 }
 
 #else
