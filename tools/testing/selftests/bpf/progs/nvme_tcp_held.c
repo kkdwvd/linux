@@ -10,6 +10,7 @@
  * Syscall programs that are bound to arrive() serve the queue: with bottom halves off, they
  * take a continuation out and call it, and the continuation sends the request. A test run
  * does that, or the executor, a BPF kernel thread that also runs the turns of the queue.
+ * Such a program names arrive() with __coro_prog(), and libbpf loads it bound to arrive().
  * See prog_tests/nvme_tcp_held.c.
  */
 #include <vmlinux.h>
@@ -264,20 +265,23 @@ static __always_inline int take_held(struct held_args *args, int what)
 	return done;
 }
 
-/* The test binds the programs that take continuations out to arrive(), whose frames they call. */
+/* The programs that take continuations out are bound to arrive(), whose frames they call. */
 SEC("syscall")
+__coro_prog(arrive)
 int resume_held(struct held_args *args)
 {
 	return take_held(args, TAKE_RESUME);
 }
 
 SEC("syscall")
+__coro_prog(arrive)
 int destroy_held(struct held_args *args)
 {
 	return take_held(args, TAKE_DESTROY);
 }
 
 SEC("syscall")
+__coro_prog(arrive)
 int drop_held(struct held_args *args)
 {
 	return take_held(args, TAKE_DROP);
@@ -341,6 +345,7 @@ int BPF_PROG(see_detach, void *kdata)
 }
 
 SEC("syscall")
+__coro_prog(arrive)
 int hold_in_hand(struct held_args *args)
 {
 	struct bpf_nvme_tcp_cont *cont;
@@ -591,8 +596,9 @@ static struct task_struct *take(void)
 	return bpf_kptr_xchg(&slot->task, NULL);
 }
 
-/* The test binds this program to arrive() as well: the body of the thread is code of it. */
+/* Bound to arrive() as well: the body of the thread is code of this program. */
 SEC("syscall")
+__coro_prog(arrive)
 int create_executor(struct held_args *args)
 {
 	struct task_struct *task;
