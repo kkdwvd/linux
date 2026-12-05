@@ -253,13 +253,19 @@ static void test_none(struct copy_test *t)
 
 /*
  * The extension has no run(): the kernel cuts as many pieces as the label says, which is
- * two, and both threads copy pieces beside the sender.
+ * two, and both threads copy pieces beside the sender. A thread copies a piece if it takes it
+ * out before the sender takes it back, which is the keep of the batch after the sender's own
+ * piece. A thread that wakes later than that copies nothing, so the transfer is repeated
+ * until both threads have copied.
  */
 static void test_label(struct copy_test *t)
 {
 	struct sock_copy__bss *bss = t->skel->bss;
+	int i;
 
-	transfer(t);
+	for (i = 0; i < 20 && (!bss->pieces[0] || !bss->pieces[1]); i++)
+		if (!transfer(t))
+			break;
 	ASSERT_GT(bss->pieces[0], 0, "pieces_q0");
 	ASSERT_GT(bss->pieces[1], 0, "pieces_q1");
 	ASSERT_EQ(bss->cut_runs, 0, "cut_runs");
