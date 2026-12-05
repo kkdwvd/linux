@@ -10,10 +10,11 @@
  * queues. The test checks what arrives, byte by byte, and who pushed it: the threads, from
  * the resume function of a take or from its destroy function, the sender where the extension
  * leaves a take to it, and the kernel for a take that a thread drops, that nobody serves for
- * the lease of the queue, and that is pending when the extension goes away. Nobody pushes for
- * a take whose subflow leaves its connection, and the subflow does not leave while a thread
- * has its take. A take that a thread ended pushes nothing once its subflow has left. A plain
- * TCP connection cannot ask. A task without CAP_NET_ADMIN loads no program of the extension.
+ * the lease of the queue, that is pending when its thread ends, and that is pending when the
+ * extension goes away. Nobody pushes for a take whose subflow leaves its connection, and the
+ * subflow does not leave while a thread has its take. A take that a thread ended pushes
+ * nothing once its subflow has left. A plain TCP connection cannot ask. A task without
+ * CAP_NET_ADMIN loads no program of the extension.
  *
  * The programs of progs/mptcp_take_fail.c leave the graph of the take, and the verifier does
  * not load them.
@@ -608,6 +609,110 @@ static void test_closing(struct take_test *t, int listen_fd)
 	bpf_link__destroy(link);
 }
 
+static __u64 now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+/* Start the two workers again, and wait until each has asked its instance. */
+static bool new_workers(struct take_test *t)
+{
+	int i;
+
+	t->skel->bss->idle = false;
+	for (i = 0; i < 2; i++)
+		if (!ASSERT_OK(run_prog(t->skel->progs.create_worker, i), "create_worker"))
+			return false;
+	return ASSERT_TRUE(set_idle(t, false), "asked_again");
+}
+
+/*
+ * The threads end with a take pending. Each thread found its instance empty last and is its
+ * server, so the keeper gives the take back where the body of the thread ends, and the
+ * kernel pushes: the data does not wait for the lease of the queue, which is 1 s. From then
+ * on the instances take nothing, and the sender pushes. New threads ask, and the instances
+ * take takes again.
+ *
+ * A test that takes the time of the lease to stop the threads finds the take back for the
+ * lease. It checks nothing then, and the caller tries again.
+ *
+ * Returns 1 if the threads ended with the take pending, 0 if the test was too slow, and -1 if
+ * it cannot go on.
+ */
+static int server_once(struct take_test *t)
+{
+	struct mptcp_take__bss *bss = t->skel->bss;
+	__u64 server, other, takes, stop_ns, back_ns;
+	long back, queued, here;
+	int i;
+
+	/* Each worker has asked its instance, in which nothing waits yet, and asks no more. */
+	if (!ASSERT_TRUE(set_idle(t, false), "asked") || !ASSERT_TRUE(set_idle(t, true), "idle"))
+		return -1;
+	back = mib("TakeBack");
+	queued = mib("TakeQueued");
+	server = bss->back_server;
+	other = bss->back_other;
+	if (!ASSERT_EQ(send(t->client, t->buf, WRITE, 0), WRITE, "send"))
+		return -1;
+
+	stop_ns = now_ns();
+	ASSERT_OK(run_prog(t->skel->progs.stop_worker, 0), "stop_worker");
+	ASSERT_OK(run_prog(t->skel->progs.stop_worker, 1), "stop_worker");
+	for (i = 0; i < 3000 && bss->back_server == server && bss->back_other == other; i++)
+		usleep(1000);
+	back_ns = now_ns();
+	ASSERT_TRUE(recv_check(t->server, WRITE), "recv_check");
+	for (i = 0; i < 3000 && mib("TakeBack") - back != mib("TakeQueued") - queued; i++)
+		usleep(1000);
+	if (bss->back_other != other) {
+		printf("%s: too slow: %llu takes back for the end of their threads, %llu for the lease\n",
+		       __func__, bss->back_server - server, bss->back_other - other);
+		return new_workers(t) ? 0 : -1;
+	}
+	/* Every take of the send came back for the end of its thread. */
+	ASSERT_GT(mib("TakeQueued"), queued, "take_pending");
+	ASSERT_EQ(bss->back_server - server, mib("TakeQueued") - queued,
+		  "back_at_the_end_of_the_threads");
+	ASSERT_EQ(mib("TakeBack") - back, mib("TakeQueued") - queued, "handback");
+	printf("%s: %llu takes back %llu us after the stop of their threads\n", __func__,
+	       bss->back_server - server, (back_ns - stop_ns) / 1000);
+
+	/* Nobody asks the instances: they take nothing, and the sender pushes. */
+	queued = mib("TakeQueued");
+	here = mib("TakeHere");
+	transfer(t, SMALL, WRITE, NULL);
+	ASSERT_EQ(mib("TakeQueued"), queued, "took_nothing");
+	ASSERT_GT(mib("TakeHere"), here, "pushed_here");
+
+	if (!new_workers(t))
+		return -1;
+	takes = bss->takes[0] + bss->takes[1];
+	transfer(t, TOTAL, WRITE, NULL);
+	ASSERT_GT(mib("TakeQueued"), queued, "takes_takes_again");
+	ASSERT_GT(bss->takes[0] + bss->takes[1], takes, "takes");
+	return 1;
+}
+
+/* A kernel that waits for the lease at the end of a thread is too slow at every try. */
+static void test_server(struct take_test *t)
+{
+	struct bpf_link *link;
+	int i, ret = 0;
+
+	link = bpf_program__attach(t->skel->progs.take_back);
+	if (!ASSERT_OK_PTR(link, "attach_back"))
+		return;
+	for (i = 0; i < 5 && !ret; i++)
+		ret = server_once(t);
+	ASSERT_EQ(ret, 1, "threads_ended_with_a_take_pending");
+	t->skel->bss->idle = false;
+	bpf_link__destroy(link);
+}
+
 /*
  * The extension goes away with takes pending: the kernel pushes for them. After that the
  * sender pushes.
@@ -796,6 +901,8 @@ void serial_test_mptcp_take(void)
 		test_held(&t, listen_fd);
 	if (test__start_subtest("closing"))
 		test_closing(&t, listen_fd);
+	if (test__start_subtest("server"))
+		test_server(&t);
 	if (test__start_subtest("detach"))
 		test_detach(&t, &link);
 out:
