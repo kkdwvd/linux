@@ -867,6 +867,14 @@ struct bpf_func_state {
 #define MAX_CALL_FRAMES 32
 /* What the interpreter has stack for. A longer chain of calls requires the JIT. */
 #define MAX_CALL_FRAMES_INTERP 16
+/*
+ * How deep the RCU and preempt sections of a program nest, over all its functions that are on
+ * the stack at a time. The preempt count has 8 bits for the preempt sections, and without
+ * CONFIG_PREEMPT_RCU for the RCU sections as well. Lockdep has room for 48 held locks of a task,
+ * and an RCU section is one. The rest is for the kernel, and for the programs that run on top
+ * of this one.
+ */
+#define BPF_MAX_SECTION_DEPTH 16
 
 /* Maximum number of bpf_reg_state objects that can exist at once */
 #define MAX_STACK_ARG_SLOTS (MAX_BPF_STATIC_FUNC_ARGS - MAX_BPF_FUNC_REG_ARGS)
@@ -1584,6 +1592,15 @@ struct bpf_subprog_info {
 	/* a callback that takes a stack in arena, like the main program does */
 	bool arena_stack_entry: 1;
 	u8 arg_slot_cnt:4;
+	/*
+	 * How deep RCU and preempt sections nest in the function, and for a global function how
+	 * deep its callers are in them where they call it. The states count both, from where the
+	 * function that is verified apart from its callers starts. section_entry is what all the
+	 * callers add to that, see check_section_depth().
+	 */
+	u8 section_depth;
+	u8 caller_section_depth;
+	u8 section_entry;
 
 	enum priv_stack_mode priv_stack_mode;
 	struct bpf_subprog_arg_info args[MAX_BPF_FUNC_ARGS];
