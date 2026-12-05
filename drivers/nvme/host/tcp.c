@@ -266,6 +266,7 @@ static DEFINE_STATIC_KEY_FALSE(nvme_tcp_ext_key);
 static DEFINE_STATIC_KEY_FALSE(nvme_tcp_bpf_key);
 static void nvme_tcp_ext_arrive(struct request *rq, bool last);
 static void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue);
+static void nvme_tcp_bpf_wait_queue(struct nvme_tcp_queue *queue);
 static void nvme_tcp_ext_start_queue(struct nvme_tcp_queue *queue);
 static void nvme_tcp_ext_bound(u32 ctrl, u32 qid);
 static bool nvme_tcp_ext_timeout(struct request *rq);
@@ -2409,6 +2410,10 @@ static void nvme_tcp_wait_queue(struct nvme_ctrl *nctrl, int qid)
 	struct nvme_tcp_queue *queue = &ctrl->queues[qid];
 	int timeout = 100;
 
+#ifdef NVME_TCP_BPF
+	if (static_branch_unlikely(&nvme_tcp_bpf_key))
+		nvme_tcp_bpf_wait_queue(queue);
+#endif
 	while (timeout > 0) {
 		if (!test_bit(NVME_TCP_Q_ALLOCATED, &queue->flags) ||
 		    !sk_wmem_alloc_get(queue->sock->sk))
@@ -4196,7 +4201,7 @@ static noinline void nvme_tcp_ext_arrive(struct request *rq, bool last)
  *
  * The caller is in a read section of RCU, or it is a callback of the keeper. A queue that
  * stops waits for both before it cancels its work for the last time, see
- * nvme_tcp_bpf_stop_queue().
+ * nvme_tcp_bpf_stop_queue() and nvme_tcp_bpf_wait_queue().
  */
 static void nvme_tcp_ext_queue(struct nvme_tcp_request *req)
 {
@@ -4214,8 +4219,8 @@ static void nvme_tcp_ext_queue(struct nvme_tcp_request *req)
  *
  * The caller is in a read section of RCU. A continuation and a destroy function run with
  * bottom halves off, and bpf_nvme_tcp_drop() enters one. The keeper stops counting the
- * request where bpf_coro_queue_done() returns, and a close of the instance waits for these
- * sections, see bpf_coro_queue_synchronize().
+ * request where bpf_coro_queue_done() returns. The stop of the queue and a detach wait for
+ * these sections behind the shut of the instance, see bpf_coro_queue_synchronize().
  */
 static void nvme_tcp_ext_give(struct nvme_tcp_request *req)
 {
@@ -4255,29 +4260,35 @@ static struct bpf_coro_instance *nvme_tcp_held_of(u32 ctrl, u32 qid)
 }
 
 /*
+ * The state of RCU after the last shut of an instance of the queue "held" at the stop of a
+ * queue, see nvme_tcp_bpf_wait_queue(). Written with nvme_tcp_ext_mutex held, so it only moves
+ * on.
+ */
+static unsigned long nvme_tcp_ext_shut;
+
+/*
  * A queue stops. LIVE is clear, the socket is shut down, and the work of the queue was
  * cancelled. An extension may have requests of the queue: they wait in the queue "held", or a
  * program has them in its hands. They have to be on the list of the queue before the tag set
- * is cancelled, and nothing of the extension may queue the work of the queue after this.
+ * is cancelled, and nothing of the extension may queue the work of the queue after the stop.
  *
- * Close the instance of the queue. The keeper gives back what waits. It waits for the
- * programs that hold a continuation, and for the kfuncs that take a request from them. A
- * program does not sleep with a continuation, so that wait is short. A timeout that takes a
- * request back queues it in a read section of RCU, see nvme_tcp_ext_timeout(), so wait for
- * those sections as well. Then the work is cancelled once more: code that saw the queue live
- * may have queued it.
+ * The stop has two steps, like the driver's: nvme_tcp_stop_io_queues() stops every queue, and
+ * then waits for every queue. This is the first step. It shuts the instance of the queue. The
+ * keeper gives back what waits, and it waits for the programs that hold a continuation. A
+ * program does not sleep with a continuation, so that wait is short. The second step is
+ * nvme_tcp_bpf_wait_queue().
  *
- * A closed instance takes no request, and bpf_nvme_tcp_hold() declines for a queue that is not
+ * A shut instance takes no request, and bpf_nvme_tcp_hold() declines for a queue that is not
  * live, so nothing of the queue waits or is in the hands of a program after this.
  *
  * A BPF thread that the queue is bound to may be in a turn of the queue. The turn sends and
  * completes requests, and it queues the work of the queue for an R2T. So the stop waits for
  * the turn first.
  *
- * This runs for every queue that stops once an extension was attached or a queue was bound,
- * also when nothing is attached or bound now. A detach or an unbind has waited for the same
- * things then, but the work that was queued in between may have come after the cancellation
- * by the driver.
+ * Both steps run for every queue that stops once an extension was attached or a queue was
+ * bound, also when nothing is attached or bound now. A detach or an unbind has waited for the
+ * same things then, but the work that was queued in between may have come after the
+ * cancellation by the driver.
  */
 static noinline void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue)
 {
@@ -4290,10 +4301,30 @@ static noinline void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue)
 	mutex_lock(&nvme_tcp_ext_mutex);
 	ext = nvme_tcp_ext_locked();
 	if (ext && ext->ctrl == queue->ctrl) {
-		bpf_coro_instance_close(&ext->held[qid]);
-		synchronize_rcu();
+		bpf_coro_instance_shut(&ext->held[qid]);
+		WRITE_ONCE(nvme_tcp_ext_shut, get_state_synchronize_rcu());
 	}
 	mutex_unlock(&nvme_tcp_ext_mutex);
+}
+
+/*
+ * The second step of the stop of a queue. Code that had a request of the queue when its
+ * instance was shut may still queue the request, in a read section of RCU: a kfunc that took
+ * it from a program, and a timeout that took it back, see nvme_tcp_ext_timeout(). So wait for
+ * a grace period since the shut. Then cancel the work once more: code that saw the queue live
+ * may have queued it.
+ *
+ * nvme_tcp_ext_shut is the state of RCU after the last shut of any queue, and a grace period
+ * since then is one since the shut of this queue. The queues of a controller are shut one
+ * after the other before the first of them comes here. So the first one waits for the grace
+ * period, and the others find that it has passed: a controller stops with one grace period,
+ * however many queues it has.
+ */
+static noinline void nvme_tcp_bpf_wait_queue(struct nvme_tcp_queue *queue)
+{
+	if (!nvme_tcp_queue_id(queue) || !test_bit(NVME_TCP_Q_ALLOCATED, &queue->flags))
+		return;
+	cond_synchronize_rcu(READ_ONCE(nvme_tcp_ext_shut));
 	cancel_work_sync(&queue->io_work);
 }
 
@@ -4320,8 +4351,8 @@ static noinline void nvme_tcp_ext_start_queue(struct nvme_tcp_queue *queue)
  * thread that takes nothing out lets a lease run out, and the queue stalls again.
  *
  * bpf_coro_instance_open() also opens a closed instance, and only the instance of a live queue
- * is open. A stop clears LIVE before it closes the instance under the mutex, so a queue that is
- * live here is closed after this, if it stops.
+ * is open. A stop clears LIVE before it shuts the instance under the mutex, so a queue that is
+ * live here is shut after this, if it stops.
  */
 static noinline void nvme_tcp_ext_bound(u32 ctrl, u32 qid)
 {
@@ -4386,7 +4417,7 @@ static struct nvme_tcp_ctrl *nvme_tcp_ext_get_ctrl(u32 instance)
 
 /*
  * Every instance starts open. A queue that is not live holds nothing all the same, see
- * bpf_nvme_tcp_hold(), and a queue that stops from here on closes its instance: the key of
+ * bpf_nvme_tcp_hold(), and a queue that stops from here on shuts its instance: the key of
  * nvme_tcp_bpf_stop_queue() is on before the attachment is published.
  */
 static int bpf_nvme_tcp_ops_reg(void *kdata, struct bpf_link *link)
@@ -4436,13 +4467,14 @@ static int bpf_nvme_tcp_ops_reg(void *kdata, struct bpf_link *link)
 /*
  * The extension goes. No arrive() runs once it is unpublished and its readers are gone. The
  * keeper then gives back every request that waits, and waits for the programs that hold a
- * continuation, while the code of the frames is there. It also waits for the kfuncs that
- * still queue a request that they gave up, see bpf_coro_instance_close(). So the controller
- * and its queues may go once this returns.
+ * continuation, while the code of the frames is there: bpf_coro_instance_shut() for each
+ * instance. One grace period behind the last shut is the wait for all of them. It is for the
+ * kfuncs that still queue a request that they gave up, see bpf_coro_queue_synchronize(). So
+ * the controller and its queues may go once this returns.
  *
  * A timeout finds an instance through the link of its request, in a read section of RCU, see
- * nvme_tcp_ext_timeout(). No link leads to a closed instance, so the instances are freed a
- * grace period after the last close.
+ * nvme_tcp_ext_timeout(). No link leads to a shut instance, so the instances are freed after
+ * that grace period too, whether a shut asked for it or not.
  */
 static void bpf_nvme_tcp_ops_unreg(void *kdata, struct bpf_link *link)
 {
@@ -4458,8 +4490,8 @@ static void bpf_nvme_tcp_ops_unreg(void *kdata, struct bpf_link *link)
 	RCU_INIT_POINTER(nvme_tcp_ext, NULL);
 	synchronize_rcu();
 	for (qid = 1; qid < ext->nr_queues; qid++)
-		bpf_coro_instance_close(&ext->held[qid]);
-	synchronize_rcu();
+		bpf_coro_instance_shut(&ext->held[qid]);
+	bpf_coro_queue_synchronize(&nvme_tcp_held_queue);
 	static_branch_dec(&nvme_tcp_ext_key);
 	static_call_update(nvme_tcp_ext_arrive_call, nvme_tcp_ext_no_arrive);
 	mutex_unlock(&nvme_tcp_ext_mutex);
@@ -4635,8 +4667,8 @@ __bpf_kfunc void bpf_nvme_tcp_drop(struct bpf_nvme_tcp_cont *cont)
 {
 	/*
 	 * The kfunc ends the request in line, like bpf_nvme_tcp_send(). A program can drop a
-	 * continuation in no read section, and a close of the instance waits for a read section
-	 * of RCU, see bpf_coro_queue_drop().
+	 * continuation in no read section, and what follows the shut of the instance waits for
+	 * a read section of RCU, see bpf_coro_instance_shut().
 	 */
 	rcu_read_lock();
 	nvme_tcp_ext_give(blk_mq_rq_to_pdu(blk_mq_frame_rq(cont)));
@@ -4744,6 +4776,8 @@ static void __init nvme_tcp_ext_init(void)
 
 	/* The code of an extension reads the bounds of the queue "held" from BTF. */
 	BTF_TYPE_EMIT_ENUM(BPF_NVME_TCP_HELD_LEVELS);
+	/* No instance was shut yet, and a queue that stops waits for no grace period. */
+	nvme_tcp_ext_shut = get_completed_synchronize_rcu();
 	nvme_tcp_rq_graph.owner = THIS_MODULE;
 	nvme_tcp_held_queue.wq = nvme_tcp_wq;
 	err = bpf_computation_graph_register(&nvme_tcp_rq_graph);
