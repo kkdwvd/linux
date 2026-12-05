@@ -57,9 +57,24 @@ static __always_inline void coro_call(void *coro, int slot)
 #define coro_resume(coro)	coro_call(coro, 0)
 #define coro_destroy(coro)	coro_call(coro, 1)
 
+/*
+ * The verifier refuses a second frame in a packet that has one. It verifies a global function
+ * on its own and does not see the frame of the caller there, so the buffer refuses.
+ */
+__noinline int place_again(struct xdp_md *ctx)
+{
+	__u64 *g = bpf_coro_frame_alloc_xdp(FRAME_SIZE, ctx);
+
+	if (!g)
+		return 0;
+	got_again++;
+	g[0] = 100;
+	return 1;
+}
+
 static __always_inline int place(struct xdp_md *ctx)
 {
-	__u64 *f, *g;
+	__u64 *f;
 
 	f = bpf_coro_frame_alloc_xdp(FRAME_SIZE, ctx);
 	if (!f)
@@ -69,11 +84,7 @@ static __always_inline int place(struct xdp_md *ctx)
 	f[0] = 1;
 	f[7] = 2;
 	/* the buffer lends once */
-	g = bpf_coro_frame_alloc_xdp(FRAME_SIZE, ctx);
-	if (g) {
-		got_again++;
-		g[0] = 100;
-	}
+	place_again(ctx);
 	sum += f[0] + f[7];
 	return verdict;
 }

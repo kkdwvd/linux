@@ -1750,6 +1750,15 @@ union bpf_attr {
 		 * frame of its own.
 		 */
 		__u32		coro_prog_fd;
+		/*
+		 * The form for several programs: coro_prog_fds points to
+		 * coro_prog_cnt file descriptors, up to 8, and coro_prog_fd
+		 * is 0. This program calls the frames of each of them that it
+		 * takes out of a queue of a computation graph. It shares the
+		 * maps that hold parked frames with one of them.
+		 */
+		__u32		coro_prog_cnt;
+		__aligned_u64	coro_prog_fds;
 	};
 
 	struct { /* anonymous struct used by BPF_OBJ_* commands */

@@ -452,6 +452,52 @@ int park_kfunc_of_other_type(struct __sk_buff *ctx)
 	return park_xdp(kfunc_of_tc_fn, free_fn);
 }
 
+/*
+ * The context argument of a kfunc is that of the type too. A syscall program has no struct
+ * xdp_md, and the continuation of a frame that it parks for XDP has none either: memory of
+ * the program is no context of an XDP program.
+ */
+static __noinline __used void fakes_xdp_md_fn(void *frame)
+{
+	struct xdp_md fake = {};
+	struct bpf_dynptr ptr;
+
+	bpf_coro_frame_free(frame);
+	bpf_dynptr_from_xdp(&fake, 0, &ptr);
+}
+
+SEC("syscall")
+__failure __msg("R1 type=fp expected=ctx")
+int park_ctx_kfunc_of_type(void *ctx)
+{
+	return park_xdp(fakes_xdp_md_fn, free_fn);
+}
+
+/*
+ * The kfunc itself is the one that the type has. The sets of an XDP program do not have
+ * bpf_kfunc_implicit_arg(), and those of a syscall program give it an implicit argument: the
+ * continuation passes it.
+ */
+extern int bpf_kfunc_implicit_arg(int a) __weak __ksym;
+
+int implicit_arg_ret;
+
+static __noinline __used void implicit_arg_fn(void *frame)
+{
+	bpf_coro_frame_free(frame);
+	implicit_arg_ret = bpf_kfunc_implicit_arg(5);
+}
+
+SEC("xdp")
+__success
+__xlated("w1 = 5")
+__xlated("r2 = 0x{{[0-9a-f]+}}")
+__xlated("call kernel-function")
+int park_implicit_arg_of_type(struct xdp_md *ctx)
+{
+	return park_sys(implicit_arg_fn);
+}
+
 /* The function that was loaded from a frame is called with that frame */
 SEC("xdp")
 __failure __msg("R1 has to be the pointer that holds the frame")

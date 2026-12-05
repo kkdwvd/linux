@@ -236,6 +236,18 @@ enum libbpf_tristate {
 #define __arg_untrusted __attribute((btf_decl_tag("arg:untrusted")))
 #define __arg_arena __attribute((btf_decl_tag("arg:arena")))
 
+/*
+ * The program calls coroutine frames of the program @prog of the same object: frames that
+ * @prog parked or suspended into a queue. bpf_object__load() loads @prog first and binds this
+ * program to it, see bpf_program__set_coro_prog_fd(). It goes on the function of the program,
+ * once for each such program:
+ *
+ *	SEC("syscall")
+ *	__coro_prog(entry)
+ *	int serve(void *ctx)
+ */
+#define __coro_prog(prog) __attribute__((btf_decl_tag("coro_prog:" #prog)))
+
 #ifndef ___bpf_concat
 #define ___bpf_concat(a, b) a ## b
 #endif

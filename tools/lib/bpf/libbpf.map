@@ -479,5 +479,6 @@ LIBBPF_1.9.0 {
 		bpf_program__load;
 		bpf_program__load_strategy;
 		bpf_program__set_coro_prog_fd;
+		bpf_program__set_coro_prog_fds;
 		bpf_program__set_load_strategy;
 } LIBBPF_1.8.0;

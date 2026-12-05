@@ -10,6 +10,7 @@
 #include <linux/types.h>
 #include <linux/slab.h>
 #include <linux/bpf.h>
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro.h>
 #include <linux/bpf_unwind.h>
 #include <linux/btf.h>
@@ -228,7 +229,11 @@ static bool is_kfunc_arg_coro_offer(const struct btf *btf, const struct btf_para
 static enum bpf_prog_type state_prog_type(const struct bpf_verifier_env *env,
 					  const struct bpf_verifier_state *st);
 static enum bpf_prog_type coro_handle_type(const struct bpf_reg_state *reg);
-static enum bpf_prog_type coro_park_type(const struct bpf_insn *insn);
+static bool coro_handle_sleeps(const struct bpf_reg_state *reg);
+static enum bpf_prog_type coro_park_type(struct bpf_verifier_env *env, const struct bpf_insn *insn);
+static enum bpf_prog_type coro_park_kfunc_type(const struct bpf_insn *insn);
+static int check_compute_resumer(struct bpf_verifier_env *env, u8 path,
+				 const struct bpf_compute_queue *q);
 static inline bool in_sleepable_context(struct bpf_verifier_env *env);
 static bool in_rcu_callback(struct bpf_verifier_env *env);
 static const char *non_sleepable_context_description(struct bpf_verifier_env *env);
@@ -559,6 +564,7 @@ static bool is_call_rcu_kfunc(u32 btf_id);
 static bool is_callback_calling_kfunc(u32 btf_id);
 
 static bool is_bpf_wq_set_callback_kfunc(u32 btf_id);
+static bool is_bpf_kthread_create_kfunc(u32 btf_id);
 static bool is_task_work_add_kfunc(u32 func_id);
 
 static bool is_sync_callback_calling_function(enum bpf_func_id func_id)
@@ -602,9 +608,10 @@ static bool is_async_cb_sleepable(struct bpf_verifier_env *env, struct bpf_insn 
 	if (bpf_pseudo_kfunc_call(insn) && insn->off == 0 && is_call_rcu_kfunc(insn->imm))
 		return false;
 
-	/* bpf_wq and bpf_task_work callbacks are always sleepable. */
+	/* bpf_wq, bpf_task_work and bpf_kthread callbacks are always sleepable. */
 	if (bpf_pseudo_kfunc_call(insn) && insn->off == 0 &&
-	    (is_bpf_wq_set_callback_kfunc(insn->imm) || is_task_work_add_kfunc(insn->imm)))
+	    (is_bpf_wq_set_callback_kfunc(insn->imm) || is_task_work_add_kfunc(insn->imm) ||
+	     is_bpf_kthread_create_kfunc(insn->imm)))
 		return true;
 
 	verifier_bug(env, "unhandled async callback in is_async_cb_sleepable");
@@ -1743,7 +1750,10 @@ static void release_reference_state(struct bpf_verifier_state *state, int idx)
 	return;
 }
 
-/* bpf_rcu_read_unlock() or bpf_preempt_enable() is done, see release_reference_state() */
+/*
+ * bpf_rcu_read_unlock(), bpf_preempt_enable() or bpf_local_bh_enable() is done, see
+ * release_reference_state()
+ */
 static void release_context_state(struct bpf_verifier_state *state)
 {
 	struct bpf_func_state *frame;
@@ -1754,6 +1764,7 @@ static void release_context_state(struct bpf_verifier_state *state)
 		frame->entry_rcu_locks = min(frame->entry_rcu_locks, state->active_rcu_locks);
 		frame->entry_preempt_locks = min(frame->entry_preempt_locks,
 						 state->active_preempt_locks);
+		frame->entry_bh_locks = min(frame->entry_bh_locks, state->active_bh_locks);
 	}
 }
 
@@ -1785,6 +1796,247 @@ static struct bpf_reference_state *find_hosted_frame(struct bpf_verifier_state *
 		if (state->refs[i].type == REF_TYPE_HOSTED && state->refs[i].id == id)
 			return &state->refs[i];
 	return NULL;
+}
+
+/* Return the pointer reference with @id, or NULL. */
+static struct bpf_reference_state *ptr_ref_by_id(struct bpf_verifier_state *st, u32 id)
+{
+	int i;
+
+	for (i = 0; id && i < st->acquired_refs; i++)
+		if (st->refs[i].type == REF_TYPE_PTR && st->refs[i].id == id)
+			return &st->refs[i];
+	return NULL;
+}
+
+/*
+ * Return the reference with @id if it belongs to a computation graph: an invocation or a
+ * continuation. See "Computation graphs" below.
+ */
+static struct bpf_reference_state *compute_ref_by_id(struct bpf_verifier_state *st, u32 id)
+{
+	struct bpf_reference_state *ref = ptr_ref_by_id(st, id);
+
+	return ref && ref->compute.kind ? ref : NULL;
+}
+
+/* Return the computation graph reference that the pointer in @reg is, or NULL. */
+static struct bpf_reference_state *compute_ref(struct bpf_verifier_state *st,
+					       const struct bpf_reg_state *reg)
+{
+	return compute_ref_by_id(st, reg->id);
+}
+
+/*
+ * The program is one of a computation graph, because it does @why: it has a coroutine or
+ * calls a continuation, is an entry of a path or calls a kfunc of one, has a region of
+ * bpf_local_bh_disable(), or is bound to a program whose frames it calls.
+ *
+ * Such a program makes no tail call, and no program array takes it. The target of a tail
+ * call is verified with the context of its own entry, and runs in place of its caller: it
+ * sees neither a region that the caller is in nor the node of an invocation that the caller
+ * holds, and the caller sees nothing of what the target does. check_tail_calls() refuses the
+ * call, also in an extension of such a program, and prog_fd_array_get_ptr() the target.
+ */
+static void mark_compute_prog(struct bpf_verifier_env *env, const char *why)
+{
+	env->prog->aux->compute_prog = true;
+	if (!env->compute_prog_why)
+		env->compute_prog_why = why;
+}
+
+/*
+ * The program takes part in @path by itself: it is an entry or a server of the path, or it
+ * calls a kfunc of it. Count it once for the static key of the path, until it is freed, see
+ * bpf_compute_prog_get().
+ */
+static void count_compute_prog(struct bpf_verifier_env *env, u8 path)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+
+	if (aux->compute_paths & BIT(path - 1))
+		return;
+	aux->compute_paths |= BIT(path - 1);
+	bpf_compute_prog_get(path);
+}
+
+/*
+ * Return the context of the code of @st, as a set of BPF_COMPUTE_CTX_*. The first frame has
+ * the context that the code starts in. Nothing in a graph adds to it. Inside a region of
+ * bpf_local_bh_disable() the code also has BPF_COMPUTE_CTX_BH_OFF, so an edge or a queue that
+ * requires the property accepts it there.
+ */
+static u32 bpf_state_compute_ctx(const struct bpf_verifier_state *st)
+{
+	u32 ctx = st->frame[0]->compute_ctx;
+
+	if (st->active_bh_locks)
+		ctx |= BPF_COMPUTE_CTX_BH_OFF;
+	return ctx;
+}
+
+/* Check that the current code runs in a context with the properties in @need. */
+static int check_compute_ctx(struct bpf_verifier_env *env, u32 need, const char *what,
+			     const char *name)
+{
+	u32 have = bpf_state_compute_ctx(env->cur_state);
+	char miss[80], has[80];
+
+	if (!(need & ~have))
+		return 0;
+	bpf_compute_ctx_str(need & ~have, miss, sizeof(miss));
+	if (have)
+		verbose(env, "%s %s needs a context with %s, but this code runs in a context with %s\n",
+			what, name, miss, bpf_compute_ctx_str(have, has, sizeof(has)));
+	else
+		verbose(env, "%s %s needs a context with %s, but nothing is known about the context of this code\n",
+			what, name, miss);
+	return -EACCES;
+}
+
+/*
+ * Check that the code may leave its outermost region of bpf_local_bh_disable(), with
+ * @func_name. The context of a resource holds for as long as a program holds the resource, not
+ * only at the edge that takes it. Code whose entry or queue promises bottom halves off has the
+ * property throughout. Other code has it from the region, so the region does not end while
+ * an invocation of the state holds a resource that requires BPF_COMPUTE_CTX_BH_OFF. The
+ * program releases the resource first.
+ */
+static int check_compute_region_end(struct bpf_verifier_env *env, const char *func_name)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	const struct bpf_computation_graph *g;
+	const struct bpf_compute_derived *d;
+	u32 held, j;
+	int i;
+
+	if (st->active_bh_locks != 1 || (st->frame[0]->compute_ctx & BPF_COMPUTE_CTX_BH_OFF))
+		return 0;
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (st->refs[i].type != REF_TYPE_PTR ||
+		    st->refs[i].compute.kind != BPF_COMPUTE_REF_INVOCATION)
+			continue;
+		g = bpf_compute_path(st->refs[i].compute.path);
+		d = bpf_compute_derived(st->refs[i].compute.path);
+		if (!g || !d)
+			continue;
+		held = d->held[st->refs[i].compute.node];
+		for (j = 0; j < g->nr_res; j++) {
+			if (!(held & BIT(j)) || !(g->res[j].ctx & BPF_COMPUTE_CTX_BH_OFF))
+				continue;
+			verbose(env, "%s cannot end the region while the invocation of path %s holds resource %s, which needs bottom halves off\n",
+				func_name, g->name, g->res[j].name);
+			return -EACCES;
+		}
+	}
+	return 0;
+}
+
+static const char *compute_ref_str(const struct bpf_reference_state *ref)
+{
+	return ref->compute.kind == BPF_COMPUTE_REF_INVOCATION ? "an invocation" : "a continuation";
+}
+
+/*
+ * Return the queue of a continuation that @st holds, or NULL if it holds none. A program holds
+ * a continuation from the BPF_COMPUTE_DEQ kfunc that took it out of its queue until it calls
+ * or drops it.
+ */
+static const struct bpf_compute_queue *compute_held_handle(const struct bpf_verifier_state *st)
+{
+	const struct bpf_computation_graph *g;
+	int i;
+
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (st->refs[i].type != REF_TYPE_PTR ||
+		    st->refs[i].compute.kind != BPF_COMPUTE_REF_HANDLE)
+			continue;
+		g = bpf_compute_path(st->refs[i].compute.path);
+		if (g)
+			return &g->queues[st->refs[i].compute.queue];
+	}
+	return NULL;
+}
+
+/*
+ * Return an invocation that @st holds at a node where it must not wait, or NULL if it holds
+ * none. The lease of such a node is 0: a resource that the invocation holds there has a keep
+ * time of 0, see struct bpf_compute_resource.
+ */
+static const struct bpf_reference_state *compute_held_no_wait(const struct bpf_verifier_state *st)
+{
+	const struct bpf_compute_derived *d;
+	int i;
+
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (st->refs[i].type != REF_TYPE_PTR ||
+		    st->refs[i].compute.kind != BPF_COMPUTE_REF_INVOCATION)
+			continue;
+		d = bpf_compute_derived(st->refs[i].compute.path);
+		if (d && !d->lease[st->refs[i].compute.node])
+			return &st->refs[i];
+	}
+	return NULL;
+}
+
+/* Return the name of a resource among @res of @g that must not wait: its keep time is 0. */
+static const char *compute_no_wait_res(const struct bpf_computation_graph *g, u32 res)
+{
+	u32 i;
+
+	for (i = 0; i < g->nr_res; i++)
+		if ((res & BIT(i)) && !g->res[i].keep_ns)
+			return g->res[i].name;
+	return "(none)";
+}
+
+/*
+ * Does the code of @st run while a program holds what must not wait: a continuation that it
+ * took out of a queue, or an invocation with a resource whose keep time is 0? @st holds it
+ * itself, or @st is a global function that is verified for a caller that holds one, see
+ * BPF_FUNC_CTX_NO_SLEEP. An async callback that the function sets up is an invocation of its
+ * own.
+ */
+bool bpf_state_no_sleep(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st)
+{
+	return compute_held_handle(st) || compute_held_no_wait(st) ||
+	       (env->no_sleep && !st->frame[0]->in_async_callback_fn);
+}
+
+/*
+ * Code does not sleep while it holds a continuation that it took out of a queue. The
+ * invocation is not in the queue any more, so the kernel cannot take it back, and what waits
+ * for the invocation waits for the program. The program calls or drops the continuation
+ * first. The call of the continuation itself may sleep if its queue says so, see
+ * check_coro_callx(): that is the work of the path.
+ *
+ * Code does not sleep either while it holds an invocation with a resource whose keep time is
+ * 0. The graph says that such an invocation must not wait in a queue, and it waits as long
+ * in a program that sleeps. The program releases the resource first.
+ *
+ * in_sleepable_context() is false in such a state too. This check comes first where a call
+ * may sleep, because it names the reason.
+ */
+static int check_compute_sleep(struct bpf_verifier_env *env)
+{
+	const struct bpf_compute_queue *q = compute_held_handle(env->cur_state);
+	const struct bpf_reference_state *inv = compute_held_no_wait(env->cur_state);
+	const struct bpf_computation_graph *g;
+	u32 held;
+
+	if (q) {
+		verbose(env, "cannot sleep with a continuation of queue %s\n", q->name);
+	} else if (inv) {
+		g = bpf_compute_path(inv->compute.path);
+		held = bpf_compute_derived(inv->compute.path)->held[inv->compute.node];
+		verbose(env, "cannot sleep while the invocation of path %s holds resource %s, which must not wait\n",
+			g->name, compute_no_wait_res(g, held));
+	} else if (bpf_state_no_sleep(env, env->cur_state)) {
+		verbose(env, "cannot sleep in a global function that is called with a continuation of a queue or with a resource that must not wait\n");
+	} else {
+		return 0;
+	}
+	return -EACCES;
 }
 
 /* Is a coroutine frame in memory of @id, where 0 is the program context? */
@@ -1987,6 +2239,7 @@ int bpf_copy_verifier_state(struct bpf_verifier_env *env, struct bpf_verifier_st
 	dst_state->suspect_loops = src->suspect_loops;
 	dst_state->join_key = src->join_key;
 	dst_state->instance_id = src->instance_id;
+	dst_state->parked = src->parked;
 	dst_state->insn_idx = src->insn_idx;
 	dst_state->last_insn_idx = src->last_insn_idx;
 	for (i = 0; i <= src->curframe; i++) {
@@ -3051,6 +3304,26 @@ static struct btf *find_kfunc_desc_btf(struct bpf_verifier_env *env, s16 offset)
 	return btf_vmlinux ?: ERR_PTR(-ENOENT);
 }
 
+static struct btf *find_kfunc_desc_btf_cached(struct bpf_verifier_env *env, s16 offset);
+
+/*
+ * Return the index in fd_array of the BTF of a module, as the kfunc calls of the program name
+ * it. Returns 0 for vmlinux, and -ENOENT if no kfunc call of the program names @btf.
+ */
+int bpf_kfunc_btf_offset(struct bpf_verifier_env *env, const struct btf *btf)
+{
+	const struct bpf_insn *insn = env->prog->insnsi;
+	u32 i;
+
+	if (!btf_is_module(btf))
+		return 0;
+	for (i = 0; i < env->prog->len; i++, insn++)
+		if (bpf_pseudo_kfunc_call(insn) && insn->off > 0 &&
+		    find_kfunc_desc_btf_cached(env, insn->off) == btf)
+			return insn->off;
+	return -ENOENT;
+}
+
 static struct btf *find_kfunc_desc_btf_cached(struct bpf_verifier_env *env, s16 offset)
 {
 	int i = bpf_index_find(&env->kfunc_index, kfunc_key(0, offset, false));
@@ -3159,11 +3432,107 @@ static int fetch_kfunc_meta(struct bpf_verifier_env *env,
 static int gen_kfunc_arg_proto(struct bpf_verifier_env *env, struct bpf_call_arg_meta *meta,
 			       const struct btf_func_model *fm, struct bpf_func_proto *proto);
 
-int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
+/*
+ * Describe the kfunc @kfunc as the type of program that it was fetched for sees it: @model is
+ * the call for the JIT, and @proto is what the verifier asks of each argument. Both start as
+ * zeroes.
+ *
+ * The flags of a kfunc are those of the sets of that type, see btf_kfunc_flags(). They say
+ * whether the kfunc has implicit arguments, and with that which prototype it has, and what it
+ * releases. Its context argument is that of the type too.
+ */
+static int describe_kfunc(struct bpf_verifier_env *env, const struct bpf_kfunc_meta *kfunc,
+			  struct btf_func_model *model, struct bpf_func_proto *proto)
 {
 	struct bpf_call_arg_meta meta;
+	int err;
+
+	err = btf_distill_func_proto(&env->log, kfunc->btf, kfunc->proto, kfunc->name, model);
+	if (err)
+		return err;
+	if (model->ret_size > 8) {
+		if (kfunc->flags && (*kfunc->flags & KF_FASTCALL)) {
+			verbose(env, "kfunc %s with >8-byte return is not supported with KF_FASTCALL\n",
+				kfunc->name);
+			return -EOPNOTSUPP;
+		}
+		if (!bpf_jit_supports_kfunc_ret_reg_pair()) {
+			verbose(env, "kfunc %s with >8-byte return is not supported by JIT\n",
+				kfunc->name);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	memset(&meta, 0, sizeof(meta));
+	meta.btf = kfunc->btf;
+	meta.func_id = kfunc->id;
+	meta.func_proto = kfunc->proto;
+	meta.func_name = kfunc->name;
+	meta.kfunc_flags = kfunc->flags ? *kfunc->flags : 0;
+
+	return gen_kfunc_arg_proto(env, &meta, model, proto);
+}
+
+/* The type of program that asks about a kfunc now, see bpf_state_prog(). */
+static enum bpf_prog_type kfunc_asked_as(const struct bpf_verifier_env *env)
+{
+	return env->pad_prog_type ?: state_prog_type(env, env->cur_state);
+}
+
+/*
+ * A kfunc has one descriptor in a program, see describe_kfunc(). bpf_add_kfunc_call() makes it
+ * before a state is there, as the program's own type sees the kfunc. Code that is verified as
+ * another type, like the continuation of a frame that is parked for that type, may see another
+ * kfunc. The sets of its type may give the kfunc flags where those of the program's own type
+ * do not have the kfunc at all, and then it has implicit arguments that the descriptor lacks.
+ * Its context argument is that of its own type.
+ *
+ * So the code that calls the kfunc first decides: the descriptor is made again as its type
+ * sees the kfunc. Code of every other type has to see the same kfunc then, like the helper of
+ * a call that states of two types get to, see note_helper_prog_type(). The caller has checked
+ * that code of this type may call the kfunc.
+ */
+int bpf_kfunc_desc_as_state(struct bpf_verifier_env *env, u32 func_id, u16 offset)
+{
+	struct bpf_kfunc_desc *desc = find_kfunc_desc(env, func_id, offset);
+	enum bpf_prog_type type = kfunc_asked_as(env);
+	struct btf_func_model model;
+	struct bpf_func_proto proto;
+	struct bpf_kfunc_meta kfunc;
+	int err;
+
+	if (verifier_bug_if(!desc, env, "kfunc descriptor not found for func_id %u", func_id))
+		return -EFAULT;
+	if (desc->prog_types & BIT_ULL(type)) {
+		desc->called = true;
+		return 0;
+	}
+	/* like the descriptor, so that the two compare byte by byte */
+	memset(&model, 0, sizeof(model));
+	memset(&proto, 0, sizeof(proto));
+	err = fetch_kfunc_meta(env, func_id, offset, &kfunc);
+	err = err ?: describe_kfunc(env, &kfunc, &model, &proto);
+	if (err)
+		return err;
+	if (memcmp(&model, &desc->func_model, sizeof(model)) ||
+	    memcmp(&proto, &desc->proto, sizeof(proto))) {
+		if (desc->called) {
+			verbose(env, "kfunc %s is not the same function for the types of program that this program calls it as\n",
+				kfunc.name);
+			return -EINVAL;
+		}
+		desc->func_model = model;
+		desc->proto = proto;
+		desc->prog_types = 0;
+	}
+	desc->prog_types |= BIT_ULL(type);
+	desc->called = true;
+	return 0;
+}
+
+int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
+{
 	struct bpf_kfunc_btf_tab *btf_tab;
-	struct btf_func_model func_model;
 	struct bpf_kfunc_desc_tab *tab;
 	struct bpf_prog_aux *prog_aux;
 	struct bpf_kfunc_meta kfunc;
@@ -3238,42 +3607,20 @@ int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset)
 			return err;
 	}
 
-	err = btf_distill_func_proto(&env->log, kfunc.btf, kfunc.proto, kfunc.name, &func_model);
-	if (err)
-		return err;
-	if (func_model.ret_size > 8) {
-		if (kfunc.flags && (*kfunc.flags & KF_FASTCALL)) {
-			verbose(env, "kfunc %s with >8-byte return is not supported with KF_FASTCALL\n",
-				kfunc.name);
-			return -EOPNOTSUPP;
-		}
-		if (!bpf_jit_supports_kfunc_ret_reg_pair()) {
-			verbose(env, "kfunc %s with >8-byte return is not supported by JIT\n",
-				kfunc.name);
-			return -EOPNOTSUPP;
-		}
-	}
-
-	memset(&meta, 0, sizeof(meta));
-	meta.btf = kfunc.btf;
-	meta.func_id = kfunc.id;
-	meta.func_proto = kfunc.proto;
-	meta.func_name = kfunc.name;
-	meta.kfunc_flags = kfunc.flags ? *kfunc.flags : 0;
-
 	desc = bpf_table_next(tab->descs, tab->nr_descs);
 	if (!desc)
 		return -ENOMEM;
 	memset(desc, 0, sizeof(*desc));
 
-	err = gen_kfunc_arg_proto(env, &meta, &func_model, &desc->proto);
+	err = describe_kfunc(env, &kfunc, &desc->func_model, &desc->proto);
 	if (err)
 		return err;
 
 	desc->func_id = func_id;
 	desc->offset = offset;
 	desc->addr = addr;
-	desc->func_model = func_model;
+	/* as this type sees it, until code of another type calls it first */
+	desc->prog_types = BIT_ULL(kfunc_asked_as(env));
 	return bpf_index_add(&env->kfunc_index, kfunc_key(func_id, offset, false), tab->nr_descs++);
 }
 
@@ -5313,16 +5660,38 @@ static bool in_sleepable(struct bpf_verifier_env *env)
 	return env->cur_state->in_sleepable;
 }
 
-/* The non-sleepable programs and sleepable programs with explicit bpf_rcu_read_lock()
- * can dereference RCU protected pointers and result is PTR_TRUSTED.
+/*
+ * Can @st not turn bottom halves on or off? local_bh_enable() wants IRQs on. On PREEMPT_RT the
+ * first local_bh_disable() of a task takes a lock of the cpu only if the task can be preempted,
+ * and the last local_bh_enable() gives it back only then: with preemption off another task of
+ * the cpu may be in such a region, whose count the call upsets. Elsewhere preemption may be off,
+ * see bpf_local_bh_disable().
+ */
+static bool bh_turn_refused(const struct bpf_verifier_state *st)
+{
+	return st->active_irq_id || (IS_ENABLED(CONFIG_PREEMPT_RT) && st->active_preempt_locks);
+}
+
+/* The regions of two units take an eighth of the softirq count, see BPF_MAX_BH_REGIONS. */
+static_assert(2 * BPF_MAX_BH_REGIONS * SOFTIRQ_DISABLE_OFFSET <= SOFTIRQ_MASK / 8);
+
+/*
+ * The non-sleepable programs and sleepable programs with explicit bpf_rcu_read_lock()
+ * can dereference RCU protected pointers and result is PTR_TRUSTED. A region with preemption
+ * or bottom halves off is a read section of RCU as well, and bpf_local_bh_disable() takes
+ * rcu_read_lock() for what asks lockdep. So is code whose context has bottom halves disabled,
+ * see BPF_COMPUTE_CTX_BH_OFF: local_bh_disable() takes rcu_read_lock() where it does not
+ * disable preemption.
  */
 static bool in_rcu_cs(struct bpf_verifier_env *env)
 {
 	return env->cur_state->active_rcu_locks ||
 	       env->cur_state->active_preempt_locks ||
+	       env->cur_state->active_bh_locks ||
 	       env->cur_state->active_locks ||
 	       env->cur_state->active_irq_id ||
-	       !in_sleepable(env);
+	       !in_sleepable(env) ||
+	       (bpf_state_compute_ctx(env->cur_state) & BPF_COMPUTE_CTX_BH_OFF);
 }
 
 /* How deep the state is in RCU and preempt sections */
@@ -6374,6 +6743,18 @@ static int check_coro_calls(struct bpf_verifier_env *env, struct bpf_call_graph 
 	int s;
 
 	for_each_marked_subprog(cg, s, CG_LIVE) {
+		/* See BPF_COMPUTE_DEQ in check_compute_call(). */
+		if (si[s].takes_ordered && (cg->marks[s] & (CG_IN_CORO_CONT | CG_IN_ASYNC_CB))) {
+			verbose(env, "func#%d takes a continuation out of an ordered queue, and a callback or a continuation gets to it\n",
+				s);
+			return -EACCES;
+		}
+		/* See is_migrating_kfunc() in check_kfunc_call(). */
+		if (si[s].migrates && (cg->marks[s] & CG_IN_CORO_CONT)) {
+			verbose(env, "func#%d calls a kfunc that may return on another CPU, and a coroutine continuation gets to it\n",
+				s);
+			return -EACCES;
+		}
 		if (!si[s].calls_parked)
 			continue;
 		if (cg->marks[s] & CG_IN_CORO_CONT) {
@@ -6393,12 +6774,24 @@ static int check_coro_calls(struct bpf_verifier_env *env, struct bpf_call_graph 
 
 static int check_tail_calls(struct bpf_verifier_env *env, struct bpf_call_graph *cg)
 {
+	const struct bpf_prog *dst = env->prog->aux->dst_prog;
 	struct bpf_subprog_info *si = env->subprog_info;
+	const char *why = env->compute_prog_why;
 	int s;
+
+	/* an extension program is code of the program that it extends */
+	if (!why && env->prog->type == BPF_PROG_TYPE_EXT && dst && dst->aux->compute_prog)
+		why = "extends such a program";
 
 	for_each_marked_subprog(cg, s, CG_LIVE) {
 		if (!(cg->marks[s] & CG_TAIL_CALL))
 			continue;
+		/* see mark_compute_prog() */
+		if (why) {
+			verbose(env, "tail_calls are not allowed in a program of a computation graph: it %s\n",
+				why);
+			return -EINVAL;
+		}
 		if (si[s].is_cb) {
 			verbose(env, "cannot tail call within callback\n");
 			return -EINVAL;
@@ -7672,6 +8065,7 @@ static int check_ptr_to_btf_access(struct bpf_verifier_env *env,
 		ret = reg->id;
 		mark_reg_known_zero(env, regs, value_regno);
 		regs[value_regno].type = PTR_TO_CORO_FUNC;
+		regs[value_regno].coro_destroy = off == BPF_REG_SIZE;
 		/* gone with the frame, and of that frame only */
 		regs[value_regno].parent_id = ret;
 		return 0;
@@ -11330,7 +11724,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
 		break;
 	case ARG_PTR_TO_CTX:
 		if (is_bpf_cast_to_kern_ctx_kfunc(meta)) {
-			err = get_kern_ctx_btf_id(&env->log, resolve_prog_type(env->prog));
+			err = get_kern_ctx_btf_id(&env->log, state_prog_type(env, env->cur_state));
 			if (err < 0)
 				return -EINVAL;
 			meta->ret_btf_id = err;
@@ -12591,6 +12985,235 @@ static void invalidate_non_owning_refs(struct bpf_verifier_env *env)
 		env->cur_state->invalidated_non_owning = true;
 }
 
+/*
+ * bpf_task_park() is confined to the main body of the program, the body of a
+ * BPF kthread, and the functions either calls directly. Any other callback
+ * runs from kernel code that holds state of its own around the call, an
+ * iteration position, a work item or timer that owns the program only through
+ * Tasks Trace RCU, an exiting task, none of it audited against a sleep that
+ * drops the program's protection. Refuse the park in any such callback frame,
+ * synchronous, asynchronous or exception. Asynchronous callbacks are verified
+ * as a state of their own with the callback as frame 0, so the walk over the
+ * frames sees them too.
+ *
+ * The body of a BPF kthread is the exception because its caller,
+ * bpf_kthread_fn(), is the whole of the thread: it brackets the callback the
+ * way the runner of a syscall program brackets the program, keeps no state
+ * across it, and the program's release stops the thread and waits for it
+ * before anything the callback uses is freed. Callbacks nested under the
+ * body are refused as anywhere else.
+ */
+static bool in_callback_frames(struct bpf_verifier_env *env)
+{
+	struct bpf_verifier_state *vstate = env->cur_state;
+	int i;
+
+	for (i = 0; i <= vstate->curframe; i++) {
+		struct bpf_func_state *frame = vstate->frame[i];
+
+		if (frame->in_kthread_fn)
+			continue;
+		if (frame->in_callback_fn || frame->in_async_callback_fn ||
+		    frame->in_exception_callback_fn)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * bpf_task_park() sleeps without the Tasks Trace RCU read section and the
+ * disabled migration that a sleepable program otherwise runs under. A dynptr
+ * or an iterator on the stack cannot simply be invalidated across such a
+ * sleep: the program must still release or destroy it, and an object that
+ * stays usable may point at memory the sleep lets go. Refuse the park while
+ * any is live, except a bpf_iter_num, whose state lives entirely on the stack
+ * and whose next and destroy touch nothing else.
+ */
+static int check_park_stack_objects(struct bpf_verifier_env *env, int insn_idx)
+{
+	struct bpf_verifier_state *vstate = env->cur_state;
+	int i, spi;
+
+	for (i = 0; i <= vstate->curframe; i++) {
+		struct bpf_func_state *frame = vstate->frame[i];
+
+		for (spi = 0; spi < bpf_stack_nr_slots(frame); spi++) {
+			struct bpf_stack_state *slot = bpf_stack_slot(frame, spi);
+			struct bpf_reg_state *st = &slot->spilled_ptr;
+
+			switch (slot->slot_type[BPF_REG_SIZE - 1]) {
+			case STACK_DYNPTR:
+				/* Report the slot the program named, not the second half. */
+				if (!st->dynptr.first_slot)
+					continue;
+				verbose(env, "bpf_task_park() with a live dynptr at frame %d fp%d\n",
+					i, -(spi + 1) * BPF_REG_SIZE);
+				break;
+			case STACK_ITER:
+				if (!st->id)
+					continue;
+				if (st->iter.btf == btf_vmlinux &&
+				    !strcmp(iter_type_str(st->iter.btf, st->iter.btf_id), "num"))
+					continue;
+				verbose(env, "bpf_task_park() with a live %s iterator at frame %d fp%d\n",
+					iter_type_str(st->iter.btf, st->iter.btf_id), i,
+					-(spi + 1) * BPF_REG_SIZE);
+				break;
+			default:
+				continue;
+			}
+			bpf_diag_res(env, insn_idx, "live stack object across bpf_task_park()",
+				     "A dynptr or iterator on the stack may refer to memory that the sleep in bpf_task_park() lets go, and the verifier cannot invalidate it without losing the path that releases its reference.",
+				     "Release or destroy the dynptr or iterator before calling bpf_task_park(), or move the park out of the loop that uses it.");
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The acquires whose reference a program may hold across bpf_task_park().
+ *
+ * A reference the verifier tracks says only that the program owes a release.
+ * What the release pairs with differs from one acquire to the next: a count
+ * on the object, a record of a ring buffer that stays busy until it is
+ * committed, a read section the kfunc entered on the program's behalf. Only a
+ * count, or ownership of the object, keeps the object through a sleep that
+ * leaves the Tasks Trace RCU read section, and only a count is harmless to
+ * hold for a sleep of unbounded length.
+ *
+ * Nothing in the declaration of an acquire tells the kinds apart, so the park
+ * accepts the acquires listed here and refuses every other one. Each of these
+ * takes a count on a task, a cgroup or a cpumask, or hands the program an
+ * object it allocated. bpf_kptr_xchg() joins them in ref_survives_park():
+ * what a map may hold as a kptr is held by its count alone. The number
+ * iterator is here for the reference of its stack slot, which
+ * check_park_stack_objects() lets through.
+ */
+BTF_SET_START(park_safe_acquire_ids)
+BTF_ID(func, bpf_task_acquire)
+BTF_ID(func, bpf_task_from_pid)
+BTF_ID(func, bpf_task_from_vpid)
+BTF_ID(func, bpf_kthread_create)
+#ifdef CONFIG_CGROUPS
+BTF_ID(func, bpf_cgroup_acquire)
+BTF_ID(func, bpf_cgroup_ancestor)
+BTF_ID(func, bpf_cgroup_from_id)
+BTF_ID(func, bpf_task_get_cgroup1)
+#endif
+#ifdef CONFIG_BPF_JIT
+BTF_ID(func, bpf_cpumask_create)
+BTF_ID(func, bpf_cpumask_acquire)
+#endif
+BTF_ID(func, bpf_obj_new)
+BTF_ID(func, bpf_obj_new_impl)
+BTF_ID(func, bpf_percpu_obj_new)
+BTF_ID(func, bpf_percpu_obj_new_impl)
+BTF_ID(func, bpf_refcount_acquire)
+BTF_ID(func, bpf_refcount_acquire_impl)
+BTF_ID(func, bpf_list_pop_front)
+BTF_ID(func, bpf_list_pop_back)
+BTF_ID(func, bpf_list_del)
+BTF_ID(func, bpf_rbtree_remove)
+BTF_ID(func, bpf_iter_num_new)
+BTF_SET_END(park_safe_acquire_ids)
+
+/* Whether @ref may be held across a park. @name is set to what acquired it, if that is a call. */
+static bool ref_survives_park(struct bpf_verifier_env *env, struct bpf_reference_state *ref,
+			      const char **name)
+{
+	struct bpf_insn *insn = &env->prog->insnsi[ref->insn_idx];
+	struct bpf_call_arg_meta meta;
+
+	*name = NULL;
+	if (bpf_helper_call(insn)) {
+		*name = func_id_name(insn->imm);
+		return insn->imm == BPF_FUNC_kptr_xchg;
+	}
+	if (!bpf_pseudo_kfunc_call(insn) ||
+	    bpf_fetch_kfunc_arg_meta(env, insn->imm, insn->off, &meta))
+		return false;
+	*name = meta.func_name;
+	return meta.btf == btf_vmlinux &&
+	       btf_id_set_contains(&park_safe_acquire_ids, meta.func_id);
+}
+
+/*
+ * Refuse the park while the program holds a reference that is not known to
+ * keep its object on its own, see park_safe_acquire_ids. Locks and saved IRQ
+ * states are references too, but a sleepable kfunc is refused under them
+ * before it gets here.
+ */
+static int check_park_references(struct bpf_verifier_env *env, int insn_idx)
+{
+	struct bpf_verifier_state *vstate = env->cur_state;
+	const char *name;
+	int i;
+
+	for (i = 0; i < vstate->acquired_refs; i++) {
+		struct bpf_reference_state *ref = &vstate->refs[i];
+
+		if (ref->type != REF_TYPE_PTR || ref_survives_park(env, ref, &name))
+			continue;
+		if (name)
+			verbose(env, "bpf_task_park() with a reference from %s() acquired at insn %d\n",
+				name, ref->insn_idx);
+		else
+			verbose(env, "bpf_task_park() with a reference acquired at insn %d\n",
+				ref->insn_idx);
+		bpf_diag_res(env, insn_idx, "reference held across bpf_task_park()",
+			     "A reference may be held across the sleep in bpf_task_park() only when it is known to keep its object on its own: a task, a cgroup, a cpumask, an object the program allocated or a kptr taken out of a map. Others may stand for memory the sleep lets go, or for a section that may not be held that long.",
+			     "Release the reference before calling bpf_task_park().");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/*
+ * Invalidate what the sleep in bpf_task_park() may free. Keep only pointers
+ * whose lifetime does not rest on the dropped protection: the stack and
+ * instruction metadata; the context and the maps the program references
+ * directly, which the invocation holds; the values of its array maps, which
+ * the map allocates and frees with itself, and which hold the program's
+ * global variables; arena memory, which the arena map holds and whose
+ * accesses tolerate faults; and pointers backed by a reference the program
+ * holds, each of which check_park_references() has accepted, found through
+ * their own id or the id of their parent. An inner map found through a
+ * map-in-map lookup is not kept, nor are its values: the outer map's element
+ * alone holds it, and its deletion frees it after a grace period the sleeping
+ * program no longer delays.
+ * Everything else, values of maps that free elements on delete or on their
+ * owner's teardown, RCU and trusted pointers without a reference, per-CPU
+ * and local storage pointers, is gone after the call.
+ */
+static void invalidate_regs_across_park(struct bpf_verifier_env *env)
+{
+	struct bpf_stack_state *stack;
+	struct bpf_func_state *state;
+	struct bpf_reg_state *reg;
+
+	bpf_for_each_reg_in_vstate_mask(env->cur_state, state, reg, stack, 1 << STACK_SPILL, ({
+		enum bpf_reg_type type = base_type(reg->type);
+
+		if (!is_pointer_regtype(reg->type))
+			continue;
+		if ((reg->id && find_reference_state(env->cur_state, reg->id)) ||
+		    (reg->parent_id && find_reference_state(env->cur_state, reg->parent_id)))
+			continue;
+		if ((type == CONST_PTR_TO_MAP || type == PTR_TO_MAP_VALUE) && !reg->map_uid &&
+		    (type == CONST_PTR_TO_MAP || reg->map_ptr->map_type == BPF_MAP_TYPE_ARRAY))
+			continue;
+		if (type == PTR_TO_STACK || type == PTR_TO_FUNC || type == PTR_TO_INSN ||
+		    type == PTR_TO_CTX || type == PTR_TO_ARENA)
+			continue;
+		bpf_diag_record_scrub(env, reg, BPF_DIAG_MOD_TASK_PARK);
+		mark_reg_invalid(env, reg);
+	}));
+	/* the frames of the callers are looked at when the function returns to them */
+	if (env->cur_state->instance_id)
+		env->cur_state->parked = true;
+}
+
 static void invalidate_rcu_protected_refs(struct bpf_verifier_env *env)
 {
 	struct bpf_stack_state *stack;
@@ -12709,8 +13332,10 @@ static int setup_func_entry(struct bpf_verifier_env *env, int subprog, int calls
 	callee->entry_refs = state->acquired_refs;
 	callee->entry_rcu_locks = state->active_rcu_locks;
 	callee->entry_preempt_locks = state->active_preempt_locks;
+	callee->entry_bh_locks = state->active_bh_locks;
 	callee->call_rcu_locks = state->active_rcu_locks;
 	callee->call_preempt_locks = state->active_preempt_locks;
+	callee->call_bh_locks = state->active_bh_locks;
 	bpf_pad_note_args(callee, caller);
 	err = set_callee_state_cb(env, caller, callee, callsite);
 	if (err)
@@ -13171,10 +13796,14 @@ static bool func_is_on_its_own(struct bpf_verifier_env *env, struct bpf_verifier
 	if (sub->changes_pkt_data || sub->has_tail_call || sub->has_ld_abs ||
 	    sub->is_cb || sub->is_async_cb || sub->is_exception_cb)
 		return false;
+	/* a park looks at every frame, and takes from each what the sleep may free */
+	if (sub->might_park)
+		return false;
 	if (env->path_sensitive)
 		return false;
 	if (sub->releases_inherited &&
-	    (state->acquired_refs || state->active_rcu_locks || state->active_preempt_locks))
+	    (state->acquired_refs || state->active_rcu_locks || state->active_preempt_locks ||
+	     state->active_bh_locks))
 		return false;
 	/* what must not be done in that callback is refused by looking at the frames */
 	if (in_rbtree_lock_required_cb(env))
@@ -13231,6 +13860,8 @@ static int call_func_on_its_own(struct bpf_verifier_env *env, int subprog, int i
 	/* nor is the continuation that makes it code of another type of program */
 	callee->coro_prog_type = state->frame[0]->coro_prog_type;
 	callee->coro_destroy = state->frame[0]->coro_destroy;
+	/* The function runs in the context of its caller, see bpf_state_compute_ctx(). */
+	callee->compute_ctx = state->frame[0]->compute_ctx;
 	for (i = BPF_REG_1; i <= BPF_REG_5; i++)
 		if (live & BIT(i))
 			callee->regs[i] = caller->regs[i];
@@ -13259,8 +13890,10 @@ static int call_func_on_its_own(struct bpf_verifier_env *env, int subprog, int i
 	callee->entry_refs = entry.acquired_refs;
 	callee->entry_rcu_locks = entry.active_rcu_locks;
 	callee->entry_preempt_locks = entry.active_preempt_locks;
+	callee->entry_bh_locks = entry.active_bh_locks;
 	callee->call_rcu_locks = entry.active_rcu_locks;
 	callee->call_preempt_locks = entry.active_preempt_locks;
+	callee->call_bh_locks = entry.active_bh_locks;
 	bpf_pad_note_args(callee, NULL);
 
 	account_current_path(env);
@@ -13358,6 +13991,27 @@ static bool found_null_of_caller(const struct bpf_verifier_state *caller,
 }
 
 /*
+ * Did the function change a computation graph reference that @caller holds? For example, it
+ * moved an invocation to another node.
+ *
+ * @caller keeps its references as they were at the call. A landing pad of the caller ends
+ * an invocation with a kfunc that is valid at the node the caller knows, see
+ * compute_release() in pads.c. So the caller must also learn about a change when the
+ * function was unwound.
+ */
+static bool moved_invocation_of_caller(const struct bpf_verifier_state *caller,
+				       const struct bpf_verifier_state *exit)
+{
+	u32 i;
+
+	for (i = 0; i < caller->acquired_refs; i++)
+		if (memcmp(&exit->refs[i].compute, &caller->refs[i].compute,
+			   sizeof(caller->refs[i].compute)))
+			return true;
+	return false;
+}
+
+/*
  * @caller waits at the call at @call_idx. @exit is the state at the exit of the
  * function. Make @caller the state after the call.
  */
@@ -13368,7 +14022,7 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 	const struct bpf_func_state *callee = exit->frame[0];
 	u32 i, j, nregs, nheld = caller->acquired_refs;
 	struct bpf_reg_state *reg;
-	bool found_null;
+	bool found_null, moved;
 	int err;
 
 	caller->speculative |= exit->speculative;
@@ -13377,18 +14031,23 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 	 * the function released a lock and acquired it again. Else verify the function in the
 	 * instance of the caller. Do the same if the function invalidated non-owning references
 	 * and the caller holds anything: it has such references only under a lock. And do the
-	 * same if the function returns after it found a pointer of the caller to be NULL.
+	 * same if the function returns after it found a pointer of the caller to be NULL. Do it
+	 * as well if the function changed a computation graph reference of the caller, whether it
+	 * returned or was unwound.
 	 */
 	found_null = callee->entry_refs == nheld && !exit->unwound &&
 		     found_null_of_caller(caller, exit);
+	moved = callee->entry_refs == nheld && moved_invocation_of_caller(caller, exit);
 	if (callee->entry_refs < nheld || (exit->invalidated_non_owning && nheld) ||
 	    callee->entry_rcu_locks < caller->active_rcu_locks ||
-	    callee->entry_preempt_locks < caller->active_preempt_locks || found_null) {
+	    callee->entry_preempt_locks < caller->active_preempt_locks ||
+	    callee->entry_bh_locks < caller->active_bh_locks || found_null || moved) {
 		if (exit->speculative)
 			return -EACCES;
 		if (env->log.level & BPF_LOG_LEVEL2)
 			verbose(env, "func#%d %s what its caller holds at insn %d\n",
-				callee->subprogno, found_null ? "finds NULL" : "releases",
+				callee->subprogno,
+				found_null ? "finds NULL" : moved ? "moves" : "releases",
 				call_idx);
 		env->subprog_info[callee->subprogno].releases_inherited = true;
 		return BPF_EXIT_NEEDS_CALLER;
@@ -13412,6 +14071,17 @@ int bpf_flow_return(struct bpf_verifier_env *env, struct bpf_verifier_state *cal
 		if (exit->speculative)
 			return -EACCES;
 		env->subprog_info[callee->subprogno].changes_pkt_data = true;
+		return BPF_EXIT_NEEDS_CALLER;
+	}
+	/*
+	 * Likewise for a park behind such an address. It was checked against the frames
+	 * of the function only: which caller is a callback, and what the sleep takes
+	 * from each, is found out in the context of the caller.
+	 */
+	if (exit->parked) {
+		if (exit->speculative)
+			return -EACCES;
+		env->subprog_info[callee->subprogno].might_park = true;
 		return BPF_EXIT_NEEDS_CALLER;
 	}
 
@@ -13620,6 +14290,30 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return -EINVAL;
 		}
 
+		/*
+		 * It is verified without what its caller holds, and the two kfuncs are not for
+		 * a region with IRQs off, nor on PREEMPT_RT with preemption off, see
+		 * check_kfunc_call().
+		 */
+		if (env->subprog_info[subprog].might_disable_bh && bh_turn_refused(state)) {
+			verbose(env, "global function %s() may disable bottom halves, and cannot be called with IRQs off%s\n",
+				sub_name, IS_ENABLED(CONFIG_PREEMPT_RT) ? " or preemption off" : "");
+			return -EINVAL;
+		}
+		/*
+		 * Its regions would open inside those of its caller, and those of what it calls
+		 * inside its own: a chain of global functions has no end that bounds the sum, see
+		 * BPF_MAX_BH_REGIONS.
+		 */
+		if (env->subprog_info[subprog].might_disable_bh && state->active_bh_locks) {
+			verbose(env, "global function %s() may disable bottom halves, and cannot be called in a region with bottom halves off\n",
+				sub_name);
+			return -EINVAL;
+		}
+
+		if (env->subprog_info[subprog].might_sleep && check_compute_sleep(env))
+			return -EACCES;
+
 		if (env->subprog_info[subprog].might_sleep && !in_sleepable_context(env)) {
 			const char *suggestion;
 
@@ -13640,6 +14334,29 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return err;
 		}
 
+		/*
+		 * A park inside the callee is checked when the callee is verified,
+		 * but only against the callee's own frame. Apply the rules for the
+		 * frames the callee cannot see here, at the call.
+		 */
+		if (env->subprog_info[subprog].might_park) {
+			if (in_callback_frames(env)) {
+				verbose(env, "global function %s() may call bpf_task_park(), which is not allowed in a callback\n",
+					sub_name);
+				operation = bpf_diag_fmt(env, "global function %s() that may call bpf_task_park()",
+							 sub_name);
+				bpf_diag_policy(env, *insn_idx, operation, "the call is in a callback",
+						"Call the function from the main program, from the body of a BPF kthread, or from a function either calls directly, not from any other callback.");
+				return -EINVAL;
+			}
+			err = check_park_stack_objects(env, *insn_idx);
+			if (err)
+				return err;
+			err = check_park_references(env, *insn_idx);
+			if (err)
+				return err;
+		}
+
 		if (env->log.level & BPF_LOG_LEVEL)
 			verbose(env, "Func#%d ('%s') is global and assumed valid.\n",
 				subprog, sub_name);
@@ -13647,11 +14364,16 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			sub_aux->called[BPF_FUNC_CTX_SLEEPABLE] = true;
 		else if (has_rcu_read_lock(env))
 			sub_aux->called[BPF_FUNC_CTX_NON_SLEEPABLE] = true;
+		else if (!in_rcu_cs(env) && !(bpf_state_compute_ctx(state) & BPF_COMPUTE_CTX_ATOMIC))
+			/* only what must not wait keeps the caller from sleeping */
+			sub_aux->called[BPF_FUNC_CTX_NO_SLEEP] = true;
 		else
 			sub_aux->called[BPF_FUNC_CTX_NO_RCU_LOCK] = true;
 		returns_void = subprog_returns_void(env, subprog);
 		if (env->subprog_info[subprog].changes_pkt_data)
 			clear_all_pkt_pointers(env);
+		if (env->subprog_info[subprog].might_park)
+			invalidate_regs_across_park(env);
 		if (returns_void)
 			bpf_diag_record_scrub(env, &caller->regs[BPF_REG_0], BPF_DIAG_MOD_CALLER_SAVED);
 		else
@@ -14025,12 +14747,18 @@ static int check_func_callx_set(struct bpf_verifier_env *env, int regno, int *in
  *   this program. An extension replaces a global function of another one, which a continuation
  *   or an async callback of that one may call: it calls no parked frame.
  * - The callee is code that does not sleep, see push_coro_suspend(): the call is in a read
- *   section of RCU.
+ *   section of RCU. The resume function of a frame that comes out of a queue that is served
+ *   where code may sleep is the exception, see coro_handle_sleeps(). It may sleep, so the
+ *   caller is where a kfunc that sleeps may be called, in no read section of RCU. The
+ *   destroy function of such a frame does not sleep: its call is in a read section of RCU
+ *   like the others.
  * - The time slice of may_goto is the callee's own, see bpf_do_misc_fixups().
  * - The kernel unwinds the callee where it unwinds any function, and the callee leaves with
  *   cancel_exit, see push_coro_resume_cb(). That comes back to this call like cancel_exit of a
  *   function of the program, and the caller is unwound too: its invocation ends with the
  *   continuation's. There is no other way on from the call, see bpf_pad_must_unwind().
+ * - The caller is on the same CPU when the callee returns. A continuation calls no kfunc that
+ *   may return on another CPU, see is_migrating_kfunc() in check_kfunc_call().
  */
 static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn, int *insn_idx)
 {
@@ -14040,7 +14768,12 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct bpf_reg_state *frame = &regs[BPF_REG_1];
 	enum bpf_prog_type type = coro_handle_type(frame);
 	const struct bpf_func_state *root = st->frame[0];
+	const struct bpf_reference_state *ref;
+	const struct bpf_computation_graph *g;
+	bool sleeps = !fn->coro_destroy && coro_handle_sleeps(frame);
+	const char *queue_name = NULL;
 	int err, call_idx = *insn_idx;
+	u8 path, queue;
 
 	if (!type || !reg_is_referenced(env, frame) || fn->parent_id != frame->id ||
 	    type_flag(frame->type) & ~PTR_TRUSTED || !tnum_is_const(frame->var_off) ||
@@ -14067,13 +14800,41 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		verbose(env, "the coro_frame in R1 was parked for another type of program, or for a context that this code does not run in\n");
 		return -EACCES;
 	}
+	/*
+	 * The frame is a continuation of a queue of a computation graph. Only a BPF_COMPUTE_DEQ
+	 * kfunc gives a program such a continuation. The continuation was verified for the
+	 * context of the queue, so the caller must run in a context that has it.
+	 */
+	path = base_type(frame->type) == PTR_TO_BTF_ID ?
+	       bpf_compute_handle(frame->btf, frame->btf_id, &queue) : 0;
+	if (path) {
+		ref = compute_ref(st, frame);
+		g = bpf_compute_path(path);
+		if (!g || !ref || ref->compute.kind != BPF_COMPUTE_REF_HANDLE ||
+		    ref->compute.path != path || ref->compute.queue != queue) {
+			verbose(env, "R1 is not a continuation that a kfunc took out of a queue\n");
+			return -EACCES;
+		}
+		queue_name = g->queues[queue].name;
+		err = check_compute_resumer(env, path, &g->queues[queue]);
+		err = err ?: check_compute_ctx(env, g->queues[queue].ctx, "a continuation of queue",
+					       g->queues[queue].name);
+		if (err)
+			return err;
+	}
 	bpf_find_containing_subprog(env, call_idx)->calls_parked = true;
-	if (!in_rcu_cs(env)) {
+	mark_compute_prog(env, "calls a continuation");
+	if (!sleeps && !in_rcu_cs(env)) {
 		verbose(env, "a parked coro_frame is called in a read section of RCU\n");
 		return -EACCES;
 	}
 	if (st->active_locks || st->active_irq_id) {
 		verbose(env, "a parked coro_frame cannot be called with a lock held or with IRQs off\n");
+		return -EACCES;
+	}
+	/* its continuation may disable bottom halves, see bpf_local_bh_disable() */
+	if (bh_turn_refused(st)) {
+		verbose(env, "a parked coro_frame cannot be called with preemption off on PREEMPT_RT\n");
 		return -EACCES;
 	}
 	err = require_callx_jit(env);
@@ -14084,6 +14845,17 @@ static int check_coro_callx(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	err = release_reference(env, frame->id);
 	if (err)
 		return err;
+	/*
+	 * The callee may sleep. The caller is where it may sleep itself, and it holds no other
+	 * continuation: the one that it calls is the callee's by now.
+	 */
+	if (sleeps && check_compute_sleep(env))
+		return -EACCES;
+	if (sleeps && !in_sleepable_context(env)) {
+		verbose(env, "a continuation of queue %s may sleep, and it is called in %s\n",
+			queue_name, non_sleepable_context_description(env));
+		return -EACCES;
+	}
 	clear_caller_saved_regs(env, regs);
 	invalidate_outgoing_stack_args(env, caller);
 	mark_reg_unknown(env, regs, BPF_REG_0);
@@ -14365,6 +15137,44 @@ static int set_task_work_schedule_callback_state(struct bpf_verifier_env *env,
 
 	callee->in_async_callback_fn = true;
 	callee->callback_ret_range = retval_range(S32_MIN, S32_MAX);
+	return 0;
+}
+
+static int set_kthread_callback_state(struct bpf_verifier_env *env,
+				      struct bpf_func_state *caller,
+				      struct bpf_func_state *callee,
+				      int insn_idx)
+{
+	/*
+	 * bpf_kthread_create(int (callback_fn)(u64 arg), u64 arg, u64 flags);
+	 * callback_fn(u64 arg);
+	 */
+	bpf_mark_reg_unknown(&callee->regs[BPF_REG_1]);
+
+	/* unused */
+	bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_2]);
+	bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_3]);
+	bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_4]);
+	bpf_mark_reg_not_init(env, &callee->regs[BPF_REG_5]);
+	callee->in_async_callback_fn = true;
+	callee->in_kthread_fn = true;
+	/*
+	 * The kernel calls the body from bpf_kthread_fn(), in the thread, and
+	 * from nowhere else. That is the process context of a task, before and
+	 * after every bpf_task_park(). So the body can serve a program queue
+	 * of a computation graph whose context is a task: it takes a
+	 * continuation out and calls it, see check_coro_callx(). Only a
+	 * syscall program creates a thread, so the body is code of that type,
+	 * see state_prog_type(), and the queue is one that syscall programs
+	 * resume. Every other async callback starts with no context.
+	 */
+	callee->compute_ctx = BPF_COMPUTE_CTX_TASK;
+	/*
+	 * The callback returns an int, which comes back in the low 32 bits of
+	 * R0: compare those, as for a global function.
+	 */
+	callee->callback_ret_range = retval_range(S32_MIN, S32_MAX);
+	callee->callback_ret_range.return_32bit = true;
 	return 0;
 }
 
@@ -14790,7 +15600,7 @@ static int check_reference_leak(struct bpf_verifier_env *env)
 		/* Allow struct_ops programs to return a referenced kptr back to
 		 * kernel. Type checks are performed later in check_return_code.
 		 */
-		if (reg->id == state->refs[i].id &&
+		if (reg->id == state->refs[i].id && !state->refs[i].compute.kind &&
 		    env->prog->insnsi[env->insn_idx].code == (BPF_JMP | BPF_EXIT) &&
 		    st_ops_returns_ptr(env->prog) && returns_to_kernel(state))
 			continue;
@@ -14838,6 +15648,14 @@ static int check_resource_leak(struct bpf_verifier_env *env, bool check_lock, co
 		bpf_diag_ctx_active(
 			env, env->insn_idx, prefix, BPF_DIAG_CONTEXT_PREEMPT,
 			"Call bpf_preempt_enable() before this operation on every path.");
+		return -EINVAL;
+	}
+
+	if (check_lock && env->cur_state->active_bh_locks) {
+		verbose(env, "%s cannot be used inside bpf_local_bh_disable-ed region\n", prefix);
+		bpf_diag_ctx_active(
+			env, env->insn_idx, prefix, BPF_DIAG_CONTEXT_BH,
+			"Call bpf_local_bh_enable() before this operation on every path.");
 		return -EINVAL;
 	}
 
@@ -15006,10 +15824,17 @@ static bool in_rcu_callback(struct bpf_verifier_env *env)
 	return false;
 }
 
-/* Check if we're in a sleepable context. */
+/*
+ * Check if we're in a sleepable context. Code cannot sleep where its computation graph says that
+ * bottom halves are disabled: in an entry or a continuation with that context. It cannot sleep
+ * either while it holds a continuation that it took out of a queue, or an invocation with a
+ * resource that must not wait, see check_compute_sleep().
+ */
 static inline bool in_sleepable_context(struct bpf_verifier_env *env)
 {
-	return !in_rcu_cs(env) && !in_rcu_callback(env);
+	return !in_rcu_cs(env) && !in_rcu_callback(env) &&
+	       !(bpf_state_compute_ctx(env->cur_state) & BPF_COMPUTE_CTX_ATOMIC) &&
+	       !bpf_state_no_sleep(env, env->cur_state);
 }
 
 static const char *non_sleepable_context_description(struct bpf_verifier_env *env)
@@ -15019,10 +15844,14 @@ static const char *non_sleepable_context_description(struct bpf_verifier_env *en
 			return "rcu_read_lock region";
 		if (env->cur_state->active_preempt_locks)
 			return "non-preemptible region";
+		if (env->cur_state->active_bh_locks)
+			return "bottom-half-disabled region";
 		if (env->cur_state->active_irq_id)
 			return "IRQ-disabled region";
 		if (env->cur_state->active_locks)
 			return "lock region";
+		if (bpf_state_compute_ctx(env->cur_state) & BPF_COMPUTE_CTX_ATOMIC)
+			return "context with bottom halves disabled";
 		return "callback running under rcu_read_lock";
 	}
 	return "non-sleepable prog";
@@ -15120,6 +15949,9 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 		return err;
 	}
 
+	if (fn->might_sleep && check_compute_sleep(env))
+		return -EACCES;
+
 	if (fn->might_sleep && !in_sleepable_context(env)) {
 		const char *suggestion;
 
@@ -15174,6 +16006,19 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 		struct bpf_reg_state *reg = &regs[meta.release_regno];
 		bool convert_rcu = (func_id == BPF_FUNC_kptr_xchg) && in_rcu_cs(env) &&
 				   (reg->type & MEM_ALLOC) && (reg->type & MEM_PERCPU);
+		const struct bpf_reference_state *ref = compute_ref(env->cur_state, reg);
+
+		/*
+		 * No helper takes a reference of a computation graph. Only a kfunc of the path ends
+		 * an invocation, and a continuation cannot be stored in a map. See "Computation
+		 * graphs".
+		 */
+		if (ref) {
+			verbose(env, "R%d is %s of path %s, which helper %s cannot take\n",
+				meta.release_regno, compute_ref_str(ref),
+				bpf_compute_path(ref->compute.path)->name, func_id_name(func_id));
+			return -EINVAL;
+		}
 
 		err = release_reg(env, reg, convert_rcu, !!meta.dynptr.id);
 		if (err)
@@ -16235,6 +17080,8 @@ enum special_kfunc_type {
 	KF_bpf_wq_set_callback,
 	KF_bpf_preempt_disable,
 	KF_bpf_preempt_enable,
+	KF_bpf_local_bh_disable,
+	KF_bpf_local_bh_enable,
 	KF_bpf_iter_css_task_new,
 	KF_bpf_session_cookie,
 	KF_bpf_get_kmem_cache,
@@ -16256,10 +17103,15 @@ enum special_kfunc_type {
 	KF_bpf_task_work_schedule_resume,
 	KF_bpf_call_rcu,
 	KF_bpf_call_rcu_tasks_trace,
+	KF_bpf_kthread_create,
+	KF_bpf_kthread_stop,
+	KF_bpf_kthread_bind,
+	KF_bpf_kthread_attach_cgroup,
 	KF_bpf_arena_alloc_pages,
 	KF_bpf_arena_free_pages,
 	KF_bpf_session_is_return,
 	KF_bpf_coro_frame_alloc,
+	KF_bpf_task_park,
 	KF_bpf_coro_park_xdp,
 	KF_bpf_coro_park_syscall,
 };
@@ -16321,6 +17173,8 @@ BTF_ID(func, bpf_throw)
 BTF_ID(func, bpf_wq_set_callback)
 BTF_ID(func, bpf_preempt_disable)
 BTF_ID(func, bpf_preempt_enable)
+BTF_ID(func, bpf_local_bh_disable)
+BTF_ID(func, bpf_local_bh_enable)
 #ifdef CONFIG_CGROUPS
 BTF_ID(func, bpf_iter_css_task_new)
 #else
@@ -16355,6 +17209,14 @@ BTF_ID(func, bpf_task_work_schedule_signal)
 BTF_ID(func, bpf_task_work_schedule_resume)
 BTF_ID(func, bpf_call_rcu)
 BTF_ID(func, bpf_call_rcu_tasks_trace)
+BTF_ID(func, bpf_kthread_create)
+BTF_ID(func, bpf_kthread_stop)
+BTF_ID(func, bpf_kthread_bind)
+#ifdef CONFIG_CGROUPS
+BTF_ID(func, bpf_kthread_attach_cgroup)
+#else
+BTF_ID_UNUSED
+#endif
 #if defined(CONFIG_MMU) && defined(CONFIG_64BIT)
 BTF_ID(func, bpf_arena_alloc_pages)
 BTF_ID(func, bpf_arena_free_pages)
@@ -16368,6 +17230,7 @@ BTF_ID(func, bpf_session_is_return)
 BTF_ID_UNUSED
 #endif
 BTF_ID(func, bpf_coro_frame_alloc)
+BTF_ID(func, bpf_task_park)
 BTF_ID(func, bpf_coro_park_xdp)
 BTF_ID(func, bpf_coro_park_syscall)
 
@@ -16397,6 +17260,13 @@ static bool is_coro_frame_alloc_kfunc(const struct bpf_call_arg_meta *meta)
  * is the program context, *@id 0, or a reference that the program holds, whose id goes to
  * *@id: the frame is there for as long as the program has that, see REF_TYPE_HOSTED. The
  * arguments in front of it take a register each.
+ *
+ * A host lends its memory once. A second frame would be the same memory as the first one, and
+ * the verifier would track the slots of each apart from the other's. The frame of a host stays
+ * in the state for as long as the program has the host, in a continuation of the frame too,
+ * so the state tells. A global function and an extension program are verified on their own
+ * and do not see a frame that their caller has in the program context. The kfunc of such a
+ * host refuses at run time then, as bpf_coro_frame_alloc_xdp() does.
  */
 static int coro_frame_host(struct bpf_verifier_env *env, const struct bpf_call_arg_meta *meta,
 			   int *id)
@@ -16410,14 +17280,20 @@ static int coro_frame_host(struct bpf_verifier_env *env, const struct bpf_call_a
 			continue;
 		reg = &cur_regs(env)[BPF_REG_1 + i];
 		*id = 0;
-		if (reg->type == PTR_TO_CTX)
-			return 0;
-		*id = reg->id;
-		if (reg_is_referenced(env, reg))
-			return 0;
-		verbose(env, "R%d is to host a coro_frame of %s() and is neither the program context nor a reference of the program\n",
-			BPF_REG_1 + i, meta->func_name);
-		return -EINVAL;
+		if (reg->type != PTR_TO_CTX) {
+			*id = reg->id;
+			if (!reg_is_referenced(env, reg)) {
+				verbose(env, "R%d is to host a coro_frame of %s() and is neither the program context nor a reference of the program\n",
+					BPF_REG_1 + i, meta->func_name);
+				return -EINVAL;
+			}
+		}
+		if (hosts_frames(env->cur_state, *id)) {
+			verbose(env, "R%d has a coro_frame in its memory already: a host lends its memory once\n",
+				BPF_REG_1 + i);
+			return -EINVAL;
+		}
+		return 0;
 	}
 	verifier_bug(env, "kfunc %s gives a coro_frame and names no host", meta->func_name);
 	return -EFAULT;
@@ -16427,7 +17303,7 @@ static int coro_frame_host(struct bpf_verifier_env *env, const struct bpf_call_a
  * The type of program that the kfunc which @insn calls parks a coroutine frame for, see
  * kernel/bpf/coro.c. 0 if it calls no such kfunc.
  */
-static enum bpf_prog_type coro_park_type(const struct bpf_insn *insn)
+static enum bpf_prog_type coro_park_kfunc_type(const struct bpf_insn *insn)
 {
 	if (!bpf_pseudo_kfunc_call(insn) || insn->off)
 		return BPF_PROG_TYPE_UNSPEC;
@@ -16438,16 +17314,81 @@ static enum bpf_prog_type coro_park_type(const struct bpf_insn *insn)
 	return BPF_PROG_TYPE_UNSPEC;
 }
 
-/* The type of program whose context a pointer to a parked frame is called in. 0 if none. */
+/*
+ * Like coro_park_kfunc_type(), but it also covers a kfunc that suspends an invocation into a
+ * queue that programs resume from (see BPF_COMPUTE_DEQ). The kernel keeps the frame in the
+ * queue. A program of the queue's type takes it out and calls the continuation, like the
+ * continuation of a parked frame. Such a kfunc always uses the same queue, so the insn is
+ * enough to tell.
+ */
+static enum bpf_prog_type coro_park_type(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	enum bpf_prog_type type = coro_park_kfunc_type(insn);
+	const struct bpf_compute_queue *q;
+	struct btf *btf;
+
+	if (type || !bpf_pseudo_kfunc_call(insn))
+		return type;
+	btf = find_kfunc_desc_btf_cached(env, insn->off);
+	q = IS_ERR(btf) ? NULL : bpf_compute_enq_queue(btf, insn->imm);
+	return q && q->handle ? q->type : BPF_PROG_TYPE_UNSPEC;
+}
+
+/*
+ * Does the kfunc that @insn calls suspend a frame whose resume function may sleep? It does if
+ * it suspends into a queue that is served where code may sleep, see BPF_COMPUTE_Q_SLEEPS,
+ * whether the kernel resumes from the queue or programs do. Like coro_park_type(), the insn
+ * is enough to tell.
+ */
+static bool coro_park_sleeps(struct bpf_verifier_env *env, const struct bpf_insn *insn)
+{
+	const struct bpf_compute_queue *q;
+	struct btf *btf;
+
+	if (!bpf_pseudo_kfunc_call(insn))
+		return false;
+	btf = find_kfunc_desc_btf_cached(env, insn->off);
+	q = IS_ERR(btf) ? NULL : bpf_compute_enq_queue(btf, insn->imm);
+	return q && (q->flags & BPF_COMPUTE_Q_SLEEPS);
+}
+
+/*
+ * Return the type of program that calls the frame that @reg points to. The frame is either
+ * one that a program parked, or a continuation that a kfunc took out of a queue of a
+ * computation graph. Returns 0 if @reg is neither.
+ */
 static enum bpf_prog_type coro_handle_type(const struct bpf_reg_state *reg)
 {
-	if (base_type(reg->type) != PTR_TO_BTF_ID || !btf_is_vmlinux(reg->btf))
+	const struct bpf_computation_graph *g;
+	u8 path, queue;
+
+	if (base_type(reg->type) != PTR_TO_BTF_ID)
 		return BPF_PROG_TYPE_UNSPEC;
-	if (reg->btf_id == coro_handle_ids[0])
+	if (btf_is_vmlinux(reg->btf) && reg->btf_id == coro_handle_ids[0])
 		return BPF_PROG_TYPE_XDP;
-	if (reg->btf_id == coro_handle_ids[1])
+	if (btf_is_vmlinux(reg->btf) && reg->btf_id == coro_handle_ids[1])
 		return BPF_PROG_TYPE_SYSCALL;
-	return BPF_PROG_TYPE_UNSPEC;
+	path = bpf_compute_handle(reg->btf, reg->btf_id, &queue);
+	g = bpf_compute_path(path);
+	return g ? g->queues[queue].type : BPF_PROG_TYPE_UNSPEC;
+}
+
+/*
+ * Was the resume function of the frame that @reg points to verified as code that may sleep?
+ * See coro_park_sleeps(): it was if a kfunc took the frame out of a queue that is served
+ * where code may sleep. The resume function of a frame that a program parked does not sleep,
+ * and no destroy function does.
+ */
+static bool coro_handle_sleeps(const struct bpf_reg_state *reg)
+{
+	const struct bpf_computation_graph *g;
+	u8 path, queue;
+
+	if (base_type(reg->type) != PTR_TO_BTF_ID)
+		return false;
+	path = bpf_compute_handle(reg->btf, reg->btf_id, &queue);
+	g = bpf_compute_path(path);
+	return g && (g->queues[queue].flags & BPF_COMPUTE_Q_SLEEPS);
 }
 
 /*
@@ -16516,6 +17457,21 @@ static bool is_bpf_dynptr_clone_kfunc(const struct bpf_call_arg_meta *meta)
 static bool is_bpf_iter_css_task_new_kfunc(const struct bpf_call_arg_meta *meta)
 {
 	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_iter_css_task_new]);
+}
+
+static bool is_bpf_task_park_kfunc(u32 btf_id)
+{
+	return btf_id == special_kfunc_list[KF_bpf_task_park];
+}
+
+/* The kfuncs that sleep or wait with migration enabled. */
+static bool is_migrating_kfunc(u32 btf_id)
+{
+	return btf_id == special_kfunc_list[KF_bpf_task_park] ||
+	       btf_id == special_kfunc_list[KF_bpf_kthread_create] ||
+	       btf_id == special_kfunc_list[KF_bpf_kthread_stop] ||
+	       btf_id == special_kfunc_list[KF_bpf_kthread_bind] ||
+	       btf_id == special_kfunc_list[KF_bpf_kthread_attach_cgroup];
 }
 
 static bool is_bpf_obj_new_kfunc(u32 func_id)
@@ -16603,6 +17559,16 @@ static bool is_kfunc_bpf_preempt_enable(struct bpf_call_arg_meta *meta)
 	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_preempt_enable]);
 }
 
+static bool is_kfunc_bpf_local_bh_disable(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_local_bh_disable]);
+}
+
+static bool is_kfunc_bpf_local_bh_enable(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_local_bh_enable]);
+}
+
 /* These write to what their first argument, a dynptr, points to */
 BTF_SET_START(dynptr_write_kfuncs)
 BTF_ID(func, bpf_dynptr_copy)
@@ -16633,6 +17599,28 @@ bool bpf_is_kfunc_pkt_changing(struct bpf_call_arg_meta *meta)
 {
 	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_xdp_pull_data]) ||
 	       is_kfunc_dynptr_write(meta);
+}
+
+bool bpf_is_task_park_kfunc(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_task_park]);
+}
+
+/*
+ * Does the kfunc give the program a coroutine frame that it can call, see check_coro_callx()?
+ * It parks a frame, which the program takes out of a map later, or it takes a continuation
+ * out of a queue of a computation graph.
+ */
+bool bpf_is_coro_frame_kfunc(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_call(meta, special_kfunc_list[KF_bpf_coro_park_xdp]) ||
+	       is_kfunc_call(meta, special_kfunc_list[KF_bpf_coro_park_syscall]) ||
+	       (meta->kfunc_flags & KF_CORO_DEQ);
+}
+
+bool bpf_is_local_bh_kfunc(struct bpf_call_arg_meta *meta)
+{
+	return is_kfunc_bpf_local_bh_disable(meta) || is_kfunc_bpf_local_bh_enable(meta);
 }
 
 static u32 kfunc_abi_slots(const struct btf_func_model *fm)
@@ -16761,7 +17749,8 @@ get_kfunc_arg_type(struct bpf_verifier_env *env, struct bpf_call_arg_meta *meta,
 	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_is_return]) ||
 	    is_kfunc_call(meta, special_kfunc_list[KF_bpf_session_cookie]))
 		arg_type = ARG_PTR_TO_CTX;
-	else if (btf_is_prog_ctx_type(&env->log, meta->btf, t, resolve_prog_type(env->prog), arg))
+	/* the context of the type that the code is verified as, see bpf_kfunc_desc_as_state() */
+	else if (btf_is_prog_ctx_type(&env->log, meta->btf, t, kfunc_asked_as(env), arg))
 		arg_type = ARG_PTR_TO_CTX;
 	else if (is_kfunc_arg_alloc_obj(meta->btf, &args[arg]))
 		arg_type = ARG_PTR_TO_ALLOC_BTF_ID;
@@ -17324,6 +18313,7 @@ static bool is_sync_callback_calling_kfunc(u32 btf_id)
 static bool is_async_callback_calling_kfunc(u32 btf_id)
 {
 	return is_bpf_wq_set_callback_kfunc(btf_id) ||
+	       is_bpf_kthread_create_kfunc(btf_id) ||
 	       is_task_work_add_kfunc(btf_id) ||
 	       is_call_rcu_kfunc(btf_id);
 }
@@ -17343,6 +18333,11 @@ bool bpf_is_trap_kfunc(struct bpf_insn *insn)
 static bool is_bpf_wq_set_callback_kfunc(u32 btf_id)
 {
 	return btf_id == special_kfunc_list[KF_bpf_wq_set_callback];
+}
+
+static bool is_bpf_kthread_create_kfunc(u32 btf_id)
+{
+	return btf_id == special_kfunc_list[KF_bpf_kthread_create];
 }
 
 static bool is_callback_calling_kfunc(u32 btf_id)
@@ -18125,9 +19120,12 @@ static int check_special_kfunc(struct bpf_verifier_env *env, struct bpf_call_arg
 
 		if (verifier_bug_if(!meta->arg_constant.found, env, "coro_frame size not constant"))
 			return -EFAULT;
-		/* every state copies the slots, so a frame is no larger than a stack frame */
+		/*
+		 * Every state copies the slots, so a frame is no larger than a stack frame. The
+		 * size is one that a compiler computed: say what it counts.
+		 */
 		if (size == 0 || size > BPF_MAX_REF_SLOTS * BPF_REG_SIZE) {
-			verbose(env, "coro_frame size %llu out of range [1, %u]\n",
+			verbose(env, "coro_frame of %llu bytes is out of range [1, %u]: a frame holds the promise and what the coroutine keeps across a suspension\n",
 				size, BPF_MAX_REF_SLOTS * BPF_REG_SIZE);
 			return -EINVAL;
 		}
@@ -18186,6 +19184,724 @@ bool bpf_obj_free_runs_dtor(const struct btf *btf, u32 btf_id)
 }
 
 /*
+ * Computation graphs.
+ *
+ * A subsystem describes one of its paths as a graph, see <linux/bpf_computation_graph.h>. The
+ * verifier checks that a program only moves an invocation of the path along the edges of
+ * that graph. For this it tracks two kinds of references in bpf_reference_state::compute:
+ *
+ * - An invocation, together with the node that it is at. A program gets an invocation as
+ *   the __ref argument of an entry, or from a kfunc that opens one. A continuation gets it
+ *   from its coroutine frame.
+ * - A continuation that a BPF_COMPUTE_DEQ kfunc took out of a queue.
+ *
+ * It also tracks the context that the code runs in, see bpf_state_compute_ctx(). The entry
+ * declares the context of a struct_ops member, and the queue declares the context of a
+ * continuation. A graph adds nothing to the context. Code that needs bottom halves off where
+ * its entry or queue does not promise them disables them: a region of bpf_local_bh_disable()
+ * has BPF_COMPUTE_CTX_BH_OFF. The region does not end while an invocation holds a resource
+ * that requires the property, see check_compute_region_end().
+ *
+ * The rules:
+ *
+ * - A kfunc of a graph takes the invocation in its parameter of the invocation's struct
+ *   type. The argument must be the invocation reference itself. The kfunc must have an edge
+ *   from the node that the invocation is at, and the context must have what the edge
+ *   requires.
+ * - Only an end edge releases an invocation. No other kfunc and no helper takes it. The
+ *   program cannot return it or store it in a map.
+ * - A kfunc with an open edge returns a new invocation at the node of the edge. Its caller
+ *   needs the context of the edge and of the resources that the invocation starts with. The
+ *   invocation is a reference like the one of an entry: the program ends it or suspends it.
+ * - A coroutine frame that holds an invocation can only be suspended by a suspension edge
+ *   from the node of the invocation, or parked where the graph has a park edge. The
+ *   continuation starts with the invocation at the target node of the edge, in the context
+ *   of the queue.
+ * - The destroy function starts in the same context. It is verified at each node at which
+ *   it can run, see compute_destroy_at(). A program calls it for a continuation that it
+ *   holds, and that invocation took the edge: it is at the target node. The kernel runs it
+ *   for an invocation that it takes back, which never took the edge: it is at the node that
+ *   it was suspended from. A destroy function that both can run is verified twice, once at
+ *   each node. A landing pad in it serves both, so it needs one end kfunc for the two nodes,
+ *   see compute_release() in pads.c.
+ * - A kfunc that may decline returns a bool, and only the byte of that bool is known in
+ *   each outcome, see mark_reg_bool_ret().
+ * - A continuation that a program took out of a queue stays in the code that got it. It
+ *   cannot be in a suspended frame or in a map.
+ * - A program can only call a continuation that a dequeue kfunc returned, and only in a
+ *   context that has what the queue declares. Only the member that serves an ordered queue
+ *   and the functions that it calls take a continuation out of it, one at a time, see
+ *   check_compute_ordered().
+ * - Code cannot sleep while its context is atomic, and neither can a landing pad, see
+ *   pad_can_sleep() in pads.c.
+ * - When a program is cancelled, its landing pad ends an invocation with an end kfunc that
+ *   is valid at the node of the invocation, see compute_release() in pads.c.
+ * - The resume function of a queue that is served where code may sleep is verified as code
+ *   that may sleep, see coro_park_sleeps(). A program calls such a continuation only where
+ *   it may sleep itself, see check_coro_callx(). The destroy function does not sleep.
+ * - Code does not sleep while it holds a continuation that it took out of a queue, or an
+ *   invocation with a resource whose keep time is 0, see check_compute_sleep(). Neither does
+ *   its landing pad, see pad_can_sleep() in pads.c, nor a global function that it calls, see
+ *   BPF_FUNC_CTX_NO_SLEEP.
+ * - Code whose context has bottom halves disabled is in a read section of RCU, see
+ *   in_rcu_cs().
+ *
+ * Two states that differ in any of this are never joined. The references are compared in
+ * same_refs(), and the context of the first frame is part of the join_key.
+ *
+ * The verifier does not check kfuncs outside the graph against the context. A subsystem
+ * whose continuations are resumed in another place than the member that suspended them must
+ * not allow kfuncs by struct_ops member. It states what an operation needs as the context of
+ * its edge instead.
+ *
+ * A path can state a capability. Whoever loads a program that takes part in the path has it,
+ * see check_compute_capability().
+ */
+
+/* What a kfunc call does on a computation graph. check_compute_call() fills this in. */
+struct compute_call {
+	const struct bpf_computation_graph *g;	/* NULL if the kfunc belongs to no graph */
+	const struct bpf_compute_edge *e;	/* the edge that the call takes, once it is known */
+	const struct btf *btf;
+	u32 kfunc;
+	u32 inv_id;	/* the invocation that the call acts on, 0 if none */
+	u8 path;
+	u8 kind;	/* an enum bpf_compute_edge_kind, valid if @path is set */
+};
+
+/*
+ * Return the context that the main program starts in when no path lists it. An XDP program
+ * runs with bottom halves disabled and with a network context. A syscall program runs in a
+ * task. Nothing is known about the callers of other programs.
+ */
+static u32 compute_prog_ctx(enum bpf_prog_type type)
+{
+	switch (type) {
+	case BPF_PROG_TYPE_XDP:
+		return BPF_COMPUTE_CTX_BH_OFF | BPF_COMPUTE_CTX_NET;
+	case BPF_PROG_TYPE_SYSCALL:
+		return BPF_COMPUTE_CTX_TASK;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * Whoever loads the program has each capability in @caps. A capability is asked once for a
+ * program: it is noted in the program, where a program that is bound to this one finds it.
+ * Returns 0, or -EPERM with the missing capability in *@missing.
+ */
+static int check_compute_caps(struct bpf_verifier_env *env, u64 caps, u32 *missing)
+{
+	struct bpf_prog_aux *aux = env->prog->aux;
+	u32 cap;
+
+	for (caps &= ~aux->compute_caps; caps; caps &= ~BIT_ULL(cap)) {
+		cap = __ffs64(caps);
+		if (!capable(cap)) {
+			*missing = cap;
+			return -EPERM;
+		}
+		aux->compute_caps |= BIT_ULL(cap);
+	}
+	return 0;
+}
+
+/*
+ * A path can state the capability of whoever loads a program that takes part in it, see
+ * @capability of struct bpf_computation_graph. The paths act on objects that no namespace
+ * owns, and the kernel serves their queues with its own credentials. So the loader has the
+ * capability in the initial user namespace. A BPF token speaks for its own user namespace
+ * and does not stand for it, as for the kfuncs of BPF kthreads, see check_kfunc_call().
+ *
+ * A program takes part in a path if it does what @why says: it is an entry or a server of the
+ * path, or it calls a kfunc that is an edge of it or that the graph lists in @kfuncs. A
+ * program that is bound to such a program calls its frames, and an extension is code of the
+ * program that it extends. Both need what that program needed, see compute_enter() and
+ * bpf_check_attach_target().
+ *
+ * The check is made here, when the program is loaded, and the path has none of its own. At
+ * run time the caller of a kfunc may be a thread of the kernel.
+ */
+static int check_compute_capability(struct bpf_verifier_env *env, u8 path, const char *why)
+{
+	const struct bpf_computation_graph *g = bpf_compute_path(path);
+	u32 cap;
+
+	if (!g || !g->capability || !check_compute_caps(env, BIT_ULL(g->capability), &cap))
+		return 0;
+	verbose(env, "the program %s path %s, which needs capability %u\n", why, g->name, cap);
+	return -EPERM;
+}
+
+/*
+ * Set up the computation graph state at the start of the main program.
+ *
+ * If a path lists the struct_ops member that the program implements, the entry declares
+ * the context. If the kernel calls the member with an invocation, the __ref argument of the
+ * invocation's struct type becomes the invocation, at the node of the entry.
+ *
+ * A function that is verified on its own gets its context from the state that calls it. A
+ * global function and an async callback start with no context: they can be called from
+ * anywhere. The body of a BPF kthread is called from its thread only, and starts in the
+ * context of a task, see set_kthread_callback_state().
+ */
+static int compute_enter(struct bpf_verifier_env *env, struct bpf_verifier_state *st)
+{
+	const struct bpf_compute_entry *entry = env->compute_entry;
+	struct bpf_prog_aux *aux = env->prog->aux;
+	struct bpf_reference_state *inv = NULL;
+	const struct bpf_ctx_arg_aux *info;
+	u8 path = env->compute_entry_path;
+	int i, err;
+	u32 cap;
+
+	if (aux->coro_prog_cnt)
+		mark_compute_prog(env, "is bound to a program whose frames it calls");
+	/* see check_compute_capability() */
+	for (i = 0; i < aux->coro_prog_cnt; i++) {
+		if (check_compute_caps(env, aux->coro_progs[i]->aux->compute_caps, &cap)) {
+			verbose(env, "the program is bound to a program of a path that needs capability %u\n",
+				cap);
+			return -EPERM;
+		}
+	}
+	if (env->prog->type == BPF_PROG_TYPE_EXT)
+		return 0;
+	if (!path) {
+		st->frame[0]->compute_ctx = compute_prog_ctx(env->prog->type);
+		return 0;
+	}
+	mark_compute_prog(env, "is an entry of a path");
+	count_compute_prog(env, path);
+	err = check_compute_capability(env, path, "is an entry of");
+	if (err)
+		return err;
+	st->frame[0]->compute_ctx = entry->ctx;
+	if (entry->node == BPF_COMPUTE_NONE)
+		return 0;
+	for (i = 0; i < st->acquired_refs; i++) {
+		if (!st->refs[i].ctx_arg)
+			continue;
+		info = &aux->ctx_arg_info[st->refs[i].ctx_arg - 1];
+		if (!bpf_compute_is_obj(path, info->btf, info->btf_id))
+			continue;
+		if (inv)
+			break;
+		inv = &st->refs[i];
+	}
+	if (!inv || i < st->acquired_refs) {
+		verbose(env, "%s.%s is an entry of path %s, so it needs exactly one __ref argument for the invocation\n",
+			entry->ops, entry->member, bpf_compute_path(path)->name);
+		return -EFAULT;
+	}
+	inv->compute.kind = BPF_COMPUTE_REF_INVOCATION;
+	inv->compute.path = path;
+	inv->compute.node = entry->node;
+	return 0;
+}
+
+/* Is the pointer in @reg, without an offset, to the struct of the invocations of @path? */
+static bool compute_reg_is_obj(u8 path, const struct bpf_reg_state *reg)
+{
+	return base_type(reg->type) == PTR_TO_BTF_ID && !(type_flag(reg->type) & ~PTR_TRUSTED) &&
+	       tnum_is_const(reg->var_off) && !reg->var_off.value &&
+	       bpf_compute_is_obj(path, reg->btf, reg->btf_id);
+}
+
+/* Is the parameter @arg of a kfunc a pointer to the struct of the invocations of @path? */
+static bool compute_param_is_obj(u8 path, const struct btf *btf, const struct btf_param *arg)
+{
+	const struct btf_type *t = btf_type_skip_modifiers(btf, arg->type, NULL);
+	u32 id;
+
+	if (!t || !btf_type_is_ptr(t))
+		return false;
+	t = btf_type_skip_modifiers(btf, t->type, &id);
+	return t && __btf_type_is_struct(t) && bpf_compute_is_obj(path, btf, id);
+}
+
+/*
+ * The flags of a kfunc must fit the kind of its edges. The registry cannot check this,
+ * because the flags are registered separately from the graph. A mismatch is a bug of the
+ * subsystem, so the program is refused.
+ */
+static int check_compute_flags(struct bpf_verifier_env *env, u8 kind, u32 flags, const char *name)
+{
+	u32 must = 0, never = 0;
+
+	switch (kind) {
+	case BPF_COMPUTE_OP:
+		never = KF_CORO_ENQ | KF_CORO_DEQ;
+		break;
+	case BPF_COMPUTE_END:
+	case BPF_COMPUTE_DROP:
+		must = KF_RELEASE;
+		never = KF_ACQUIRE | KF_CORO_ENQ | KF_CORO_DEQ;
+		break;
+	case BPF_COMPUTE_ENQ:
+		must = KF_CORO_ENQ;
+		never = KF_ACQUIRE | KF_RELEASE | KF_CORO_DEQ;
+		break;
+	case BPF_COMPUTE_DEQ:
+		must = KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL;
+		never = KF_RELEASE | KF_CORO_ENQ;
+		break;
+	case BPF_COMPUTE_OPEN:
+		/* The kfunc may fail. The program has the invocation once it has checked for NULL. */
+		must = KF_ACQUIRE;
+		never = KF_RELEASE | KF_CORO_ENQ | KF_CORO_DEQ;
+		break;
+	}
+	if ((flags & must) == must && !(flags & never))
+		return 0;
+	verbose(env, "the flags of kfunc %s do not fit its edge in the computation graph\n", name);
+	return -EFAULT;
+}
+
+/* Is the current code that of a struct_ops member that @path lists? */
+static bool compute_listed_member(struct bpf_verifier_env *env, u8 path)
+{
+	return env->prog->type == BPF_PROG_TYPE_STRUCT_OPS && env->compute_entry_path == path &&
+	       state_prog_type(env, env->cur_state) == BPF_PROG_TYPE_STRUCT_OPS;
+}
+
+/*
+ * Check that the current code can take a continuation out of queue @q and call it.
+ *
+ * The continuation was verified as code of the queue's program type. For struct_ops that
+ * is not enough, because each struct_ops has its own kfuncs. There the continuation is code
+ * of a member that the path lists, and only such a member can resume it.
+ */
+static int check_compute_resumer(struct bpf_verifier_env *env, u8 path,
+				 const struct bpf_compute_queue *q)
+{
+	if (state_prog_type(env, env->cur_state) != q->type) {
+		verbose(env, "queue %s is resumed by programs of another type\n", q->name);
+		return -EACCES;
+	}
+	if (q->type == BPF_PROG_TYPE_STRUCT_OPS && !compute_listed_member(env, path)) {
+		verbose(env, "queue %s is resumed by struct_ops members that path %s lists\n",
+			q->name, bpf_compute_path(path)->name);
+		return -EACCES;
+	}
+	return 0;
+}
+
+/*
+ * An ordered queue hands out one continuation at a time. The kernel calls the servers of the
+ * queue one at a time. Within one call, the program must call or drop the continuation that it
+ * has before it takes the next one.
+ *
+ * The loop below only sees what this state holds. So the code that takes a continuation out must
+ * be code whose callers the verifier sees with it: the member itself and the functions that it
+ * calls. A global function is checked without its caller, which may hold a continuation. A
+ * continuation runs while its caller has not come back from it. Another async callback runs at
+ * any time. check_coro_calls() refuses the functions that these call.
+ */
+static int check_compute_ordered(struct bpf_verifier_env *env, const struct compute_call *cc,
+				 const struct bpf_compute_queue *q)
+{
+	const struct bpf_verifier_state *st = env->cur_state;
+	u32 subprog = st->frame[0]->subprogno;
+	const struct bpf_reference_state *ref;
+	int i;
+
+	if (!(q->flags & BPF_COMPUTE_Q_ORDERED))
+		return 0;
+	if (st->frame[0]->in_async_callback_fn || (subprog && bpf_subprog_is_global(env, subprog))) {
+		verbose(env, "queue %s is ordered, so a callback, a continuation or a global function cannot take a continuation out of it\n",
+			q->name);
+		return -EACCES;
+	}
+	bpf_find_containing_subprog(env, env->insn_idx)->takes_ordered = true;
+	for (i = 0; i < st->acquired_refs; i++) {
+		ref = &st->refs[i];
+		if (ref->type != REF_TYPE_PTR || ref->compute.path != cc->path ||
+		    ref->compute.kind != BPF_COMPUTE_REF_HANDLE || ref->compute.queue != cc->e->queue)
+			continue;
+		verbose(env, "queue %s is ordered, and the program still holds a continuation of it\n",
+			q->name);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/*
+ * Check the call of a kfunc against the computation graphs, before the call takes effect, and
+ * fill in @cc. A suspension is checked further in check_compute_suspend(), which knows what
+ * the frame holds. compute_call_acquired() and compute_call_done() apply the edge.
+ */
+static int check_compute_call(struct bpf_verifier_env *env, struct bpf_call_arg_meta *meta,
+			      struct compute_call *cc)
+{
+	const struct btf_param *args = btf_params(meta->func_proto);
+	struct bpf_verifier_state *st = env->cur_state;
+	struct bpf_reg_state *regs = cur_regs(env), *reg;
+	struct bpf_reference_state *ref, *rel;
+	const struct bpf_compute_queue *q;
+	const char *name = meta->func_name;
+	u32 i, slot, at;
+	int err;
+
+	memset(cc, 0, sizeof(*cc));
+	cc->btf = meta->btf;
+	cc->kfunc = meta->func_id;
+	cc->path = bpf_compute_of_kfunc(meta->btf, meta->func_id, &cc->kind);
+	rel = meta->release_regno ? compute_ref(st, &regs[meta->release_regno]) : NULL;
+	if (!cc->path) {
+		if (meta->kfunc_flags & (KF_CORO_ENQ | KF_CORO_DEQ)) {
+			verbose(env, "kfunc %s is KF_CORO_ENQ or KF_CORO_DEQ, but no computation graph has it as an edge\n",
+				name);
+			return -EFAULT;
+		}
+		if (rel)
+			goto bad_release;
+		return 0;
+	}
+	cc->g = bpf_compute_path(cc->path);
+	if (verifier_bug_if(!cc->g, env, "kfunc %s of a path that is not registered", name))
+		return -EFAULT;
+	err = check_compute_flags(env, cc->kind, meta->kfunc_flags, name);
+	if (err)
+		return err;
+	/* The edge would be applied a second time when a callback of the kfunc unwinds. */
+	if (st->unwound) {
+		verbose(env, "kfunc %s of a computation graph cannot take a callback\n", name);
+		return -EFAULT;
+	}
+	if (cc->kind != BPF_COMPUTE_ENQ && meta->coro_frames.suspend_mask) {
+		verbose(env, "kfunc %s takes a coro_frame to suspend, but it is not a suspension edge\n",
+			name);
+		return -EFAULT;
+	}
+
+	/* The invocation that the kfunc acts on. */
+	for (i = 0, slot = 0; i < btf_type_vlen(meta->func_proto); i++) {
+		at = slot;
+		slot += btf_arg_slots(btf_type_skip_modifiers(meta->btf, args[i].type, NULL));
+		if (!compute_param_is_obj(cc->path, meta->btf, &args[i]))
+			continue;
+		reg = at < MAX_BPF_FUNC_REG_ARGS ? &regs[at + 1] : NULL;
+		ref = reg ? compute_ref(st, reg) : NULL;
+		if (!ref || ref->compute.kind != BPF_COMPUTE_REF_INVOCATION ||
+		    ref->compute.path != cc->path || !compute_reg_is_obj(cc->path, reg) ||
+		    cc->inv_id) {
+			verbose(env, "arg#%u of kfunc %s must be the invocation of path %s that the program holds\n",
+				i, name, cc->g->name);
+			return -EINVAL;
+		}
+		cc->inv_id = ref->id;
+	}
+
+	switch (cc->kind) {
+	case BPF_COMPUTE_OP:
+	case BPF_COMPUTE_END:
+		ref = compute_ref_by_id(st, cc->inv_id);
+		if (verifier_bug_if(!ref, env, "kfunc %s takes no invocation", name))
+			return -EFAULT;
+		cc->e = bpf_compute_step(cc->path, meta->btf, meta->func_id, ref->compute.node);
+		if (!cc->e) {
+			verbose(env, "kfunc %s cannot be called while the invocation is at node %s of path %s\n",
+				name, bpf_compute_node_name(cc->path, ref->compute.node),
+				cc->g->name);
+			return -EACCES;
+		}
+		/* An end releases the invocation. An operation releases nothing of a graph. */
+		if (cc->kind == BPF_COMPUTE_END ? rel != ref : !!rel)
+			goto bad_release;
+		break;
+	case BPF_COMPUTE_ENQ:
+		if (rel)
+			goto bad_release;
+		if (meta->coro_frames.cnt != 1 || !meta->coro_frames.suspend_mask) {
+			verbose(env, "kfunc %s suspends an invocation, so it must take one coro_frame to suspend\n",
+				name);
+			return -EFAULT;
+		}
+		/*
+		 * The caller waits for room in a full queue. The kfunc is KF_SLEEPABLE then,
+		 * so that it is refused where the code cannot sleep.
+		 */
+		q = bpf_compute_enq_queue(meta->btf, meta->func_id);
+		if (q && q->cap && q->full == BPF_COMPUTE_WAIT &&
+		    !(meta->kfunc_flags & KF_SLEEPABLE)) {
+			verbose(env, "queue %s makes the caller wait when it is full, so kfunc %s must be KF_SLEEPABLE\n",
+				q->name, name);
+			return -EFAULT;
+		}
+		break;
+	case BPF_COMPUTE_DEQ:
+	case BPF_COMPUTE_DROP:
+		cc->e = bpf_compute_edge_of(cc->path, meta->btf, meta->func_id);
+		if (verifier_bug_if(!cc->e, env, "kfunc %s has no edge", name))
+			return -EFAULT;
+		q = &cc->g->queues[cc->e->queue];
+		if (cc->kind == BPF_COMPUTE_DROP) {
+			if (!rel || rel->compute.kind != BPF_COMPUTE_REF_HANDLE ||
+			    rel->compute.path != cc->path || rel->compute.queue != cc->e->queue) {
+				verbose(env, "kfunc %s drops a continuation of queue %s, and R%d is not one\n",
+					name, q->name, meta->release_regno);
+				return -EINVAL;
+			}
+			break;
+		}
+		if (rel)
+			goto bad_release;
+		err = check_compute_resumer(env, cc->path, q);
+		err = err ?: check_compute_ordered(env, cc, q);
+		if (err)
+			return err;
+		break;
+	case BPF_COMPUTE_OPEN:
+		/* The kfunc acts on no invocation. compute_call_acquired() sets up the new one. */
+		cc->e = bpf_compute_edge_of(cc->path, meta->btf, meta->func_id);
+		if (verifier_bug_if(!cc->e, env, "kfunc %s has no edge", name))
+			return -EFAULT;
+		if (rel)
+			goto bad_release;
+		break;
+	}
+	if (!cc->e)
+		return 0;
+	/* The context of the edge, and of the resources that the caller handles. */
+	ref = compute_ref_by_id(st, cc->inv_id);
+	return check_compute_ctx(env, bpf_compute_edge_ctx(cc->g, bpf_compute_derived(cc->path),
+							   cc->e, ref ? ref->compute.node : 0),
+				 "kfunc", name);
+
+bad_release:
+	verbose(env, "R%d is %s of path %s, which kfunc %s cannot take\n", meta->release_regno,
+		compute_ref_str(rel), bpf_compute_path(rel->compute.path)->name, name);
+	return -EINVAL;
+}
+
+/* Can the kfunc call that @cc describes return false and leave the invocation where it is? */
+static bool compute_call_declines(const struct compute_call *cc)
+{
+	return cc->path && cc->kind == BPF_COMPUTE_OP && cc->e &&
+	       (cc->e->flags & BPF_COMPUTE_E_DECLINES);
+}
+
+/*
+ * The kfunc call acquired the reference @id. Record its role if the kfunc is a dequeue or an
+ * open. This runs before bpf_pad_note_acquire(), which asks what releases the reference.
+ */
+static void compute_call_acquired(struct bpf_verifier_env *env, const struct compute_call *cc,
+				  u32 id)
+{
+	struct bpf_reference_state *ref = ptr_ref_by_id(env->cur_state, id);
+
+	if (!cc->path || !cc->e || !ref)
+		return;
+	if (cc->kind == BPF_COMPUTE_DEQ) {
+		ref->compute.kind = BPF_COMPUTE_REF_HANDLE;
+		ref->compute.path = cc->path;
+		ref->compute.queue = cc->e->queue;
+	} else if (cc->kind == BPF_COMPUTE_OPEN) {
+		ref->compute.kind = BPF_COMPUTE_REF_INVOCATION;
+		ref->compute.path = cc->path;
+		ref->compute.node = cc->e->to;
+	}
+}
+
+/* Apply the edge of an operation to the state after the call: the invocation moves. */
+static void compute_call_done(struct bpf_verifier_env *env, const struct compute_call *cc)
+{
+	struct bpf_reference_state *ref;
+
+	if (!cc->path || !cc->e || cc->kind != BPF_COMPUTE_OP || cc->e->to == BPF_COMPUTE_ANY)
+		return;
+	ref = compute_ref_by_id(env->cur_state, cc->inv_id);
+	if (ref)
+		ref->compute.node = cc->e->to;
+}
+
+/* Can the pointer in a slot of a suspended frame be an invocation that goes with the frame? */
+static bool compute_slot_reg_is_invocation(struct bpf_verifier_env *env,
+					   const struct bpf_reg_state *reg)
+{
+	const struct bpf_reference_state *ref = compute_ref(env->cur_state, reg);
+
+	return ref && ref->compute.kind == BPF_COMPUTE_REF_INVOCATION &&
+	       !(type_flag(reg->type) & ~PTR_TRUSTED);
+}
+
+/*
+ * Check the suspension of a frame against the computation graphs. @moved are the references
+ * that the frame holds, which go to the continuation. @defer: the kernel keeps the frame in
+ * its host. @destroy: the frame has a destroy function.
+ *
+ * A frame that holds an invocation can only leave the program along an edge of the path:
+ * a suspension edge of the kfunc from the node of the invocation, or a park edge. On
+ * return, @cc has that edge, and compute_resume() sets up the continuation with it.
+ */
+static int check_compute_suspend(struct bpf_verifier_env *env, int insn_idx, const u32 *moved,
+				 int nr_moved, bool defer, bool destroy, struct compute_call *cc)
+{
+	enum bpf_prog_type park = coro_park_kfunc_type(&env->prog->insnsi[insn_idx]);
+	struct bpf_verifier_state *st = env->cur_state;
+	struct bpf_reference_state *ref, *inv = NULL;
+	const struct bpf_compute_queue *q;
+	const char *name, *node;
+	int i, err;
+	bool enq;
+
+	/* An earlier frame of the same call was parked. */
+	if (cc->kind == BPF_COMPUTE_PARK)
+		memset(cc, 0, sizeof(*cc));
+	enq = cc->path && cc->kind == BPF_COMPUTE_ENQ;
+	for (i = 0; i < nr_moved; i++) {
+		ref = compute_ref_by_id(st, moved[i]);
+		if (!ref)
+			continue;
+		if (ref->compute.kind != BPF_COMPUTE_REF_INVOCATION) {
+			verbose(env, "a suspended coro_frame cannot hold %s of path %s\n",
+				compute_ref_str(ref), bpf_compute_path(ref->compute.path)->name);
+			return -EINVAL;
+		}
+		if (inv) {
+			verbose(env, "a suspended coro_frame cannot hold two invocations\n");
+			return -EINVAL;
+		}
+		inv = ref;
+	}
+	if (!inv && !enq)
+		return 0;
+	if (!enq) {
+		/* No kfunc of the path takes the frame. The program can only park it. */
+		cc->e = park ? bpf_compute_park(inv->compute.path, inv->compute.node, park) : NULL;
+		if (!cc->e) {
+			verbose(env, "the coro_frame holds an invocation at node %s of path %s, and no edge of the path suspends it here\n",
+				bpf_compute_node_name(inv->compute.path, inv->compute.node),
+				bpf_compute_path(inv->compute.path)->name);
+			return -EACCES;
+		}
+		cc->path = inv->compute.path;
+		cc->g = bpf_compute_path(cc->path);
+		cc->kind = BPF_COMPUTE_PARK;
+		cc->inv_id = inv->id;
+		return 0;
+	}
+
+	name = btf_name_by_offset(cc->btf, btf_type_by_id(cc->btf, cc->kfunc)->name_off);
+	if (!inv || inv->compute.path != cc->path || (cc->inv_id && cc->inv_id != inv->id)) {
+		verbose(env, "kfunc %s suspends an invocation of path %s, which the coro_frame must hold\n",
+			name, cc->g->name);
+		return -EINVAL;
+	}
+	node = bpf_compute_node_name(cc->path, inv->compute.node);
+	cc->inv_id = inv->id;
+	cc->e = bpf_compute_step(cc->path, cc->btf, cc->kfunc, inv->compute.node);
+	if (!cc->e) {
+		verbose(env, "kfunc %s cannot suspend the invocation at node %s of path %s\n", name,
+			node, cc->g->name);
+		return -EACCES;
+	}
+	err = check_compute_ctx(env, cc->e->ctx, "kfunc", name);
+	if (err)
+		return err;
+	q = &cc->g->queues[cc->e->queue];
+	/*
+	 * The kernel can take a pending invocation back. If it keeps the frame in its host,
+	 * the frame holds nothing but the host, and the kernel ends it without the program.
+	 * Any other frame needs a destroy function, which ends the invocation and releases
+	 * what else the frame holds.
+	 */
+	if (!defer && !destroy) {
+		verbose(env, "the coro_frame needs a destroy function in its second slot, so that queue %s can take the invocation back\n",
+			q->name);
+		return -EINVAL;
+	}
+	/*
+	 * The kernel runs that destroy function before the program is freed, also for a frame
+	 * that it took when the last reference of the program was gone. See bpf_coro_keep().
+	 */
+	if (!defer)
+		env->prog->aux->coro_parks = true;
+	/*
+	 * A struct_ops member that the path lists resumes the continuation. The continuation
+	 * must be code of such a member too, so that both may call the same kfuncs.
+	 */
+	if (q->handle && q->type == BPF_PROG_TYPE_STRUCT_OPS &&
+	    !compute_listed_member(env, cc->path)) {
+		verbose(env, "queue %s is resumed by struct_ops members that path %s lists, so only such a member can suspend into it\n",
+			q->name, cc->g->name);
+		return -EACCES;
+	}
+	return 0;
+}
+
+/* The nodes of its edge at which a function of a suspended frame can find the invocation. */
+#define COMPUTE_AT_TARGET	BIT(0)	/* the invocation took the edge */
+#define COMPUTE_AT_SOURCE	BIT(1)	/* the invocation never took the edge */
+
+/*
+ * Return the nodes at which the destroy function of the frame that @cc suspends can run, as
+ * COMPUTE_AT_* bits. @defer: the kernel keeps the frame in its host.
+ *
+ * A program calls the destroy function of a continuation that it holds, in place of the
+ * resume function, see check_coro_callx(). It holds a frame that a program parked, or a
+ * continuation that a kfunc took out of a queue with a handle. That invocation took the
+ * edge: the kernel acquired and released what the edge says before it gave the continuation
+ * out. So the function finds the invocation at the target node, like the resume function.
+ * The kernel destroys a parked frame that is left when its program goes, and the invocation
+ * is at the target node then too: a park edge acquires and releases nothing.
+ *
+ * The kernel runs the destroy function for an invocation that it takes back: one that waits
+ * in a queue, or one that the queue could not let wait. That invocation never took the edge.
+ * The kernel has not acquired or released what the edge says, or it has undone that. So the
+ * function finds the invocation at the node where it was suspended.
+ *
+ * The kernel runs the destroy function of a frame that it keeps in its host in one case
+ * only. The keeper of a queue never does, see <linux/bpf_coro_queue.h>. The drop callback of
+ * the queue may, for an invocation that the keeper takes back, while the keeper holds the
+ * program of the frame. It does so only where the edge has the same node at both ends: the
+ * function of such a frame is verified at the target node, and an edge from a node to itself
+ * leaves the invocation there. The kernel ends any other frame in a host without the program.
+ *
+ * Both can happen to a frame that is not in a host and waits in a queue with a handle. The
+ * kernel also runs the destroy function of such a frame when a program drops its handle,
+ * with the invocation at either node. The destroy function is verified twice then, once at
+ * each node.
+ *
+ * A frame that holds no invocation has no node, and its destroy function is verified once.
+ */
+static u32 compute_destroy_at(const struct compute_call *cc, bool defer)
+{
+	if (!cc->path || !cc->e || cc->kind != BPF_COMPUTE_ENQ || cc->e->from == cc->e->to)
+		return COMPUTE_AT_TARGET;
+	if (!cc->g->queues[cc->e->queue].handle)
+		return COMPUTE_AT_SOURCE;
+	return COMPUTE_AT_TARGET | (defer ? 0 : COMPUTE_AT_SOURCE);
+}
+
+/*
+ * Set up the computation graph state of the continuation in @st after the suspension at
+ * @insn_idx. The continuation runs in the context of the queue.
+ *
+ * @target: the function gets the invocation at the target node of the edge. The resume
+ * function always does. Without @target the function gets it at the node where it was
+ * suspended. The destroy function can run at either node, see compute_destroy_at().
+ */
+static void compute_resume(struct bpf_verifier_env *env, struct bpf_verifier_state *st,
+			   int insn_idx, const struct compute_call *cc, bool target)
+{
+	enum bpf_prog_type park = coro_park_kfunc_type(&env->prog->insnsi[insn_idx]);
+	struct bpf_reference_state *inv;
+
+	st->frame[0]->compute_ctx = bpf_compute_park_ctx(park);
+	if (!cc->path || !cc->e ||
+	    (cc->kind != BPF_COMPUTE_ENQ && cc->kind != BPF_COMPUTE_PARK))
+		return;
+	if (cc->kind == BPF_COMPUTE_ENQ)
+		st->frame[0]->compute_ctx = cc->g->queues[cc->e->queue].ctx;
+	inv = compute_ref_by_id(st, cc->inv_id);
+	if (inv && target)
+		inv->compute.node = cc->e->to;
+}
+
+/*
  * Suspension of a coroutine into the kernel.
  *
  * A kfunc that takes a __coro_suspend frame keeps the frame and resumes the
@@ -18241,6 +19957,8 @@ static struct bpf_reference_state *coro_add_ref(struct bpf_verifier_state *st,
 	st->refs[n].type = src->type;
 	st->refs[n].id = src->id;
 	st->refs[n].parent_id = src->parent_id;
+	/* An invocation stays one. compute_resume() moves it to the node of the continuation. */
+	st->refs[n].compute = src->compute;
 	return &st->refs[n];
 }
 
@@ -18307,19 +20025,23 @@ static enum bpf_prog_type coro_kept_type(struct bpf_verifier_env *env,
 
 /*
  * Verify subprog 'subprog' as the continuation of the suspended 'frame'. @destroy: it is in the
- * second slot.
+ * second slot. @target: it finds the invocation of the frame at the target node of the edge
+ * that suspended it, see compute_resume().
  */
 static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int subprog,
 			       struct bpf_reference_state *frame, u32 *moved, int nr_moved,
-			       bool destroy, bool defer)
+			       bool destroy, bool defer, bool target,
+			       const struct compute_call *cc)
 {
-	enum bpf_prog_type type = coro_park_type(&env->prog->insnsi[insn_idx]);
+	enum bpf_prog_type type = coro_park_type(env, &env->prog->insnsi[insn_idx]);
+	bool enq = cc->path && cc->kind == BPF_COMPUTE_ENQ && cc->e;
 	struct bpf_subprog_info *info = &env->subprog_info[subprog];
 	struct bpf_verifier_state *cur = env->cur_state, *async_cb;
 	struct bpf_reference_state *ref, *src;
 	struct bpf_func_state *callee;
 	struct bpf_reg_state *reg;
 	bool parked = type;
+	bool sleeps;
 	int i;
 
 	/*
@@ -18377,9 +20099,22 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 	 * of the continuation acquired what the frame carried, see bpf_pad_no_slots()
 	 */
 	info->no_slots |= BIT(BPF_PAD_GROUP_REFS);
-	async_cb = push_async_cb(env, env->subprog_info[subprog].start, insn_idx, subprog, false);
+	/*
+	 * The resume function of a queue that is served where code may sleep is verified as
+	 * code that may sleep, see coro_park_sleeps(). Whoever resumes it is in no read section
+	 * of RCU: the kernel, see bpf_coro_run_sleepable(), or a program, see
+	 * check_coro_callx(). The program runs sleepable code then, like one with a bpf_wq
+	 * callback, see mark_sleepable_async_cb().
+	 *
+	 * The destroy function does not sleep. The kernel runs it where it takes an invocation
+	 * back, and a landing pad of a program that drops the continuation leads to it.
+	 */
+	sleeps = !destroy && coro_park_sleeps(env, &env->prog->insnsi[insn_idx]);
+	async_cb = push_async_cb(env, env->subprog_info[subprog].start, insn_idx, subprog, sleeps);
 	if (IS_ERR(async_cb))
 		return PTR_ERR(async_cb);
+	if (sleeps)
+		env->sleepable_async_cb = true;
 	callee = async_cb->frame[0];
 	callee->in_async_callback_fn = true;
 	callee->coro_suspend_site = insn_idx + 1;
@@ -18388,15 +20123,33 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 	 * could call the kfunc: the type of the code that suspends, see bpf_coro_run(). Or the
 	 * kernel resumes it where its host is kept, whatever the code that defers is: in the
 	 * context of the type that the host has, see __coro_defer.
+	 *
+	 * A program resumes a frame of a queue with a handle, like a parked frame. The type
+	 * of the queue decides then, also if the frame is in a host.
 	 */
-	if (defer) {
+	if (defer && !parked) {
 		type = coro_kept_type(env, frame);
 		if (verifier_bug_if(!type, env, "deferred coro_frame of a host with no type"))
 			return -EFAULT;
 	}
+	/*
+	 * A queue that the kernel resumes can state the type of program whose context it
+	 * resumes in. That decides, whatever the code that suspends is, and whatever the host
+	 * of the frame is kept for.
+	 */
+	if (enq && !parked && cc->g->queues[cc->e->queue].type) {
+		type = cc->g->queues[cc->e->queue].type;
+		/* This kernel may be built without the type. That is a bug of the subsystem. */
+		if (type >= ARRAY_SIZE(bpf_verifier_ops) || !bpf_verifier_ops[type]) {
+			verbose(env, "queue %s states a program type that this kernel does not have\n",
+				cc->g->queues[cc->e->queue].name);
+			return -EFAULT;
+		}
+	}
 	type = type ?: state_prog_type(env, cur);
 	callee->coro_prog_type = type == resolve_prog_type(env->prog) ? 0 : type;
-	callee->coro_destroy = parked && destroy;
+	/* The destroy function of a suspended invocation ends it, see check_compute_suspend(). */
+	callee->coro_destroy = (parked || enq) && destroy;
 	callee->callback_ret_range = retval_range(0, 0);
 
 	/*
@@ -18417,6 +20170,7 @@ static int push_coro_resume_cb(struct bpf_verifier_env *env, int insn_idx, int s
 		if (!coro_add_ref(async_cb, src))
 			return -ENOMEM;
 	}
+	compute_resume(env, async_cb, insn_idx, cc, target);
 
 	/* r1 is the frame; the continuation gets nothing else. */
 	reg = &callee->regs[BPF_REG_1];
@@ -18442,6 +20196,27 @@ static bool coro_frame_is_bare(struct bpf_verifier_env *env,
 	       bpf_coro_host_bare(insn->imm);
 }
 
+/* Is @t the bool that a kfunc returns to say whether it took its frame or its edge? */
+static bool kfunc_ret_is_bool(const struct btf_type *t)
+{
+	return btf_type_is_int(t) && t->size == 1 && (btf_int_encoding(t) & BTF_INT_BOOL);
+}
+
+/*
+ * A kfunc returned the bool @val in @reg, and the verifier knows which one. The calling
+ * convention defines only the low byte of the register for a bool. A compiler can leave
+ * what was in the other bits, so they are unknown here. The program narrows the value
+ * before it tests it, as clang does with "w0 &= 1".
+ */
+static void mark_reg_bool_ret(struct bpf_reg_state *reg, bool val)
+{
+	struct scalar *s = scalar_of(reg);
+
+	scalar_set_unknown(s);
+	s->var_off = tnum_or(tnum_const(val), tnum_lshift(tnum_unknown, 8));
+	scalar_bounds_sync(s);
+}
+
 /*
  * A kfunc with a __coro_offer argument did not take the frame: the state behind the call in
  * which the frame and what it holds are the program's as before, and the kfunc returned
@@ -18462,15 +20237,16 @@ static int push_coro_declined(struct bpf_verifier_env *env, int insn_idx)
 	for (i = 0; i < CALLER_SAVED_REGS; i++)
 		bpf_mark_reg_not_init(env, &regs[caller_saved[i]]);
 	mark_reg_unknown(env, regs, BPF_REG_0);
-	__mark_reg_const_zero(&regs[BPF_REG_0]);
+	mark_reg_bool_ret(&regs[BPF_REG_0], false);
 	return 0;
 }
 
-static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id, bool defer)
+static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id, bool defer,
+			     struct compute_call *cc)
 {
 	struct bpf_verifier_state *cur = env->cur_state;
 	struct bpf_reference_state *frame = bpf_find_ref_slots(cur, id);
-	u32 moved[BPF_MAX_REF_SLOTS];
+	u32 moved[BPF_MAX_REF_SLOTS], at = 0;
 	int i, j, err, nr_moved = 0, resume, destroy = -1;
 	bool host;
 
@@ -18479,7 +20255,8 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 	/*
 	 * The kernel calls the destroy function of every parked frame that is left when its
 	 * program goes, and waits until none is, see bpf_coro_prog_release(): the function ends
-	 * the coroutine.
+	 * the coroutine. A queue of a computation graph calls it to take an invocation back, see
+	 * bpf_coro_destroy().
 	 */
 	if (cur->frame[0]->coro_destroy) {
 		verbose(env, "the destroy function of a parked coro_frame cannot suspend a coro_frame\n");
@@ -18534,7 +20311,12 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 		host = defer && frame->type == REF_TYPE_HOSTED && frame->parent_id &&
 		       coro_slot_reg_is_ref(reg) && reg->id == frame->parent_id &&
 		       !(reg->type & (MEM_RCU | NON_OWN_REF | PTR_UNTRUSTED | PTR_MAYBE_NULL));
-		if (!host && !coro_slot_reg_survives(env, reg)) {
+		/*
+		 * An invocation goes with the frame if an edge of its path suspends it here,
+		 * see check_compute_suspend(). This also holds for an argument of the program.
+		 */
+		if (!host && !compute_slot_reg_is_invocation(env, reg) &&
+		    !coro_slot_reg_survives(env, reg)) {
 			verbose(env, "coro_frame slot %d holds %s which cannot survive a suspension\n",
 				i, reg_type_str(env, reg->type));
 			return -EINVAL;
@@ -18574,15 +20356,20 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 			moved[0] == frame->parent_id ? moved[1] : moved[0]);
 		return -EINVAL;
 	}
+	err = check_compute_suspend(env, insn_idx, moved, nr_moved, defer, destroy >= 0, cc);
+	if (err)
+		return err;
 
 	/*
 	 * A parked frame is called by a program that holds it, see check_coro_callx(), or
 	 * destroyed by the kernel when nothing does, see bpf_coro_drop(): it needs both functions.
 	 * Whoever calls them is in a read section of RCU. The continuation is verified as code
 	 * that does not sleep, see push_coro_resume_cb(), also where the code that parks may:
-	 * a sleepable program and a callback that may sleep park like any other code.
+	 * a sleepable program and a callback that may sleep park like any other code. The
+	 * resume function of a queue that is served where code may sleep is the exception, see
+	 * coro_park_sleeps().
 	 */
-	if (coro_park_type(&env->prog->insnsi[insn_idx])) {
+	if (coro_park_type(env, &env->prog->insnsi[insn_idx])) {
 		if (destroy < 0) {
 			verbose(env, "parked coro_frame has no destroy function in its second slot\n");
 			return -EINVAL;
@@ -18591,7 +20378,7 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 		 * Every frame that such a program takes out of a map is one of the program that
 		 * it holds. Its own would be called by that one, which does not hold it.
 		 */
-		if (env->prog->aux->coro_prog) {
+		if (env->prog->aux->coro_prog_cnt) {
 			verbose(env, "a program that is bound to the coroutines of another program cannot park a coro_frame\n");
 			return -EINVAL;
 		}
@@ -18602,16 +20389,31 @@ static int push_coro_suspend(struct bpf_verifier_env *env, int insn_idx, int id,
 	/*
 	 * Like any async callback a continuation is not verified from a speculative state,
 	 * see push_callback_call(): it runs only if the call did.
+	 *
+	 * The resume function finds the invocation of the frame at the target node of the
+	 * edge. The destroy function is verified at each node at which it can run, see
+	 * compute_destroy_at(). A function that is in both slots is resumed at the target node,
+	 * so it is verified there in any case.
 	 */
 	if (!cur->speculative) {
 		err = push_coro_resume_cb(env, insn_idx, resume, frame, moved, nr_moved,
-					  destroy == resume, defer);
+					  destroy == resume, defer, true, cc);
 		if (err)
 			return err;
 	}
-	if (!cur->speculative && destroy >= 0 && destroy != resume) {
+	if (!cur->speculative && destroy >= 0)
+		at = compute_destroy_at(cc, defer);
+	if (destroy == resume)
+		at &= ~COMPUTE_AT_TARGET;
+	if (at & COMPUTE_AT_TARGET) {
 		err = push_coro_resume_cb(env, insn_idx, destroy, frame, moved, nr_moved, true,
-					  defer);
+					  defer, true, cc);
+		if (err)
+			return err;
+	}
+	if (at & COMPUTE_AT_SOURCE) {
+		err = push_coro_resume_cb(env, insn_idx, destroy, frame, moved, nr_moved, true,
+					  defer, false, cc);
 		if (err)
 			return err;
 	}
@@ -18633,6 +20435,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
 	bool sleepable, rcu_lock, rcu_unlock, preempt_disable, preempt_enable, nmi_prog;
+	bool bh_disable, bh_enable;
 	struct bpf_reg_state *regs = cur_regs(env), unwound_r0;
 	bool hosted = false;
 	int host_id = 0;
@@ -18645,7 +20448,10 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	int err, insn_idx = *insn_idx_p;
 	u32 i, proto_slots, ptr_type_id, ret_nregs = 1;
 	struct bpf_kfunc_desc *desc;
+	struct compute_call cc;
 	struct btf *desc_btf;
+	bool declines;
+	u8 compute_path;
 	int id;
 
 	if (!insn->imm) {
@@ -18667,6 +20473,10 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	func_name = meta.func_name;
 	insn_aux = &env->insn_aux_data[insn_idx];
 
+	/* this state may call the kfunc, so the descriptor is what its type sees */
+	err = bpf_kfunc_desc_as_state(env, insn->imm, insn->off);
+	if (err)
+		return err;
 	desc = find_kfunc_desc(env, insn->imm, insn->off);
 	if (!desc) {
 		verifier_bug(env, "kfunc descriptor not found for func_id %u", insn->imm);
@@ -18711,6 +20521,25 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		return -EACCES;
 	}
 
+	/*
+	 * A BPF kthread is a kernel thread, and the program places it: it starts
+	 * in the root cgroup, moves to any cgroup the program names and binds to
+	 * any CPU its cpuset allows, and neither the thread nor its stack is
+	 * charged to whoever loaded the program. CAP_BPF does not stand for that.
+	 * Neither does a token, which speaks for its own user namespace only,
+	 * hence capable(). The check is made at load, as for the destructive
+	 * kfuncs: at run time the caller may be the thread itself.
+	 */
+	if (meta.btf == btf_vmlinux && bpf_is_kthread_kfunc(meta.func_id) &&
+	    !capable(CAP_SYS_ADMIN)) {
+		verbose(env, "%s requires CAP_SYS_ADMIN\n", func_name);
+		operation = bpf_diag_fmt(env, "kfunc %s", func_name);
+		bpf_diag_policy(env, insn_idx, operation,
+				"the BPF kthread kfuncs require CAP_SYS_ADMIN",
+				"Load the program with CAP_SYS_ADMIN, or avoid the kfunc.");
+		return -EPERM;
+	}
+
 	if (is_kfunc_perfmon(&meta) && !env->allow_ptr_leaks) {
 		verbose(env, "%s is allowed only to CAP_PERFMON and CAP_SYS_ADMIN\n",
 			func_name);
@@ -18721,6 +20550,9 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	}
 
 	sleepable = bpf_is_kfunc_sleepable(&meta);
+	if (sleepable && check_compute_sleep(env))
+		return -EACCES;
+
 	if (sleepable && !in_sleepable_context(env)) {
 		const char *suggestion;
 
@@ -18741,6 +20573,40 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	/* Track non-sleepable context for kfuncs, same as for helpers. */
 	if (!in_sleepable_context(env))
 		insn_aux->non_sleepable = true;
+
+	/*
+	 * The kfunc may return on another CPU. What a run takes on the CPU it
+	 * starts on and gives back on the CPU it ends on does not survive that.
+	 * The stack in arena is such a thing, see bpf_arena_stack_put(). For
+	 * the same reason the program is kept out of prog arrays, where it would
+	 * also run without a reference of its own, and away from runners that
+	 * count a run per CPU. The time slice of may_goto is kept per CPU as
+	 * well, and the kfunc starts it over, see bpf_timed_may_goto_rearm().
+	 */
+	if (is_migrating_kfunc(meta.func_id)) {
+		if (env->uses_arena_sp) {
+			verbose(env, "%s() cannot be called in a program that uses R%d\n",
+				func_name, BPF_REG_ARENA_SP);
+			return -EINVAL;
+		}
+		/*
+		 * A coroutine continuation runs on top of whoever resumes it: the
+		 * kernel in bpf_coro_run(), or a program that calls it, see
+		 * check_coro_callx(). The kernel keeps per-CPU state across the
+		 * call. The program that calls it was not checked for a stack in
+		 * arena, and is not marked may_migrate. So a continuation calls no
+		 * such kfunc. It gets here only if its queue lets it sleep. The
+		 * functions that it calls are checked after the pass, see
+		 * check_coro_calls().
+		 */
+		if (env->cur_state->frame[0]->coro_suspend_site) {
+			verbose(env, "%s() may return on another CPU, and cannot be called in a coroutine continuation\n",
+				func_name);
+			return -EACCES;
+		}
+		bpf_find_containing_subprog(env, insn_idx)->migrates = true;
+		env->prog->aux->may_migrate = true;
+	}
 
 	/* Check the arguments */
 	err = check_func_args(env, &meta, insn_idx);
@@ -18848,11 +20714,38 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		}
 	}
 
+	if (is_bpf_kthread_create_kfunc(meta.func_id)) {
+		err = push_callback_call(env, insn, insn_idx, meta.subprogno,
+					 set_kthread_callback_state);
+		if (err) {
+			verbose(env, "kfunc %s#%d failed callback verification\n",
+				func_name, meta.func_id);
+			return err;
+		}
+	}
+
 	rcu_lock = is_kfunc_bpf_rcu_read_lock(&meta);
 	rcu_unlock = is_kfunc_bpf_rcu_read_unlock(&meta);
 
 	preempt_disable = is_kfunc_bpf_preempt_disable(&meta);
 	preempt_enable = is_kfunc_bpf_preempt_enable(&meta);
+
+	bh_disable = is_kfunc_bpf_local_bh_disable(&meta);
+	bh_enable = is_kfunc_bpf_local_bh_enable(&meta);
+	/*
+	 * local_bh_enable() runs the softirqs that are pending, with IRQs on, and no kfunc is
+	 * called with a lock held but those that are named, see do_check_insn(). Preemption
+	 * may be off, and the region nests with one of preemption in either order, as two
+	 * regions of preemption do. Not on PREEMPT_RT, where local_bh_disable() counts on a task
+	 * that can be preempted, see bh_turn_refused().
+	 */
+	if (bh_disable || bh_enable)
+		mark_compute_prog(env, "has a region with bottom halves off");
+	if ((bh_disable || bh_enable) && bh_turn_refused(env->cur_state)) {
+		verbose(env, "%s cannot be called with IRQs off%s\n", func_name,
+			IS_ENABLED(CONFIG_PREEMPT_RT) ? " or preemption off" : "");
+		return -EINVAL;
+	}
 
 	if (rcu_lock) {
 		bpf_pad_note_section(env, BPF_PAD_RCU, true);
@@ -18875,6 +20768,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		if (!in_rcu_cs(env))
 			invalidate_rcu_protected_refs(env);
 	} else if (preempt_disable) {
+		/* the count shares a word with that of bpf_local_bh_disable() */
+		if (env->cur_state->active_preempt_locks == U16_MAX) {
+			verbose(env, "too many nested calls of %s\n", func_name);
+			return -E2BIG;
+		}
 		bpf_pad_note_section(env, BPF_PAD_PREEMPT, true);
 		env->cur_state->active_preempt_locks++;
 		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_PREEMPT, true,
@@ -18892,6 +20790,35 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		release_context_state(env->cur_state);
 		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_PREEMPT, false,
 					env->cur_state->active_preempt_locks);
+		if (!in_rcu_cs(env))
+			invalidate_rcu_protected_refs(env);
+	} else if (bh_disable) {
+		if (env->cur_state->active_bh_locks >= BPF_MAX_BH_REGIONS) {
+			verbose(env, "too many nested calls of %s: at most %d regions are open at a time\n",
+				func_name, BPF_MAX_BH_REGIONS);
+			return -E2BIG;
+		}
+		bpf_pad_note_section(env, BPF_PAD_BH, true);
+		env->cur_state->active_bh_locks++;
+		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_BH, true,
+					env->cur_state->active_bh_locks);
+	} else if (bh_enable) {
+		if (env->cur_state->active_bh_locks == 0) {
+			verbose(env, "unmatched attempt to enable bottom halves (kernel function %s)\n",
+				func_name);
+			bpf_diag_ctx_underflow(
+				env, insn_idx, func_name, BPF_DIAG_CONTEXT_BH,
+				"Remove the extra bpf_local_bh_enable() call, or ensure this path first disables bottom halves.");
+			return -EINVAL;
+		}
+		err = check_compute_region_end(env, func_name);
+		if (err)
+			return err;
+		bpf_pad_note_section(env, BPF_PAD_BH, false);
+		env->cur_state->active_bh_locks--;
+		release_context_state(env->cur_state);
+		bpf_diag_record_context(env, insn_idx, BPF_DIAG_CONTEXT_BH, false,
+					env->cur_state->active_bh_locks);
 		if (!in_rcu_cs(env))
 			invalidate_rcu_protected_refs(env);
 	}
@@ -18914,6 +20841,24 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			"Call this kfunc between bpf_rcu_read_lock() and bpf_rcu_read_unlock(), keeping all exit paths balanced.");
 		return -EACCES;
 	}
+
+	/* The edge that the call takes in a computation graph, while the arguments are in place. */
+	err = check_compute_call(env, &meta, &cc);
+	if (err)
+		return err;
+	declines = compute_call_declines(&cc);
+	/* A kfunc that its path lists is no edge, and its caller takes part in the path too. */
+	compute_path = cc.g ? cc.path : bpf_compute_of_listed_kfunc(meta.btf, meta.func_id);
+	if (compute_path) {
+		mark_compute_prog(env, "calls a kfunc of a path");
+		count_compute_prog(env, compute_path);
+		err = check_compute_capability(env, compute_path, "calls a kfunc of");
+		if (err)
+			return err;
+	}
+	if (meta.coro_frames.cnt || is_coro_frame_alloc_kfunc(&meta) ||
+	    bpf_is_coro_frame_kfunc(&meta))
+		mark_compute_prog(env, "has a coroutine");
 
 	/* while the arguments are in their registers */
 	hosted = coro_host_room(&meta) >= 0;
@@ -18975,8 +20920,25 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (meta.coro_frames.offer_mask) {
 		t = btf_type_skip_modifiers(desc_btf, meta.func_proto->type, NULL);
 		if (meta.coro_frames.cnt != 1 || meta.release_regno || is_kfunc_acquire(&meta) ||
-		    !btf_type_is_scalar(t) || env->cur_state->unwound) {
+		    !kfunc_ret_is_bool(t) || env->cur_state->unwound) {
 			verbose(env, "kfunc %s offers a coro_frame and does more than take or decline it\n",
+				func_name);
+			return -EFAULT;
+		}
+		err = push_coro_declined(env, insn_idx);
+		if (err)
+			return err;
+	}
+	/*
+	 * An operation of a computation graph that may decline is verified the same way. In the
+	 * pushed state the kfunc returned false and the invocation is still at its node. The
+	 * two states must not differ in anything else.
+	 */
+	if (declines) {
+		t = btf_type_skip_modifiers(desc_btf, meta.func_proto->type, NULL);
+		if (meta.coro_frames.cnt || meta.release_regno || is_kfunc_acquire(&meta) ||
+		    !kfunc_ret_is_bool(t)) {
+			verbose(env, "kfunc %s may decline and does more than move the invocation\n",
 				func_name);
 			return -EFAULT;
 		}
@@ -18993,7 +20955,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		if (!(meta.coro_frames.suspend_mask & BIT(i)))
 			continue;
 		err = push_coro_suspend(env, insn_idx, meta.coro_frames.ids[i],
-					meta.coro_frames.defer_mask & BIT(i));
+					meta.coro_frames.defer_mask & BIT(i), &cc);
 		if (err)
 			return err;
 	}
@@ -19060,6 +21022,22 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		err = check_unwound_value(env, BPF_REG_1, "R1");
 		err = err ?: push_unwind_edge(env, BPF_SITE_THROW);
 		return err ?: PROCESS_BPF_EXIT;
+	}
+
+	if (is_bpf_task_park_kfunc(meta.func_id)) {
+		if (in_callback_frames(env)) {
+			verbose(env, "bpf_task_park() is not allowed in a callback\n");
+			bpf_diag_policy(env, insn_idx, "kfunc bpf_task_park", "the call is in a callback",
+					"Call bpf_task_park() from the main program, from the body of a BPF kthread, or from a function either calls directly, not from any other callback.");
+			return -EINVAL;
+		}
+		err = check_park_stack_objects(env, insn_idx);
+		if (err)
+			return err;
+		err = check_park_references(env, insn_idx);
+		if (err)
+			return err;
+		invalidate_regs_across_park(env);
 	}
 
 	bpf_diag_record_caller_saved(env, regs);
@@ -19256,6 +21234,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			if (id < 0)
 				return id;
 			regs[BPF_REG_0].id = id;
+			compute_call_acquired(env, &cc, id);
 			/*
 			 * The context is what the kfunc returns now, with the frames that it
 			 * hosts: they go where that reference goes. Unless it is NULL, see
@@ -19335,8 +21314,9 @@ unwound:
 	}
 
 	/* it took the frame: the other outcome is the state of push_coro_declined() */
-	if (meta.coro_frames.offer_mask)
-		__mark_reg_known(&regs[BPF_REG_0], 1);
+	if (meta.coro_frames.offer_mask || declines)
+		mark_reg_bool_ret(&regs[BPF_REG_0], true);
+	compute_call_done(env, &cc);
 
 	if (meta.func_id == special_kfunc_list[KF_bpf_session_cookie])
 		env->prog->call_session_cookie = true;
@@ -23979,7 +25959,8 @@ static void note_error(struct bpf_verifier_env *env, int err);
 
 static u32 held_cnt(const struct bpf_verifier_state *st)
 {
-	return st->acquired_refs + st->active_rcu_locks + st->active_preempt_locks;
+	return st->acquired_refs + st->active_rcu_locks + st->active_preempt_locks +
+	       st->active_bh_locks;
 }
 
 /* The current state enters @loop in @frame. It is in trip 0. */
@@ -24527,7 +26508,8 @@ static bool frame_holds_resources(const struct bpf_verifier_state *st)
 
 	return st->acquired_refs != frame->entry_refs || frame->took_locks ||
 	       st->active_rcu_locks != frame->call_rcu_locks ||
-	       st->active_preempt_locks != frame->call_preempt_locks;
+	       st->active_preempt_locks != frame->call_preempt_locks ||
+	       st->active_bh_locks != frame->call_bh_locks;
 }
 
 /*
@@ -24779,7 +26761,7 @@ static int release_frame_resources(struct bpf_verifier_env *env, const struct bp
 {
 	struct bpf_verifier_state *st = env->cur_state;
 	struct bpf_func_state *frame = cur_func(env);
-	u32 rcu, preempt, refs = st->acquired_refs;
+	u32 rcu, preempt, bh, refs = st->acquired_refs;
 	struct bpf_reference_state *ref;
 	int id, err;
 
@@ -24814,17 +26796,21 @@ static int release_frame_resources(struct bpf_verifier_env *env, const struct bp
 	 */
 	rcu = min(st->active_rcu_locks, frame->call_rcu_locks);
 	preempt = min(st->active_preempt_locks, frame->call_preempt_locks);
+	bh = min(st->active_bh_locks, frame->call_bh_locks);
 	if (plan) {
 		rcu -= min(rcu, plan->outside[BPF_PAD_RCU]);
 		preempt -= min(preempt, plan->outside[BPF_PAD_PREEMPT]);
+		bh -= min(bh, plan->outside[BPF_PAD_BH]);
 	}
 	st->active_rcu_locks = rcu;
 	st->active_preempt_locks = preempt;
+	st->active_bh_locks = bh;
 	if (!in_rcu_cs(env))
 		invalidate_rcu_protected_refs(env);
 	/* After the pad the caller is in the sections of its call, wherever the callee left. */
 	st->active_rcu_locks = frame->call_rcu_locks;
 	st->active_preempt_locks = frame->call_preempt_locks;
+	st->active_bh_locks = frame->call_bh_locks;
 	return 0;
 }
 
@@ -24953,7 +26939,7 @@ static int unwind_frame(struct bpf_verifier_env *env, struct bpf_verifier_state 
 	 * the unwinding of a function that it calls.
 	 */
 	if (frame_is_top(st) && !kernel && frame->coro_suspend_site &&
-	    coro_park_type(&env->prog->insnsi[frame->coro_suspend_site - 1])) {
+	    coro_park_type(env, &env->prog->insnsi[frame->coro_suspend_site - 1])) {
 		verbose(env, "insn %d: coroutine continuation %s() of a parked coro_frame is left by an unwinding of the program, which would unwind the program that calls it\n",
 			insn_idx, bpf_subprog_name(env, frame->subprogno));
 		err = -EINVAL;
@@ -26611,20 +28597,103 @@ next_insn:
 }
 
 /*
+ * The queue of the kfunc that @insn calls, if the kfunc is an edge of kind @kind of a
+ * computation graph. @name is the name of the kfunc then. NULL for every other instruction.
+ */
+static const struct bpf_compute_queue *compute_call_queue(struct bpf_verifier_env *env,
+							   const struct bpf_insn *insn, u8 kind,
+							   const char **name)
+{
+	const struct bpf_computation_graph *g;
+	const struct bpf_compute_edge *e;
+	struct btf *btf;
+	u8 path, is;
+
+	if (!bpf_pseudo_kfunc_call(insn))
+		return NULL;
+	btf = find_kfunc_desc_btf_cached(env, insn->off);
+	if (IS_ERR(btf))
+		return NULL;
+	path = bpf_compute_of_kfunc(btf, insn->imm, &is);
+	if (!path || is != kind)
+		return NULL;
+	g = bpf_compute_path(path);
+	e = bpf_compute_edge_of(path, btf, insn->imm);
+	if (!g || !e)
+		return NULL;
+	*name = btf_name_by_offset(btf, btf_type_by_id(btf, insn->imm)->name_off);
+	return &g->queues[e->queue];
+}
+
+/*
+ * A queue of a computation graph hands a continuation to three programs, see
+ * bpf_coro_prog_resumed_by(): the program that suspended it, a member of the same struct_ops
+ * map, and a program that is bound to the program that suspended it. The dequeue kfunc
+ * returns NULL to any other program, at every call, and nothing says why. An executor whose
+ * loader did not bind it serves nothing, and looks like one that has no work.
+ *
+ * So refuse a program that calls a dequeue kfunc and can be none of the three. It is no
+ * struct_ops program, it is bound to no program, and no call of it suspends an invocation
+ * into the queue. The calls are those that the last pass got to, so dead code asks for
+ * nothing and counts for nothing.
+ *
+ * The verifier knows no more. A program that is bound to other programs than those whose
+ * frames wait gets nothing either, and neither does a member of a map with no member that
+ * suspends. Which programs suspend is known when they run, and the kfunc decides there.
+ */
+static int check_compute_takers(struct bpf_verifier_env *env)
+{
+	const struct bpf_insn_aux_data *aux = env->insn_aux_data;
+	const struct bpf_insn *insn = env->prog->insnsi;
+	const struct bpf_compute_queue *q;
+	const char *name, *enq;
+	int i, j;
+
+	if (!env->prog->aux->compute_paths || env->prog->aux->coro_prog_cnt ||
+	    env->prog->type == BPF_PROG_TYPE_STRUCT_OPS)
+		return 0;
+	for (i = 0; i < env->prog->len; i++) {
+		q = aux[i].seen ? compute_call_queue(env, &insn[i], BPF_COMPUTE_DEQ, &name) : NULL;
+		if (!q)
+			continue;
+		for (j = 0; j < env->prog->len; j++) {
+			if (aux[j].seen &&
+			    compute_call_queue(env, &insn[j], BPF_COMPUTE_ENQ, &enq) == q)
+				break;
+		}
+		if (j < env->prog->len)
+			continue;
+		verbose_linfo(env, i, "%d: ", i);
+		verbose(env, "kfunc %s can take nothing out of queue %s: the program is bound to no program, and it suspends nothing into the queue\n",
+			name, q->name);
+		verbose(env, "the source of a program names the programs whose continuations it takes with __coro_prog() on its function, and a loader names them with coro_prog_fd or coro_prog_fds of BPF_PROG_LOAD\n");
+		return -EACCES;
+	}
+	return 0;
+}
+
+/*
  * A parked coroutine frame takes no reference on its program, see kernel/bpf/coro.c, and
  * whoever takes one out of a map may call it, see check_coro_callx(). So a map that can hold
  * such frames is that of one program, the first one that uses it and is bound to none. It is
  * the one whose frames they are: it parks them, and so does none of the programs that are bound
  * to it and hold it, which use the map too. No other program does. Whatever calls a frame is
  * the frame's program then, or holds it.
+ *
+ * A program that is bound to several programs uses such maps of one of them only. The type of
+ * a parked frame names no program, so with the maps of two it could move a frame of the first
+ * into a map of the second. The first one would not find the frame there when it goes, see
+ * bpf_coro_prog_release(), and the frame would outlive its code. The frames of the other
+ * programs come to it out of the queues of a computation graph, see bpf_coro_resumed_by().
  */
 static int claim_coro_maps(struct bpf_verifier_env *env)
 {
-	struct bpf_prog_aux *aux = env->prog->aux, *owner, *old;
+	struct bpf_prog_aux *aux = env->prog->aux, *owner = NULL, *old;
+	const char *first = NULL;
 	struct bpf_map *map;
 	int i, err;
+	u32 j;
 
-	owner = aux->coro_prog ? aux->coro_prog->aux : aux;
 	for (i = 0; i < env->used_map_cnt; i++) {
 		map = env->used_maps[i];
 		err = bpf_record_holds_parked(map->record);
@@ -26633,17 +28702,34 @@ static int claim_coro_maps(struct bpf_verifier_env *env)
 		if (!err)
 			continue;
 		old = READ_ONCE(map->coro_owner);
-		if (!old && owner == aux)
-			old = cmpxchg(&map->coro_owner, NULL, aux) ?: aux;
-		if (old == owner)
-			continue;
-		if (aux->coro_prog)
-			verbose(env, "map '%s' can hold parked coro_frames and is not a map of the program that this one is bound to\n",
-				map->name);
-		else
+		if (!aux->coro_prog_cnt) {
+			if (!old)
+				old = cmpxchg(&map->coro_owner, NULL, aux) ?: aux;
+			if (old == aux)
+				continue;
 			verbose(env, "map '%s' holds the parked coro_frames of another program, which this one is not bound to\n",
 				map->name);
-		return -EACCES;
+			return -EACCES;
+		}
+		for (j = 0; j < aux->coro_prog_cnt; j++) {
+			if (aux->coro_progs[j]->aux == old)
+				break;
+		}
+		if (j == aux->coro_prog_cnt) {
+			verbose(env, "map '%s' can hold parked coro_frames and is not a map of a program that this one is bound to\n",
+				map->name);
+			return -EACCES;
+		}
+		/* The first such map names the program whose maps this one uses. */
+		if (owner && old != owner) {
+			verbose(env, "map '%s' holds the parked coro_frames of another program than map '%s': a bound program uses such maps of one program\n",
+				map->name, first);
+			return -EACCES;
+		}
+		if (!owner) {
+			owner = old;
+			first = map->name;
+		}
 	}
 	return 0;
 }
@@ -26886,8 +28972,9 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 		return -ENOMEM;
 	state->curframe = 0;
 	state->speculative = false;
-	state->in_sleepable = context == BPF_FUNC_CTX_SLEEPABLE;
+	state->in_sleepable = context == BPF_FUNC_CTX_SLEEPABLE || context == BPF_FUNC_CTX_NO_SLEEP;
 	env->no_rcu_read_lock = context == BPF_FUNC_CTX_NO_RCU_LOCK;
+	env->no_sleep = context == BPF_FUNC_CTX_NO_SLEEP;
 	state->frame[0] = kzalloc_obj(struct bpf_func_state, BPF_VERIFIER_GFP);
 	if (!state->frame[0]) {
 		kfree(state);
@@ -27035,6 +29122,11 @@ static int do_check_common(struct bpf_verifier_env *env, int subprog,
 				bpf_pad_no_slots(env, BPF_PAD_GROUP_REFS);
 			}
 		}
+	}
+	if (!subprog) {
+		ret = compute_enter(env, state);
+		if (ret)
+			goto out;
 	}
 
 	state->insn_idx = sub->start;
@@ -27994,6 +30086,10 @@ static int check_struct_ops_btf_id(struct bpf_verifier_env *env)
 		return -EINVAL;
 	}
 
+	/* The path that lists the member, if any, see compute_enter(). */
+	env->compute_entry_path = bpf_compute_find_entry(btf, btf_id, member_idx,
+							 &env->compute_entry);
+
 	member_off = __btf_member_bit_offset(t, member) / 8;
 	err = bpf_struct_ops_supported(st_ops, member_off);
 	if (err) {
@@ -28378,7 +30474,8 @@ static bool func_has_rcu_read_lock(const struct bpf_prog *prog, int subprog)
 		return !prog->sleepable;
 
 	return !sub_aux->called[BPF_FUNC_CTX_SLEEPABLE] &&
-	       !sub_aux->called[BPF_FUNC_CTX_NO_RCU_LOCK];
+	       !sub_aux->called[BPF_FUNC_CTX_NO_RCU_LOCK] &&
+	       !sub_aux->called[BPF_FUNC_CTX_NO_SLEEP];
 }
 
 /*
@@ -28430,6 +30527,7 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 	struct btf *btf;
 	long addr = 0;
 	struct module *mod = NULL;
+	u64 caps;
 
 	if (!btf_id) {
 		bpf_log(log, "Tracing programs must provide btf_id\n");
@@ -28563,12 +30661,39 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 			    bpf_check_ext_prologue(log, tgt_prog, btf_id))
 				return -EINVAL;
 
+			/* at the load check_tail_calls() asks, when the program is verified */
+			if (prog->aux->tail_call_reachable && aux->compute_prog) {
+				bpf_log(log,
+					"Extension program makes tail calls, while original is a program of a computation graph\n");
+				return -EINVAL;
+			}
+			/*
+			 * An extension is code of the program that it extends: whoever loads it
+			 * or attaches it has what the paths of that program state, see
+			 * check_compute_capability().
+			 */
+			for (caps = aux->compute_caps; caps; caps &= caps - 1) {
+				if (capable(__ffs64(caps)))
+					continue;
+				bpf_log(log,
+					"Extension program needs capability %u, as a path of the original does\n",
+					__ffs64(caps));
+				return -EPERM;
+			}
 			tgt_might_sleep = aux->func
 					  ? aux->func[subprog]->aux->might_sleep
 					  : aux->might_sleep;
 			if (prog->aux->might_sleep && !tgt_might_sleep) {
 				bpf_log(log,
 					"Extension program may sleep, while original does not\n");
+				return -EINVAL;
+			}
+			/* the callers of the original were verified with what it may do */
+			if (prog->aux->might_disable_bh &&
+			    !(aux->func ? aux->func[subprog]->aux->might_disable_bh
+					: aux->might_disable_bh)) {
+				bpf_log(log,
+					"Extension program may disable bottom halves, while original does not\n");
 				return -EINVAL;
 			}
 		}
@@ -30014,6 +32139,8 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 	/* while the calls are what they are in the program */
 	if (env->log.level & BPF_LOG_STATS)
 		add_insns_of_callees(env);
+	if (ret == 0)
+		ret = check_compute_takers(env);
 
 	/* the driver numbers the insns like the program that it was given */
 	if (ret == 0 && bpf_prog_is_offloaded(env->prog->aux))

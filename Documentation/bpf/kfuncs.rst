@@ -430,6 +430,21 @@ memory that it found a frame with ``bpf_coro_frame_in()``::
                                                     struct napi_struct *napi__coro_host,
                                                     struct bpf_prog_aux *aux)
 
+A host lends its memory once. The verifier refuses a call of the kfunc with a
+host that has a frame of the program in its memory, also in a continuation of
+that frame. A second frame would be the same memory as the first. A global
+function and an extension program are verified on their own, and do not see a
+frame that their caller has in the program context. So the kfunc of a host that
+is the program context refuses at run time as well, as
+``bpf_coro_frame_alloc_xdp()`` does.
+
+A frame has at most 512 bytes, in a host or not. The verifier tracks the
+contents of a frame like those of the stack and copies them with every state.
+It refuses a larger frame at load time, and the message says the size that
+the program asked for and the bound. The frame of a coroutine holds its
+promise and every argument and local variable that lives across a suspension:
+a program that gets the message keeps less there.
+
 2.3.11 __coro_suspend Annotation
 --------------------------------
 
@@ -547,10 +562,12 @@ The kfunc returns true where it took the frame: then all of ``__coro_defer``
 holds, and the code that called it has neither the frame nor its host. It
 returns false where it did not: nothing has happened to the frame or to
 what it holds, and the code goes on with both. The verifier checks the two
-outcomes apart, each with the return value known, so a program tells them
-by that value alone. In C++ it is an ``await_suspend()`` that returns bool.
+outcomes apart, each with the returned bool known, so a program tells them
+by that value alone. The bool is the low byte of R0. The calling convention
+leaves the rest of the register undefined, and so does the verifier. In C++
+it is an ``await_suspend()`` that returns bool.
 
-Such a kfunc takes one frame and no other reference, and returns a scalar.
+Such a kfunc takes one frame and no other reference, and returns ``bool``.
 
 .. _BPF_kfunc_nodef:
 
@@ -761,6 +778,69 @@ A coroutine frame in memory of the context, see ``__coro_frame`` above, goes
 over to the reference that such a kfunc returns, and ends where that goes. A
 KF_RELEASE_CTX kfunc that returns no reference is not called while the
 context has such a frame.
+
+2.5.12 KF_CORO_ENQ flag
+-----------------------
+
+The KF_CORO_ENQ flag is used for kfuncs that suspend an invocation of a path
+into a queue. The subsystem that owns the path describes it with a
+computation graph, see Documentation/bpf/computation_graph.rst, and the kfunc
+is a ``BPF_COMPUTE_ENQ`` edge of that graph. The kfunc takes the coroutine
+frame that holds the invocation, in an argument with one of the suffixes
+``__coro_suspend``, ``__coro_defer`` or ``__coro_offer`` described above.
+
+The verifier checks that the frame holds the invocation at a node that the
+edge starts from, that the frame holds no other reference, and that the
+caller has the context that the edge requires. It verifies the continuation
+of the frame with the invocation at the target node of the edge, in the
+context of the queue. It verifies the destroy function of the frame in the
+same context, at each node at which the function can run: the node that the
+edge starts from where the kernel takes the invocation back, and the target
+node where a program that holds the continuation calls it. If a queue that
+the kernel resumes states a program type, both functions are verified as
+code of that type. A kfunc with this flag that is not an edge of a
+registered graph cannot be called.
+
+The kfunc calls bpf_coro_keep() on the frame before it queues it. A
+KF_CORO_ENQ kfunc has neither KF_ACQUIRE nor KF_RELEASE: the invocation goes
+to the queue with the frame. If the queue makes the caller wait when it is
+full, the kfunc also has KF_SLEEPABLE.
+
+The kfunc never resumes or destroys the frame that it takes: the kernel does
+that outside any program. Documentation/bpf/computation_graph.rst says what
+this protects, and when a kfunc may run frames of another path.
+
+2.5.13 KF_CORO_DEQ flag
+-----------------------
+
+The KF_CORO_DEQ flag is used for kfuncs that take a suspended invocation out
+of a queue that programs resume. The kfunc is a ``BPF_COMPUTE_DEQ`` edge of
+the computation graph. It also has KF_ACQUIRE and KF_RET_NULL, and it returns a
+pointer to the handle type of the queue, which is an empty struct. The
+pointer is the coroutine frame.
+
+The program calls the returned continuation once, like a function pointer, or
+passes it to the kfunc of the queue's ``BPF_COMPUTE_DROP`` edge. The verifier
+only lets programs of the queue's type call the kfunc. For an ordered queue
+it also checks that the program holds one continuation at a time, and that
+only a struct_ops member itself and the functions that it calls take one out.
+
+The kfunc usually has KF_IMPLICIT_ARGS and takes a ``struct bpf_prog_aux *``,
+which it passes to bpf_coro_resumed_by() to check that the caller may resume
+the frame:
+
+.. code-block:: c
+
+	__bpf_kfunc struct foo_cont *foo_next(struct bpf_prog_aux *aux)
+	{
+		void *frame = foo_queue_peek();
+
+		if (!frame || !bpf_coro_resumed_by(frame, aux))
+			return NULL;
+		foo_queue_pop();
+		bpf_prog_put(bpf_coro_frame_prog(frame));
+		return frame;
+	}
 
 2.6 Registering the kfuncs
 --------------------------
@@ -1236,6 +1316,11 @@ coroutine any more, gives the pointer to ``bpf_coro_drop_xdp()`` or
 ``bpf_coro_drop_syscall()``, and the kernel calls the destroy function soon
 after, in a context of the type.
 
+A kfunc is the one that the type has. Its flags are those of the sets of that
+type, so its implicit arguments and its context argument are those of the type
+too. A program calls a kfunc that two types see differently as code of one of
+them only: the verifier refuses the call from code of the other type.
+
 The call is in a read section of RCU, with no lock held and with IRQs on. If
 the kernel unwinds the continuation, its caller is unwound too. A continuation
 calls no parked frame, and neither does an extension program.
@@ -1254,6 +1339,26 @@ its frames, and parks none of its own. The map stays that program's until the
 program is freed, which is later than the day its last reference goes: code of
 it may run until then. Such a map is no inner map, and a list or an rbtree whose
 nodes can hold a frame is guarded by a ``bpf_spin_lock``.
+
+A program can be bound to up to 8 programs. ``coro_prog_fds`` of
+``BPF_PROG_LOAD`` points to ``coro_prog_cnt`` file descriptors then, and
+``coro_prog_fd`` is 0. The program holds each of them, and calls the frames of
+each of them that it takes out of a queue of a computation graph. The maps that
+it uses and that can hold a parked frame all belong to one of them. With the
+maps of two it could move a frame of one program into a map of the other, where
+the kernel does not look when the first program goes.
+
+libbpf binds the programs of one object by itself. The source names the other
+program on the function of the bound one, with ``__coro_prog()`` of
+``bpf_helpers.h``, once for each program, and ``bpf_object__load()`` loads the
+named programs first::
+
+        SEC("syscall")
+        __coro_prog(entry)
+        int serve(void *ctx)
+
+``bpf_program__set_coro_prog_fd()`` and ``bpf_program__set_coro_prog_fds()``
+bind a program to programs of another object or of another process.
 
 No frame keeps its program loaded. When the last reference of the program that
 parks is gone, the kernel calls the destroy function of every frame that is
