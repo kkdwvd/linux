@@ -295,10 +295,11 @@ struct bpf_testmod_item_ops item_ops = {
 };
 
 /*
- * Take an item off the shelf of @key and resume it, or drop it. The test binds this program
- * to the member start(), whose frames it calls. Returns 1 if the shelf has nothing for it.
+ * Take an item off the shelf of @key and resume it, or drop it. The program is bound to the
+ * member start(), whose frames it calls. Returns 1 if the shelf has nothing for it.
  */
 SEC("syscall")
+__coro_prog(item_start)
 int take_shelf(void *ctx)
 {
 	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
@@ -331,6 +332,7 @@ int take_shelf_unbound(void *ctx)
 }
 
 SEC("syscall")
+__coro_prog(item_start)
 int take_batch(void *ctx)
 {
 	struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(key);
@@ -353,6 +355,7 @@ int take_batch(void *ctx)
  * a read section of RCU.
  */
 SEC("syscall")
+__coro_prog(item_start)
 int take_desk(void *ctx)
 {
 	struct bpf_testmod_item_at_desk *cont = bpf_testmod_item_desk_next(key);
@@ -374,6 +377,7 @@ int take_desk(void *ctx)
  * is in a read section of RCU. Returns 1 if the queue has nothing for the program.
  */
 SEC("syscall")
+__coro_prog(item_start)
 int destroy_next(void *ctx)
 {
 	if (queue == BPF_TESTMOD_ITEM_SHELF) {
@@ -414,6 +418,7 @@ int destroy_next(void *ctx)
  * section in which the program called the continuation.
  */
 SEC("syscall")
+__coro_prog(item_start)
 int close_with_handle(void *ctx)
 {
 	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
@@ -432,6 +437,7 @@ int close_with_handle(void *ctx)
 
 /* The same for an item out of the batch of @key. */
 SEC("syscall")
+__coro_prog(item_start)
 int close_with_batch_handle(void *ctx)
 {
 	struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(key);
@@ -455,6 +461,7 @@ int close_with_batch_handle(void *ctx)
  * kfunc that ended the item all the same: it waits for the program, which may sleep.
  */
 SEC("syscall")
+__coro_prog(item_start)
 int close_with_desk_handle(void *ctx)
 {
 	struct bpf_testmod_item_at_desk *cont = bpf_testmod_item_desk_next(key);
@@ -597,10 +604,11 @@ static int serve_batch(__u64 arg)
 }
 
 /*
- * Create and start a thread. The test binds this program to the member start(): the body of
- * the thread is code of this program, and it calls the frames of start().
+ * Create and start a thread. The program is bound to the member start(): the body of the
+ * thread is code of this program, and it calls the frames of start().
  */
 SEC("syscall")
+__coro_prog(item_start)
 int start_server(struct server_args *args)
 {
 	struct server_slot *slot;
@@ -703,6 +711,7 @@ int batch_age(void *ctx)
  * before and after, in one run. Returns 1 if the batch has nothing.
  */
 SEC("syscall")
+__coro_prog(item_start)
 int take_batch_aged(void *ctx)
 {
 	struct bpf_testmod_item_in_batch *cont;
