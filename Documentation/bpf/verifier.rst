@@ -857,6 +857,14 @@ in frames. See ``func_is_on_its_own()``. If only the exit state shows such a
 change, the call is checked again in frames. An error can ask for frames too,
 see IN_FRAMES in `Partition`_.
 
+A function *never returns* if no path of its control flow graph leads from its
+first insn to an exit insn, a tail call, ``LD_ABS`` or ``LD_IND``: whatever
+path it takes, it leaves with ``unwind_exit``, is cancelled, or gets to
+``__bpf_trap()``, which is an error. The caller of such a global function gets
+nothing. Its path ends at the call, and only the states that leave the callee
+with ``unwind_exit`` or ``cancel_exit`` continue in the caller. See
+``bpf_compute_might_return()``.
+
 Instances
 ---------
 
@@ -921,7 +929,8 @@ The kernel *cancels* a program when it has to end the program before the
 program returns by itself: a ``may_goto`` is taken, the stack check of a
 recursive function fails, an access to arena faults, or the program calls
 ``bpf_throw()``. Each frame of the program then releases what it holds, and the
-program returns a value that the kernel chooses.
+program returns a value that the kernel chooses, or the argument of
+``bpf_throw()``.
 
 An insn at which the kernel can cancel the program is a *site*: one of these
 four insns, or a call whose callee can be cancelled. For each site the verifier
@@ -951,6 +960,9 @@ such as ``TC_ACT_SHOT`` for tc or ``-EPERM`` for an LSM hook that returns an
 errno. It is 0 in the listings here. After ``bpf_throw()`` it is the argument
 of ``bpf_throw()``. If the program has an exception callback, the pad of the
 main function calls it with the value and returns what the callback returns.
+The callback can be cancelled too. The program then returns the argument of a
+``bpf_throw()`` that the callback calls in its own frame, and the value for
+the program type in every other case.
 
 The pad of a function that the program called ends in ``cancel_exit``. That
 insn returns to the ``cancel_goto`` after the call, which jumps to the landing
@@ -967,7 +979,20 @@ helper that cannot pass a cancellation on, or if its caller cannot be
 cancelled. In such a function a loop that needs a ``may_goto`` of the verifier,
 a recursion and ``bpf_throw()`` reject the program, and a ``may_goto`` of the
 program is a plain jump. An access to arena that faults is skipped there, and
-in every function on a JIT without the two insns.
+in every function on a JIT without the two insns. On such a JIT, and in a
+program that is offloaded, ``bpf_throw()`` rejects the program in every
+function.
+
+A helper passes a cancellation on only in a kernel that is built with
+``CONFIG_CC_HAS_ASM_GOTO_OUTPUT``, which depends on the compiler. In any other
+kernel no callback of a helper can be cancelled, and such a callback rejects
+the program if it leaves with ``unwind_exit``.
+
+Attaching is limited for a function that has a site or that can leave with
+``unwind_exit``. If the program calls the function, only fentry can attach to
+it: ``cancel_exit`` and ``unwind_exit`` would return to the trampoline of any
+other tracing program. An extension cannot replace such a function, the main
+function included.
 
 Landing pads
 ------------
@@ -975,9 +1000,10 @@ Landing pads
 A state that gets to a site leaves its frame there, see ``unwind_frame()``. The
 verifier does not check the insns of the landing pad. The pad is a fixed list
 of calls, so it has to be right for all states at its site. It makes at most 8
-releases, and it calls only what the program could call at the site, for
-example under a lock of a caller. For each release the pad has to know two
-things:
+releases. Sections do not count as releases: the pad makes at most 8 calls that
+leave or enter an RCU section, and at most 8 for preempt sections. It calls
+only what the program could call at the site, for example under a lock of a
+caller. For each release the pad has to know two things:
 
 - Where the pointer is that the release takes. The pad loads it from a
   *location*: a register or a stack slot of the program that is live at the
@@ -1031,16 +1057,18 @@ callee returns with it, the caller holds it again, see ``hand_over_refs()``::
                                            r2 = 0
                                            cancel_exit
 
-The landing pad of the call releases nothing, and nothing is added at run time.
-A call hands over a pointer in one of ``R1`` - ``R5`` that the callee reads and
-that cannot be NULL. It does not hand over an iterator, a dynptr, a reference
-that was made from another one, or one that another one was made from. It hands
-nothing over to a recursive function or to a callback.
+The landing pad of the call releases nothing, and nothing is added at run time
+unless the callee has hidden slots for references, see below. A call hands over
+a pointer in one of ``R1`` - ``R5`` that the callee reads and that cannot be
+NULL. It does not hand over an iterator, a dynptr, a reference that was made
+from another one, or one that another one was made from. It hands nothing over
+to a recursive function or to a callback.
 
 The program is still rejected if the callee has no location for the pointer at
-one of its sites, if a landing pad of the callee would release under a lock of
-the caller what the program could not release there, or if the callee leaves
-with ``unwind_exit`` while it owns the reference.
+one of its sites and cannot have a hidden slot for it, if a landing pad of the
+callee would release under a lock of the caller what the program could not
+release there, or if the callee leaves with ``unwind_exit`` while it owns the
+reference.
 
 Where a call hands over, the caller and the functions above it get no hidden
 slots for references: a slot of the caller would keep the pointer that the
@@ -1383,6 +1411,10 @@ nothing more to give:
 3. What was handed over is taken back, once: a callee that owns a reference can
    be what stands in the way. Calls then hand over again what the passes ask
    for.
+
+A callee asks in step 1 if the pass has no landing pad for its call, also where
+another site is the first one that fails. Which step a call gets does not
+depend on the order of the sites in the program.
 
 `Calls that release for the caller`_ explains the hand-over and the slots. This
 is no partition: it changes which function releases a reference. Steps 1 and 2
