@@ -151,10 +151,11 @@ struct bpf_coro_queue {
  * @handed: a program took a continuation out since the last close. The kfunc that takes
  *	the invocation from the program may still run when the instance has stopped counting
  *	it, and the next shut asks for the wait for it.
- * @server: the BPF kthread that serves the instance: the one whose body asked it for a
- *	continuation last. NULL if none did since the last close. If that thread has ended,
- *	what the keeper keeps of it, with the low bit set, see kernel/bpf/coro_queue.c. The
- *	pointer is compared with current, and never followed as a task.
+ * @server: the BPF kthread that serves the instance: the one whose body found it empty
+ *	last, see bpf_coro_queue_dequeue(). NULL if none did since the last close. If that
+ *	thread has ended, what the keeper keeps of it, with the low bit set, see
+ *	kernel/bpf/coro_queue.c. The pointer is compared with current, and never followed as a
+ *	task.
  * @timer: runs out when the first lease does
  * @work: gives the links on @back back to the subsystem
  * @closer: the task that waits in bpf_coro_instance_shut()
