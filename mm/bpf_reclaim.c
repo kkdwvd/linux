@@ -802,8 +802,15 @@ static void reclaim_ext_request_free(struct reclaim_ext_request *req)
 }
 
 /*
- * The keeper gives a request back: it waited in the queue "scan" when the extension went
- * away, or a worker dropped its handle. It is handed back.
+ * The keeper gives a request back: it waited in the queue "scan" for 100 ms or when the
+ * extension went away, or a worker dropped its handle. It is handed back.
+ *
+ * The pages of the request are still to reclaim, and for a request of the kernel the task
+ * that was over memory.high has gone on. So the kernel's own asynchronous path takes over:
+ * the work of the memcg that reclaims for memory.high where a charge cannot. It does
+ * nothing for a memcg that is not over memory.high, which a request of a program may be
+ * for. After a lease the key is stalled, so the next requests of the kernel are declined
+ * and their tasks reclaim in line, until a worker asks again.
  *
  * For a handle that a worker dropped, the destroy function of the frame runs here: this is
  * the work of the keeper, in a kernel thread and outside any program, and
@@ -822,6 +829,11 @@ static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_
 	struct reclaim_ext_request *req = container_of(link, struct reclaim_ext_request, link);
 
 	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK]);
+	if (cause == BPF_CORO_QUEUE_LEASE)
+		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_EXPIRED]);
+#ifdef CONFIG_MEMCG
+	schedule_work(&req->scan.memcg->high_work);
+#endif
 	if (cause == BPF_CORO_QUEUE_DROP) {
 		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_DESTROYED]);
 		bpf_coro_destroy((void *)req->frame + BPF_CORO_FRAME_HDR);
@@ -1417,10 +1429,17 @@ __bpf_kfunc void *bpf_coro_frame_alloc_scan(u64 size__k, struct bpf_reclaim_scan
  * ends it. While a request waits, the next requests of the kernel for its memcg become part
  * of it in the same way, before scan() is entered.
  *
+ * A request waits for 100 ms at most. Then the keeper takes it back, and the queue of @key
+ * declines until a worker asks it for a continuation again. The kernel also takes back a
+ * request that waits when the extension goes away. Such a request is handed back, and no
+ * code of the program runs for it: BPF_RECLAIM_STAT_REQUESTS_EXPIRED counts the first kind.
+ * The kernel queues its own work that reclaims for memory.high for the memcg.
+ *
  * Returns true if the frame waits. Returns false if the request became part of another, if
- * @frame__coro_offer is not the frame of @scan, if @key is out of range, or if no extension
- * is attached or it is going away: the queue is that of the extension. The request is at
- * "requested" as before then, and the code goes on with it.
+ * @frame__coro_offer is not the frame of @scan, if @key is out of range, if the workers of
+ * @key did not serve it in time, or if no extension is attached or it is going away: the
+ * queue is that of the extension. The request is at "requested" as before then, and the
+ * code goes on with it.
  */
 __bpf_kfunc bool bpf_reclaim_scan_enqueue(void *frame__coro_offer, struct bpf_reclaim_scan *scan,
 					  u32 key, struct bpf_prog_aux *aux)

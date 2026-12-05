@@ -149,7 +149,7 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_REQUESTS,
 	/* Requests that became part of one that waited for their memcg. */
 	BPF_RECLAIM_STAT_REQUESTS_FOLDED,
-	/* Requests that were handed back: by scan(), by a worker, at the detach. */
+	/* Requests that were handed back: by scan(), by a worker, after 100 ms, at the detach. */
 	BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK,
 	/*
 	 * Frames whose destroy function the kernel ran, because it took the folio back: those
@@ -158,6 +158,8 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_DESTROYED,
 	/* Requests whose destroy function the kernel ran: a worker dropped their handle. */
 	BPF_RECLAIM_STAT_REQUESTS_DESTROYED,
+	/* Requests that the keeper took back: they had waited for 100 ms. */
+	BPF_RECLAIM_STAT_REQUESTS_EXPIRED,
 	BPF_RECLAIM_STAT_NR,
 };
 
