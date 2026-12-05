@@ -17,9 +17,12 @@
 #include <sys/swap.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <linux/capability.h>
 #include <test_progs.h>
+#include "cap_helpers.h"
 #include "cgroup_helpers.h"
 #include "reclaim_ext.skel.h"
+#include "reclaim_ext_cap.skel.h"
 #include "reclaim_ext_fail.skel.h"
 
 #define CG "/reclaim_ext"
@@ -2821,6 +2824,83 @@ static void test_refused(void)
 }
 
 /*
+ * Load the program @name of progs/reclaim_ext_cap.c alone, with the map @map_name if it is a
+ * member. The loader has no CAP_SYS_ADMIN if @drop is set. With @msg the load fails with
+ * -EPERM and @msg in the log.
+ */
+static void cap_one(const char *name, const char *map_name, bool drop, const char *msg)
+{
+	struct reclaim_ext_cap *cap = reclaim_ext_cap__open();
+	struct bpf_program *prog, *other;
+	struct bpf_map *map;
+	__u64 caps = 0;
+	int err;
+
+	if (!ASSERT_OK_PTR(cap, "reclaim_ext_cap__open"))
+		return;
+	prog = bpf_object__find_program_by_name(cap->obj, name);
+	if (!ASSERT_OK_PTR(prog, name))
+		goto out;
+	/* A member is loaded with its map. */
+	bpf_object__for_each_program(other, cap->obj)
+		bpf_program__set_autoload(other, other == prog);
+	bpf_object__for_each_map(map, cap->obj)
+		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
+			bpf_map__set_autocreate(map, map_name && !strcmp(bpf_map__name(map), map_name));
+	cap->bss->cgid = get_cgroup_id(CG);
+	log_buf[0] = 0;
+	bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf));
+	if (drop && !ASSERT_OK(cap_disable_effective(1ULL << CAP_SYS_ADMIN, &caps),
+			       "drop CAP_SYS_ADMIN"))
+		goto out;
+	err = reclaim_ext_cap__load(cap);
+	if (drop)
+		ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_SYS_ADMIN");
+	if (!msg) {
+		if (!ASSERT_OK(err, name))
+			fprintf(stderr, "%s\n", log_buf);
+	} else if (ASSERT_EQ(err, -EPERM, name) && !strstr(log_buf, msg)) {
+		PRINT_FAIL("%s: the log does not say '%s'\n", name, msg);
+		fprintf(stderr, "%s\n",
+			log_buf + (strlen(log_buf) > 2000 ? strlen(log_buf) - 2000 : 0));
+	}
+out:
+	reclaim_ext_cap__destroy(cap);
+}
+
+/*
+ * The graphs of reclaim state CAP_SYS_ADMIN, which is capability 21. A program that takes
+ * part in a path is loaded only by a task that has it: folio() and scan() of an extension, a
+ * program that calls a kfunc that is an edge of a path, and one that calls a kfunc that the
+ * graph lists, which takes no folio and no request. A program that takes no part is loaded
+ * without the capability.
+ */
+static void test_capability(void)
+{
+	static const struct {
+		const char *name, *map, *msg;
+	} parts[] = {
+		{ "cap_folio", "cap_folio_ops",
+		  "the program is an entry of path reclaim_folio, which needs capability 21" },
+		{ "cap_scan", "cap_scan_ops",
+		  "the program is an entry of path reclaim_scan, which needs capability 21" },
+		{ "cap_stat", NULL,
+		  "the program calls a kfunc of path reclaim_folio, which needs capability 21" },
+		{ "cap_round", NULL,
+		  "the program calls a kfunc of path reclaim_folio, which needs capability 21" },
+		{ "cap_request", NULL,
+		  "the program calls a kfunc of path reclaim_scan, which needs capability 21" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(parts); i++) {
+		cap_one(parts[i].name, parts[i].map, true, parts[i].msg);
+		cap_one(parts[i].name, parts[i].map, false, NULL);
+	}
+	cap_one("cap_none", NULL, true, NULL);
+}
+
+/*
  * What the size of the staged batch (K) and of the list of the scan (S) cost and gain, with
  * one task that reclaims and a child whose workers run on the other CPUs:
  *
@@ -3390,6 +3470,8 @@ void serial_test_reclaim_ext(void)
 		test_scan_lists();
 	if (test__start_subtest("kthread_end"))
 		test_kthread_end();
+	if (test__start_subtest("capability"))
+		test_capability();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
