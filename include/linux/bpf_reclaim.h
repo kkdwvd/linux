@@ -6,6 +6,7 @@
 #ifndef _LINUX_BPF_RECLAIM_H
 #define _LINUX_BPF_RECLAIM_H
 
+#include <linux/bpf_coro_queue.h>
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
@@ -16,6 +17,7 @@ struct bpf_reclaim_scan;
 struct reclaim_ext_call;
 struct staged_folios;
 struct swap_io_ctx;
+struct task_struct;
 
 /* Why the folio is being reclaimed: what the scan is. */
 enum bpf_reclaim_why {
@@ -74,6 +76,8 @@ struct bpf_reclaim_ops {
 #define BPF_RECLAIM_FRAME_ROOM		192
 /* The most folios that a staged batch waits for, see bpf_reclaim_gather(). */
 #define BPF_RECLAIM_GATHER_MAX		1024
+/* The keys of the queue "exec", see bpf_reclaim_enqueue(): 0 to BPF_RECLAIM_KEYS - 1. */
+#define BPF_RECLAIM_KEYS		64
 
 /*
  * What bpf_reclaim_stat() counts, since the extension was attached. A flush is counted if
@@ -120,6 +124,15 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_RELOCK_FAILED,	/* another task has the folio lock: kept */
 	BPF_RECLAIM_STAT_RELOCK_MAPPED,	/* a fault mapped the folio again: activated */
 	BPF_RECLAIM_STAT_RELOCK_KEPT,	/* anything else: under writeback, poisoned, pinned */
+	BPF_RECLAIM_STAT_ENQUEUED,	/* folios that bpf_reclaim_enqueue() gave to an executor */
+	/* bpf_reclaim_enqueue() calls that declined: the queue of the key did not take the folio. */
+	BPF_RECLAIM_STAT_ENQUEUE_DECLINED,
+	BPF_RECLAIM_STAT_DEQUEUED,	/* continuations that bpf_reclaim_dequeue() gave out */
+	BPF_RECLAIM_STAT_DROPPED,	/* and those that came back through bpf_reclaim_drop() */
+	/* Folios that a scan took back at its join, because no executor had taken them out. */
+	BPF_RECLAIM_STAT_TAKEN_BACK,
+	/* Folios that the keeper gave back to their scan: they had waited for 20 ms. */
+	BPF_RECLAIM_STAT_EXPIRED,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -167,6 +180,8 @@ enum reclaim_ext_verdict {
 	RECLAIM_EXT_WRITE,
 	/* Locked, in stage (c). The checks of the stage decide. */
 	RECLAIM_EXT_RECHECK,
+	/* With an executor. The scan gets the folio back at its join. */
+	RECLAIM_EXT_QUEUED,
 };
 
 /* Why a folio that waited for the flush with a frame is not resumed. */
@@ -194,6 +209,8 @@ enum reclaim_ext_flush {
  * @write: what bpf_reclaim_write() left, an enum folio_write. Valid at the node "written".
  * @unmapped: this scan unmapped the folio, so TLB entries of it may wait for the flush
  * @k: the size of the staged batch that bpf_reclaim_gather() asked for
+ * @key: the key of the queue "exec" that the folio went into
+ * @out: the folio is with the executors: in the queue "exec", or in the hands of one
  *
  * folio->lru.next names the state while code of the extension has the folio. The state is
  * in the call for a folio without a frame, and in the slot of the frame otherwise.
@@ -206,20 +223,29 @@ struct reclaim_ext_state {
 	u8 write;
 	bool unmapped;
 	u16 k;
+	u8 key;
+	bool out;
 };
 
 /**
  * struct reclaim_ext_slot - a folio with a coroutine frame
  * @st: the state of the folio
- * @next: the next folio that waits with a frame for the flush of the staged batch
+ * @next: the next folio that waits with a frame for the flush of the staged batch, or the
+ *	next one that its scan waits for at its join
  * @frame: the header of the frame and the frame, see bpf_coro_frame_alloc_folio()
+ * @link: the place of the folio in the queue "exec"
+ * @back: the executors have given the folio back to its scan. The scan reads it.
  *
  * The slots are a reserve that the attach allocates, because reclaim cannot allocate.
+ * @link and @back are behind the frame, so that a folio which stays in its scanning task
+ * has its state and the start of its frame next to each other, and leaves the rest alone.
  */
 struct reclaim_ext_slot {
 	struct reclaim_ext_state st;
 	struct reclaim_ext_slot *next;
-	u64 frame[];
+	u64 frame[(BPF_CORO_FRAME_HDR + BPF_RECLAIM_FRAME_ROOM) / sizeof(u64)];
+	struct bpf_coro_link link;
+	bool back;
 };
 
 /**
@@ -235,11 +261,21 @@ struct reclaim_ext_slot {
  *	first out. The folios are on the lists of the batch, in the same order.
  * @gathered_tail: where the next one goes
  * @scan: the request that the scan runs for, or NULL
+ * @queued: the folios that the call gave to executors and has not got back, in the order
+ *	in which it gave them. Only the scanning task uses the list.
+ * @queued_tail: where the next one goes
+ * @enqueued: bpf_reclaim_enqueue() gave the folio that is in the code of the extension to an
+ *	executor. The scanning task does not look at the folio again before its join.
+ * @owner: the scanning task, which executors wake when they give a folio back
+ * @round: this is the round of an executor, see bpf_reclaim_round_begin(). Only @ctx is
+ *	used.
  *
  * It is on the stack of the scanning task.
  */
 struct reclaim_ext_call {
 	bool open;
+	bool enqueued;
+	bool round;
 	u32 why;
 	struct mem_cgroup *target;
 	struct staged_folios *staged;
@@ -249,6 +285,9 @@ struct reclaim_ext_call {
 	struct reclaim_ext_slot *gathered;
 	struct reclaim_ext_slot **gathered_tail;
 	struct bpf_reclaim_scan *scan;
+	struct reclaim_ext_slot *queued;
+	struct reclaim_ext_slot **queued_tail;
+	struct task_struct *owner;
 };
 
 /* mm/vmscan.c asks RECLAIM_EXT before it names any of this. */
@@ -272,6 +311,7 @@ void reclaim_ext_call_end(struct reclaim_ext_call *call, struct bpf_reclaim_scan
 void reclaim_ext_flushed(enum reclaim_ext_flush why, unsigned int waited);
 enum reclaim_ext_verdict reclaim_ext_ready(struct reclaim_ext_call *call, struct folio *folio);
 void reclaim_ext_lost(struct reclaim_ext_call *call, enum reclaim_ext_lost why);
+struct folio *reclaim_ext_join(struct reclaim_ext_call *call, enum reclaim_ext_verdict *verdict);
 /* In mm/vmscan.c, which has the staged batch. */
 void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
 void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k);
@@ -282,6 +322,12 @@ static inline bool reclaim_ext_gathered(const struct reclaim_ext_call *call,
 					const struct folio *folio)
 {
 	return call->open && call->gathered && call->gathered->st.folio == folio;
+}
+
+/* Does the call wait for folios that it gave to executors? Its join gets them back. */
+static inline bool reclaim_ext_joins(const struct reclaim_ext_call *call)
+{
+	return call->open && call->queued;
 }
 
 #endif /* _LINUX_BPF_RECLAIM_H */

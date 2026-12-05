@@ -1502,6 +1502,11 @@ reclaim_ext_enter(struct reclaim_ext_call *call, struct folio *folio,
 		call->gathered = NULL;
 		call->gathered_tail = &call->gathered;
 		call->scan = sc->ext_scan;
+		call->queued = NULL;
+		call->queued_tail = &call->queued;
+		call->enqueued = false;
+		call->round = false;
+		call->owner = current;
 	}
 	return reclaim_ext_folio(call, folio, unmapped);
 }
@@ -1607,7 +1612,8 @@ retry:
 	 *
 	 * TODO: the stages of this algorithm should be cleanly separated.
 	 */
-	while (!list_empty(folio_list) || !staged_folios_empty(&staged)) {
+	while (!list_empty(folio_list) || !staged_folios_empty(&staged) ||
+	       (reclaim_ext_on() && reclaim_ext_joins(&ext))) {
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
@@ -1622,6 +1628,31 @@ retry:
 		if (folio) {
 			nr_pages = folio_nr_pages(folio);
 			goto reclaim_staged;
+		}
+
+		/*
+		 * Nothing is left but folios that an extension gave to its
+		 * executors. This is the join: get one of them back.
+		 */
+		if (reclaim_ext_on() && list_empty(folio_list)) {
+			enum reclaim_ext_verdict verdict;
+
+			folio = reclaim_ext_join(&ext, &verdict);
+			nr_pages = folio_nr_pages(folio);
+			switch (verdict) {
+			case RECLAIM_EXT_WRITE:
+				goto reclaim_write;
+			case RECLAIM_EXT_KEEP:
+				goto keep;
+			case RECLAIM_EXT_KEEP_LOCKED:
+				goto keep_locked;
+			case RECLAIM_EXT_ACTIVATE_LOCKED:
+				goto activate_locked;
+			case RECLAIM_EXT_FREE:
+				goto free_clean;
+			default:
+				goto reclaim_locked;
+			}
 		}
 
 		folio = lru_to_folio(folio_list);
@@ -1923,6 +1954,8 @@ retry:
 				goto activate_locked;
 			case RECLAIM_EXT_FREE:
 				goto free_clean;
+			case RECLAIM_EXT_QUEUED:
+				continue;
 			default:
 				break;
 			}
@@ -1950,6 +1983,8 @@ reclaim_staged:
 				goto activate_locked;
 			case RECLAIM_EXT_FREE:
 				goto free_clean;
+			case RECLAIM_EXT_QUEUED:
+				continue;
 			case RECLAIM_EXT_STAGE:
 				break;
 			}
