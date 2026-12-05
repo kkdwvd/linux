@@ -1,0 +1,2708 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The extension on the path of a folio through reclaim, see mm/bpf_reclaim_graph.h, on a swap
+ * of zram. A child in a cgroup of its own maps anonymous memory, half of it random and half
+ * of it a pattern that compresses, and the test reclaims it with memory.reclaim. Every folio
+ * of the child that reclaim would write passes the extension, right after its unmap.
+ *
+ * The test runs on CPU 0 and the child on CPU 1, so that an unmap leaves a TLB flush for the
+ * other CPU where a subtest keeps the child running.
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <pthread.h>
+#include <sched.h>
+#include <linux/magic.h>
+#include <sys/mman.h>
+#include <sys/swap.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <test_progs.h>
+#include "cgroup_helpers.h"
+#include "reclaim_ext.skel.h"
+#include "reclaim_ext_fail.skel.h"
+
+#define CG "/reclaim_ext"
+#define MB (1024UL * 1024)
+#define CHILD_SIZE (64 * MB)
+#define THP_SIZE (2 * MB)
+#define ZRAM_SIZE (1024 * MB)
+#define ZSWAP_ENABLED "/sys/module/zswap/parameters/enabled"
+
+/* Mirror the kernel's enums in linux/bpf_reclaim.h. */
+enum { BPF_RECLAIM_KSWAPD, BPF_RECLAIM_DIRECT, BPF_RECLAIM_MEMCG, BPF_RECLAIM_PROACTIVE,
+       BPF_RECLAIM_OTHER };
+enum { BPF_RECLAIM_NOT_WRITTEN, BPF_RECLAIM_STORED, BPF_RECLAIM_WRITTEN, BPF_RECLAIM_REFUSED };
+#define BPF_RECLAIM_KEYS 64
+/* And the modes of progs/reclaim_ext.c. */
+enum {
+	MODE_NATIVE, MODE_KEEP, MODE_ACTIVATE, MODE_THROW, MODE_DIVES, MODE_SLOW, MODE_FLUSH,
+	MODE_FLUSH_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_GATHER,
+	MODE_GATHER_WRITE, MODE_GATHER_KEEP,
+};
+/* What exec_run() does with a continuation. */
+enum { EXEC_RUN, EXEC_DROP, EXEC_NO_ROUND };
+/* What scan_req() does with a request, and what scan_work() does with a continuation. */
+enum { SCAN_QUEUE, SCAN_INLINE, SCAN_BACK };
+enum { WORK_RUN, WORK_DROP };
+/* What high_policy() answers. */
+enum { HIGH_NOW, HIGH_ASYNC };
+
+static char log_buf[1 << 20];
+static struct reclaim_ext *skel;
+static int cg_fd = -1;
+static long page_size;
+static int nr_cpus;
+
+static int write_file(const char *path, const char *buf)
+{
+	int fd = open(path, O_WRONLY), err = 0;
+
+	if (fd < 0)
+		return -errno;
+	if (write(fd, buf, strlen(buf)) < 0)
+		err = -errno;
+	close(fd);
+	return err;
+}
+
+static int read_file(const char *path, char *buf, size_t len)
+{
+	int fd = open(path, O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0)
+		return -errno;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	if (n < 0)
+		return -errno;
+	buf[n] = 0;
+	return 0;
+}
+
+static void pin(int cpu)
+{
+	cpu_set_t set;
+
+	CPU_ZERO(&set);
+	CPU_SET(cpu % nr_cpus, &set);
+	sched_setaffinity(0, sizeof(set), &set);
+}
+
+/*
+ * The swap is a zram device of its own. The test writes the swap header (version 1, no bad
+ * pages), so the guest needs no mkswap.
+ */
+static char zram_dev[32];
+static int zram_id = -1;
+static bool swapped_on;
+static char zswap_was[8];
+
+static bool swap_setup(void)
+{
+	char buf[64];
+	__u32 *hdr;
+	int fd;
+
+	if (read_file("/sys/class/zram-control/hot_add", buf, sizeof(buf)))
+		return false;
+	zram_id = atoi(buf);
+	snprintf(zram_dev, sizeof(zram_dev), "/dev/zram%d", zram_id);
+	/* A measurement may ask for another compressor than the default of the kernel. */
+	if (getenv("RECLAIM_EXT_COMP")) {
+		snprintf(buf, sizeof(buf), "/sys/block/zram%d/comp_algorithm", zram_id);
+		if (!ASSERT_OK(write_file(buf, getenv("RECLAIM_EXT_COMP")), "zram compressor"))
+			return false;
+	}
+	snprintf(buf, sizeof(buf), "/sys/block/zram%d/disksize", zram_id);
+	if (!ASSERT_OK(write_file(buf, "1024M"), "zram disksize"))
+		return false;
+	hdr = calloc(1, page_size);
+	if (!ASSERT_OK_PTR(hdr, "swap header"))
+		return false;
+	hdr[1024 / 4] = 1;				/* version */
+	hdr[1024 / 4 + 1] = ZRAM_SIZE / page_size - 1;	/* last_page */
+	memcpy((char *)hdr + page_size - 10, "SWAPSPACE2", 10);
+	fd = open(zram_dev, O_WRONLY);
+	if (!ASSERT_OK_FD(fd, zram_dev)) {
+		free(hdr);
+		return false;
+	}
+	ASSERT_EQ(pwrite(fd, hdr, page_size, 0), page_size, "swap header");
+	free(hdr);
+	close(fd);
+	if (!ASSERT_OK(swapon(zram_dev, 0), "swapon"))
+		return false;
+	swapped_on = true;
+	/* zswap is off except where a subtest turns it on. */
+	if (!read_file(ZSWAP_ENABLED, zswap_was, sizeof(zswap_was)))
+		write_file(ZSWAP_ENABLED, "N");
+	return true;
+}
+
+static void swap_cleanup(void)
+{
+	char buf[16];
+
+	if (zswap_was[0])
+		write_file(ZSWAP_ENABLED, zswap_was);
+	if (swapped_on)
+		ASSERT_OK(swapoff(zram_dev), "swapoff");
+	if (zram_id >= 0) {
+		snprintf(buf, sizeof(buf), "%d", zram_id);
+		write_file("/sys/class/zram-control/hot_remove", buf);
+	}
+}
+
+/*
+ * The counters that the tests look at are the kernel's, in /proc/vmstat. They are exact,
+ * where those of the cgroup in memory.stat batch their updates, and nothing else in the
+ * guest reclaims. S_CURRENT is what the cgroup is charged, in memory.current.
+ */
+enum {
+	S_PGSTEAL, S_PSWPOUT, S_ZSWPOUT, S_SWPOUT_ZERO, S_PGACTIVATE, S_THP_FAULT_ALLOC,
+	S_THP_SWPOUT, S_THP_SWPOUT_FALLBACK, S_WS_REFAULT, S_WS_ACTIVATE, S_WS_RESTORE,
+	S_PSWPIN, S_CURRENT, NR_S,
+};
+
+static const char * const stat_names[NR_S] = {
+	"pgsteal_anon", "pswpout", "zswpout", "swpout_zero", "pgactivate", "thp_fault_alloc",
+	"thp_swpout", "thp_swpout_fallback", "workingset_refault_anon",
+	"workingset_activate_anon", "workingset_restore_anon", "pswpin",
+};
+
+struct stats {
+	long long v[NR_S];
+};
+
+static void stats_read(struct stats *s)
+{
+	static char buf[16384];
+	char name[64], *line;
+	long long val;
+	int fd, i;
+	ssize_t n;
+
+	memset(s, 0, sizeof(*s));
+	/* The counts that CPUs have not folded in yet. */
+	write_file("/proc/sys/vm/stat_refresh", "1");
+	fd = open("/proc/vmstat", O_RDONLY);
+	if (!ASSERT_OK_FD(fd, "/proc/vmstat"))
+		return;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (!ASSERT_GT(n, 0, "/proc/vmstat"))
+		return;
+	buf[n] = 0;
+	for (line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+		if (sscanf(line, "%63s %lld", name, &val) != 2)
+			continue;
+		for (i = 0; i < S_CURRENT; i++)
+			if (!strcmp(name, stat_names[i]))
+				s->v[i] = val;
+	}
+	fd = openat(cg_fd, "memory.current", O_RDONLY);
+	if (!ASSERT_OK_FD(fd, "memory.current"))
+		return;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n > 0) {
+		buf[n] = 0;
+		s->v[S_CURRENT] = atoll(buf);
+	}
+}
+
+static void stats_delta(struct stats *d, const struct stats *before)
+{
+	struct stats now;
+	int i;
+
+	stats_read(&now);
+	for (i = 0; i < NR_S; i++)
+		d->v[i] = now.v[i] - before->v[i];
+}
+
+/* The pages that went to the swap: compressed, written, or found zero. */
+static long long swapped(const struct stats *d)
+{
+	return d->v[S_PSWPOUT] + d->v[S_ZSWPOUT] + d->v[S_SWPOUT_ZERO];
+}
+
+/* What the extension saw, of the child and of anyone else. */
+static long long seen(void)
+{
+	return skel->bss->entries + skel->bss->others;
+}
+
+static int cg_write(const char *file, const char *what)
+{
+	int fd = openat(cg_fd, file, O_WRONLY), err = 0;
+
+	if (fd < 0)
+		return -errno;
+	if (write(fd, what, strlen(what)) < 0)
+		err = -errno;
+	close(fd);
+	return err;
+}
+
+/* Write @what to memory.reclaim of the cgroup. Returns 0 or -errno. */
+static int reclaim(const char *what)
+{
+	return cg_write("memory.reclaim", what);
+}
+
+/*
+ * The child maps @size in the cgroup, in small folios or in THPs, and fills it the same way
+ * every time. It says when it is ready, and then does what it is told: page its memory out,
+ * write to every page of it, do both until it is killed, or keep a thread running.
+ */
+struct child {
+	pid_t pid;
+	int cmd, ack;
+};
+
+enum {
+	CHILD_PAGEOUT = 'p', CHILD_TOUCH = 't', CHILD_LOOP = 'l', CHILD_STRESS = 's',
+	CHILD_SPIN = 'r', CHILD_WORK = 'w',
+};
+
+/*
+ * What the test and the workers of a child share: the work that each worker has done, and
+ * whether the workers touch the memory that is reclaimed.
+ */
+#define MAX_WORKERS 15
+/* The workers that a child starts, if the machine has the CPUs. */
+static int child_workers = MAX_WORKERS;
+struct work_shared {
+	volatile __u64 ops[MAX_WORKERS];
+	volatile __u64 touches[MAX_WORKERS];
+	volatile __u64 touch_ns[MAX_WORKERS];
+	volatile __u64 touch_max_ns[MAX_WORKERS];
+	volatile int warm_us;
+	volatile size_t warm_size;
+};
+static struct work_shared *work;
+
+static void fill(__u64 *w, size_t size)
+{
+	__u64 x = 0x9e3779b97f4a7c15ULL;
+	size_t i, n = size / sizeof(*w);
+
+	for (i = 0; i < n / 2; i++) {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		w[i] = x;
+	}
+	/* A value for each 64 words: it does not fill a page, and it compresses. */
+	for (; i < n; i++)
+		w[i] = i >> 6;
+}
+
+/*
+ * The file that the next child maps in place of anonymous memory, or -1. The child only
+ * reads it.
+ */
+static int child_file = -1;
+
+static void touch(volatile char *p, size_t size)
+{
+	volatile char sink;
+	size_t i;
+
+	for (i = 0; i < size; i += page_size) {
+		if (child_file >= 0)
+			sink = p[i];
+		else
+			p[i] = p[i];
+	}
+	(void)sink;
+}
+
+/*
+ * A file of @size bytes on the filesystem of the working directory, with none of it in the
+ * page cache. A child that maps it reads every page from the disk, so the folios are charged
+ * to its cgroup and mapped. The mapping asks for no readahead, so the folios are small.
+ * Returns the descriptor of the file, which has no name any more, or -1: tmpfs has no file
+ * folios.
+ */
+static int file_setup(size_t size)
+{
+	char path[] = "./reclaim_ext.XXXXXX";
+	struct statfs fs;
+	__u64 *buf = NULL;
+	size_t off;
+	int fd;
+
+	fd = mkstemp(path);
+	if (fd < 0)
+		return -1;
+	unlink(path);
+	if (fstatfs(fd, &fs) || fs.f_type == TMPFS_MAGIC)
+		goto err;
+	buf = malloc(MB);
+	if (!buf)
+		goto err;
+	fill(buf, MB);
+	for (off = 0; off < size; off += MB)
+		if (write(fd, buf, MB) != MB)
+			goto err;
+	if (fsync(fd) || posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED))
+		goto err;
+	free(buf);
+	return fd;
+err:
+	free(buf);
+	close(fd);
+	return -1;
+}
+
+struct toucher_arg {
+	char *p;
+	size_t size;
+};
+
+static void *toucher(void *arg)
+{
+	struct toucher_arg *a = arg;
+
+	for (;;)
+		touch(a->p, a->size);
+	return NULL;
+}
+
+/* It runs and touches no memory, so the address space of the child stays on its CPU. */
+static void *spinner(void *arg)
+{
+	volatile unsigned long n = 0;
+
+	for (;;)
+		n++;
+	return NULL;
+}
+
+/*
+ * A worker of the child: a thread on a CPU of its own that runs without a pause. It adds to
+ * random words of a buffer of its own, which is locked in memory, so its work is what a
+ * flush of its TLB costs it and nothing of it is reclaimed. With work->warm_us set, it also
+ * writes to a random page of the first work->warm_size bytes of the memory of the child
+ * every so many microseconds: a page that reclaim took comes back with a fault, and a
+ * folio that reclaim holds locked makes the worker wait.
+ */
+#define WORK_HOT (8 * MB)
+
+struct worker_arg {
+	int idx;
+	char *p;
+	size_t size;
+};
+
+static __u64 now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static void *worker(void *arg)
+{
+	struct worker_arg *a = arg;
+	__u64 x = 0x9e3779b97f4a7c15ULL * (a->idx + 1), ops = 0, touches = 0, due = now_ns();
+	size_t words = WORK_HOT / sizeof(__u64), pages;
+	__u64 *hot, t0, t1, spent = 0, slowest = 0;
+	int i;
+
+	pin(1 + a->idx);
+	hot = mmap(NULL, WORK_HOT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (hot == MAP_FAILED || mlock(hot, WORK_HOT))
+		_exit(1);
+	for (;;) {
+		for (i = 0; i < 1024; i++) {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			hot[x % words]++;
+		}
+		ops += 1024;
+		work->ops[a->idx] = ops;
+		if (!work->warm_us) {
+			spent = slowest = 0;
+			continue;
+		}
+		t0 = now_ns();
+		if (t0 < due)
+			continue;
+		pages = (work->warm_size && work->warm_size < a->size ? work->warm_size : a->size) /
+			page_size;
+		((volatile char *)a->p)[(x >> 20) % pages * page_size]++;
+		t1 = now_ns();
+		spent += t1 - t0;
+		if (t1 - t0 > slowest)
+			work->touch_max_ns[a->idx] = slowest = t1 - t0;
+		work->touch_ns[a->idx] = spent;
+		work->touches[a->idx] = ++touches;
+		due = t1 + work->warm_us * 1000ULL;
+	}
+	return NULL;
+}
+
+/* The CPU that the next child runs on. */
+static int child_cpu = 1;
+
+static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, bool huge)
+{
+	char *p, c = 'r';
+	pthread_t t;
+
+	if (join_parent_cgroup(CG))
+		_exit(1);
+	pin(child_cpu);
+	if (child_file >= 0) {
+		p = mmap(NULL, size, PROT_READ, MAP_SHARED, child_file, 0);
+		if (p == MAP_FAILED || madvise(p, size, MADV_RANDOM))
+			_exit(1);
+		touch(p, size);
+	} else {
+		p = mmap(NULL, size + THP_SIZE, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED)
+			_exit(1);
+		p = (char *)(((unsigned long)p + THP_SIZE - 1) & ~(THP_SIZE - 1));
+		if (madvise(p, size, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE))
+			_exit(1);
+		fill((__u64 *)p, size);
+	}
+	if (write(ack, &c, 1) != 1)
+		_exit(1);
+	while (read(cmd, &c, 1) == 1) {
+		switch (c) {
+		case CHILD_PAGEOUT:
+			madvise(p, size, MADV_PAGEOUT);
+			break;
+		case CHILD_TOUCH:
+			touch(p, size);
+			break;
+		case CHILD_SPIN:
+			if (pthread_create(&t, NULL, spinner, NULL))
+				_exit(1);
+			break;
+		case CHILD_WORK: {
+			/* A worker on every CPU but that of the test, or on the first of them. */
+			static struct worker_arg args[MAX_WORKERS];
+			int i;
+
+			for (i = 0; i < nr_cpus - 1 && i < child_workers; i++) {
+				args[i] = (struct worker_arg){ i, p, size };
+				if (pthread_create(&t, NULL, worker, &args[i]))
+					_exit(1);
+			}
+			break;
+		}
+		case CHILD_LOOP:
+			for (;;) {
+				madvise(p, size, MADV_PAGEOUT);
+				touch(p, size);
+			}
+		case CHILD_STRESS: {
+			/* One thread writes its memory back while the other pages it out. */
+			struct toucher_arg a = { p, size };
+
+			if (pthread_create(&t, NULL, toucher, &a))
+				_exit(1);
+			for (;;)
+				madvise(p, size, MADV_PAGEOUT);
+		}
+		}
+		if (write(ack, &c, 1) != 1)
+			_exit(1);
+	}
+	_exit(0);
+}
+
+static bool child_start(struct child *c, size_t size, bool huge)
+{
+	int to[2], from[2];
+	char r = 0;
+
+	c->pid = -1;
+	if (!ASSERT_OK(pipe(to), "pipe"))
+		return false;
+	if (!ASSERT_OK(pipe(from), "pipe")) {
+		close(to[0]);
+		close(to[1]);
+		return false;
+	}
+	c->pid = fork();
+	if (c->pid == 0) {
+		close(to[1]);
+		close(from[0]);
+		child_main(to[0], from[1], size, huge);
+	}
+	close(to[0]);
+	close(from[1]);
+	c->cmd = to[1];
+	c->ack = from[0];
+	if (!ASSERT_GE(c->pid, 0, "fork"))
+		return false;
+	return ASSERT_EQ(read(c->ack, &r, 1), 1, "child ready") && r == 'r';
+}
+
+static bool child_do(struct child *c, char what)
+{
+	char r = 0;
+
+	if (write(c->cmd, &what, 1) != 1)
+		return false;
+	if (what == CHILD_LOOP || what == CHILD_STRESS)
+		return true;
+	return ASSERT_EQ(read(c->ack, &r, 1), 1, "child did") && r == what;
+}
+
+static void child_stop(struct child *c)
+{
+	if (c->pid > 0) {
+		kill(c->pid, SIGKILL);
+		waitpid(c->pid, NULL, 0);
+		close(c->cmd);
+		close(c->ack);
+	}
+	c->pid = -1;
+}
+
+static void counts_reset(int mode)
+{
+	skel->bss->mode = mode;
+	skel->bss->entries = 0;
+	skel->bss->pages = 0;
+	skel->bss->large = 0;
+	skel->bss->max_nr = 0;
+	skel->bss->others = 0;
+	skel->bss->frames = 0;
+	memset(skel->bss->why, 0, sizeof(skel->bss->why));
+	memset(skel->bss->outcome, 0, sizeof(skel->bss->outcome));
+	skel->bss->gather_took = skel->bss->gather_declined = 0;
+	skel->bss->gather_resumed = skel->bss->gather_no_frame = 0;
+	skel->bss->exec_enqueued = skel->bss->exec_declined = 0;
+	skel->bss->exec_ran = skel->bss->exec_dropped = skel->bss->exec_no_round = 0;
+	memset(skel->bss->exec_outcome, 0, sizeof(skel->bss->exec_outcome));
+}
+
+static int run_prog(struct bpf_program *prog, void *args, size_t size)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = args, .ctx_size_in = size);
+
+	if (!ASSERT_OK(bpf_prog_test_run_opts(bpf_program__fd(prog), &opts),
+		       bpf_program__name(prog)))
+		return -1;
+	return opts.retval;
+}
+
+/* The kernel's counters of the extension that was attached last. */
+static typeof(((struct reclaim_ext__bss *)0)->st) *ext_stats(void)
+{
+	run_prog(skel->progs.read_stats, NULL, 0);
+	return &skel->bss->st;
+}
+
+/*
+ * Reclaim all of a child of @size in @mode, with @map attached unless it is NULL. The child
+ * keeps a thread running if @spin. Returns what memory.reclaim said, and the change of the
+ * counters in @d.
+ */
+static int reclaim_child_of(struct bpf_map *map, int mode, struct stats *d, size_t size, bool spin)
+{
+	struct bpf_link *link = NULL;
+	struct stats before;
+	struct child c;
+	int err = -EINVAL;
+	char what[32];
+
+	memset(d, 0, sizeof(*d));
+	counts_reset(mode);
+	if (!child_start(&c, size, false))
+		goto out;
+	if (spin && !child_do(&c, CHILD_SPIN))
+		goto out;
+	if (map) {
+		link = bpf_map__attach_struct_ops(map);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	stats_read(&before);
+	snprintf(what, sizeof(what), "%zuM", size / MB);
+	err = reclaim(what);
+	stats_delta(d, &before);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	return err;
+}
+
+static int reclaim_child(struct bpf_map *map, int mode, struct stats *d)
+{
+	return reclaim_child_of(map, mode, d, CHILD_SIZE, false);
+}
+
+static bool near(long long a, long long b)
+{
+	long long slack = 64 + (a > b ? a : b) / 50;
+
+	return a - b <= slack && b - a <= slack;
+}
+
+/*
+ * The folio is ended where folio() got it, and the kernel's own path does the rest. What the
+ * counting extension saw is what went to the swap, and the counters are those of a run
+ * without it. The same through the struct_ops member, from a folio() that may sleep, and
+ * with zswap.
+ */
+static void test_native(void)
+{
+	struct stats base, ext;
+	int err;
+
+	err = reclaim_child(NULL, MODE_NATIVE, &base);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim without");
+	ASSERT_GT(base.v[S_PGSTEAL], CHILD_SIZE / page_size / 2, "reclaimed without");
+
+	err = reclaim_child(skel->maps.reclaim_ext, MODE_NATIVE, &ext);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim with");
+	ASSERT_GT(skel->bss->entries, 0, "entries");
+	ASSERT_EQ(seen(), swapped(&ext), "entries, swapped");
+	ASSERT_EQ(skel->bss->pages, skel->bss->entries, "order-0");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], skel->bss->entries, "proactive");
+	if (!ASSERT_TRUE(near(ext.v[S_PGSTEAL], base.v[S_PGSTEAL]), "pgsteal") ||
+	    !ASSERT_TRUE(near(swapped(&ext), swapped(&base)), "swapped"))
+		fprintf(stderr, "pgsteal %lld %lld, swapped %lld %lld\n", base.v[S_PGSTEAL],
+			ext.v[S_PGSTEAL], swapped(&base), swapped(&ext));
+	ASSERT_EQ(ext.v[S_WS_REFAULT], base.v[S_WS_REFAULT], "workingset_refault_anon");
+	ASSERT_EQ(ext.v[S_WS_ACTIVATE], base.v[S_WS_ACTIVATE], "workingset_activate_anon");
+	ASSERT_EQ(ext.v[S_WS_RESTORE], base.v[S_WS_RESTORE], "workingset_restore_anon");
+	ASSERT_EQ(ext_stats()->entries, seen(), "counted entries");
+	ASSERT_EQ(ext_stats()->staged, seen(), "counted staged");
+	ASSERT_EQ(ext_stats()->flushed + ext_stats()->written + ext_stats()->kept, 0,
+		  "nothing else");
+
+	err = reclaim_child(skel->maps.reclaim_ext_indirect, MODE_NATIVE, &ext);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim indirect");
+	ASSERT_GT(skel->bss->entries, 0, "entries indirect");
+	ASSERT_EQ(seen(), swapped(&ext), "entries, swapped indirect");
+
+	err = reclaim_child(skel->maps.reclaim_ext_sleeps, MODE_NATIVE, &ext);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim sleepable");
+	ASSERT_GT(skel->bss->entries, 0, "entries sleepable");
+	ASSERT_EQ(seen(), swapped(&ext), "entries, swapped sleepable");
+
+	if (!zswap_was[0] || write_file(ZSWAP_ENABLED, "Y"))
+		return;
+	err = reclaim_child(skel->maps.reclaim_ext, MODE_NATIVE, &ext);
+	write_file(ZSWAP_ENABLED, "N");
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim zswap");
+	ASSERT_GT(ext.v[S_ZSWPOUT], 0, "zswpout");
+	ASSERT_EQ(seen(), swapped(&ext), "entries, swapped zswap");
+}
+
+/*
+ * Every folio is kept, or activated, at the node @mode says. A folio that the code did not
+ * write does not go to the swap, and the child keeps its memory. A folio that the code wrote
+ * is clean when the scan comes back to it, and the kernel frees it then: the extension is
+ * not asked about a folio that needs no write.
+ */
+static void kept(struct bpf_map *map, int mode, const char *name)
+{
+	bool written = mode == MODE_WRITE_KEEP || mode == MODE_WRITE_ACTIVATE;
+	bool activate = mode == MODE_ACTIVATE || mode == MODE_WRITE_ACTIVATE;
+	struct stats before, d;
+	struct bpf_link *link;
+	struct child c;
+	int err;
+
+	counts_reset(mode);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(map);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	stats_read(&before);
+	err = reclaim("64M");
+	stats_delta(&d, &before);
+	bpf_link__destroy(link);
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	if (activate)
+		ASSERT_GE(d.v[S_PGACTIVATE], skel->bss->pages, name);
+	if (written) {
+		ASSERT_GE(swapped(&d), skel->bss->outcome[BPF_RECLAIM_STORED], name);
+	} else {
+		ASSERT_EQ(err, -EAGAIN, name);
+		ASSERT_EQ(swapped(&d), 0, name);
+		/* The folios are unmapped and in the swap cache, and they are still charged. */
+		ASSERT_GE(d.v[S_CURRENT], -(long long)MB, name);
+	}
+	ASSERT_EQ(ext_stats()->kept, skel->bss->entries, name);
+	ASSERT_EQ(ext_stats()->written, written ? skel->bss->entries : 0, name);
+	ASSERT_EQ(ext_stats()->freed, 0, name);
+out:
+	child_stop(&c);
+}
+
+static void test_keep(void)
+{
+	kept(skel->maps.reclaim_ext, MODE_KEEP, "keep at unmapped");
+	kept(skel->maps.reclaim_ext, MODE_FLUSH_KEEP, "keep at ready");
+}
+
+static void test_activate(void)
+{
+	kept(skel->maps.reclaim_ext, MODE_ACTIVATE, "activate at unmapped");
+}
+
+/*
+ * A folio that the code wrote and then kept went to the swap, and the extension did not
+ * give it to be freed.
+ */
+static void test_written_keep(void)
+{
+	kept(skel->maps.reclaim_ext_sleeps, MODE_WRITE_KEEP, "keep at written");
+	ASSERT_GT(skel->bss->outcome[BPF_RECLAIM_STORED], 0, "stored");
+	kept(skel->maps.reclaim_ext_sleeps, MODE_WRITE_ACTIVATE, "activate at written");
+}
+
+/*
+ * Why the folio came: memory.reclaim, memory.max set below what the child has, and the
+ * MADV_PAGEOUT of the child. kswapd and direct reclaim need the whole guest short of memory.
+ */
+static void why_one(const char *name, int why, char how)
+{
+	struct bpf_link *link;
+	struct child c;
+	int err = 0;
+
+	counts_reset(MODE_NATIVE);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	switch (how) {
+	case 'r':
+		err = reclaim("16M");
+		break;
+	case 'm':
+		err = cg_write("memory.max", "32M");
+		cg_write("memory.max", "max");
+		break;
+	case 'p':
+		err = child_do(&c, CHILD_PAGEOUT) ? 0 : -EIO;
+		break;
+	}
+	bpf_link__destroy(link);
+	ASSERT_OK(err, name);
+	ASSERT_GT(skel->bss->entries, 0, name);
+	if (!ASSERT_EQ(skel->bss->why[why], skel->bss->entries, name))
+		fprintf(stderr, "%s: why %llu %llu %llu %llu %llu\n", name, skel->bss->why[0],
+			skel->bss->why[1], skel->bss->why[2], skel->bss->why[3], skel->bss->why[4]);
+out:
+	child_stop(&c);
+}
+
+static void test_why(void)
+{
+	why_one("memory.reclaim", BPF_RECLAIM_PROACTIVE, 'r');
+	why_one("memory.max", BPF_RECLAIM_MEMCG, 'm');
+	why_one("MADV_PAGEOUT", BPF_RECLAIM_OTHER, 'p');
+}
+
+/*
+ * A THP comes whole: one entry of 512 pages, and it is swapped out whole. By the kernel's
+ * own path, and by a folio() that writes it.
+ */
+static void thp_one(struct bpf_map *map, int mode, const char *name)
+{
+	struct stats before, d;
+	struct bpf_link *link = NULL;
+	struct child c;
+	long long thps;
+	int err;
+
+	counts_reset(mode);
+	stats_read(&before);
+	if (!child_start(&c, 2 * THP_SIZE, true))
+		goto out;
+	stats_delta(&d, &before);
+	thps = d.v[S_THP_FAULT_ALLOC];
+	stats_read(&before);
+	if (!thps) {
+		test__skip();
+		goto out;
+	}
+	link = bpf_map__attach_struct_ops(map);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	err = reclaim("8M");
+	stats_delta(&d, &before);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	ASSERT_EQ(skel->bss->large, thps, name);
+	ASSERT_EQ(skel->bss->max_nr, THP_SIZE / page_size, name);
+	ASSERT_EQ(d.v[S_THP_SWPOUT], thps, name);
+	ASSERT_EQ(d.v[S_THP_SWPOUT_FALLBACK], 0, name);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+static void test_thp(void)
+{
+	thp_one(skel->maps.reclaim_ext, MODE_NATIVE, "thp, the kernel's path");
+	thp_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "thp, written by folio()");
+}
+
+/* Code that the kernel unwinds, by bpf_throw() and where its stack runs out. */
+static void unwound(int mode, const char *name)
+{
+	struct stats d;
+	int err;
+
+	err = reclaim_child(skel->maps.reclaim_ext, mode, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(seen(), swapped(&d), name);
+	if (mode == MODE_DIVES)
+		ASSERT_GT(skel->bss->frames, skel->bss->entries, "frames");
+}
+
+static void test_unwound(void)
+{
+	unwound(MODE_THROW, "bpf_throw");
+	unwound(MODE_DIVES, "stack");
+}
+
+/*
+ * The TLB flushes. A thread of the child runs on another CPU, so every unmap leaves a flush.
+ * The kernel's path flushes once for a staged batch, and a batch is one folio unless an
+ * extension asks for more. bpf_reclaim_flush() flushes once for its folio, before the folio
+ * joins a batch. A folio that is kept at "unmapped" is flushed first. The counters tell
+ * these apart.
+ */
+static void test_flush(void)
+{
+	typeof(*ext_stats()) *st;
+	__u64 entries;
+	struct stats d;
+	int err;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	/* The kernel's staged batch, of one folio */
+	err = reclaim_child_of(skel->maps.reclaim_ext, MODE_NATIVE, &d, CHILD_SIZE, true);
+	ASSERT_TRUE(!err || err == -EAGAIN, "native");
+	st = ext_stats();
+	entries = skel->bss->entries;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, "native entries");
+	ASSERT_GE(st->scanned, entries, "native: scanned");
+	ASSERT_EQ(st->flushed, 0, "native: no flush by the extension");
+	ASSERT_EQ(st->flushes_keep, 0, "native: no flush for a keep");
+	ASSERT_GE(st->gathered, entries * 9 / 10, "native: the folios waited for a flush");
+	ASSERT_EQ(st->flushes_full + st->flushes_end + st->flushes_early, st->gathered,
+		  "native: one flush for each folio");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "native: %llu entries, %llu scanned, %llu gathered, flushes: "
+			"%llu full %llu end %llu early\n", entries, st->scanned, st->gathered,
+			st->flushes_full, st->flushes_end, st->flushes_early);
+
+	/* One flush for each folio, by the extension */
+	err = reclaim_child_of(skel->maps.reclaim_ext, MODE_FLUSH, &d, CHILD_SIZE, true);
+	ASSERT_TRUE(!err || err == -EAGAIN, "flush");
+	st = ext_stats();
+	entries = skel->bss->entries;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, "flush entries");
+	ASSERT_GE(st->flushed, entries * 9 / 10, "flush: one for each folio");
+	ASSERT_LE(st->flushed, entries, "flush: one for each folio at most");
+	ASSERT_EQ(st->gathered, 0, "flush: nothing waited");
+	ASSERT_EQ(st->flushes_full + st->flushes_end, 0, "flush: no flush of a batch");
+	ASSERT_EQ(seen(), swapped(&d), "flush: entries, swapped");
+
+	/* Kept where the flush is pending: the kernel flushes first. */
+	err = reclaim_child_of(skel->maps.reclaim_ext, MODE_KEEP, &d, CHILD_SIZE, true);
+	ASSERT_EQ(err, -EAGAIN, "keep");
+	st = ext_stats();
+	entries = skel->bss->entries;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, "keep entries");
+	/* The scan comes back to a folio that it kept, and finds it unmapped then. */
+	ASSERT_GE(st->flushes_keep, CHILD_SIZE / page_size * 9 / 10, "keep: flushed first");
+	ASSERT_LE(st->flushes_keep, entries, "keep: one flush for each at most");
+}
+
+/*
+ * The staged batch through the extension. A thread of the child runs on another CPU, so
+ * every unmap leaves a flush. The frame of each folio waits for the flush of a batch of K
+ * folios, and the kernel resumes it after the flush. The scan takes 32 folios off the LRU at
+ * a time, so a batch has 32 at most whatever K says. Every folio that came went to the swap.
+ */
+static void gather_one(int k, int mode, const char *name)
+{
+	typeof(*ext_stats()) *st;
+	__u64 entries, flushes, lost;
+	struct stats d;
+	int err;
+
+	skel->bss->gather_k = k;
+	err = reclaim_child_of(skel->maps.reclaim_ext_gather, mode, &d, CHILD_SIZE, true);
+	if (mode == MODE_GATHER_KEEP)
+		ASSERT_EQ(err, -EAGAIN, name);
+	else
+		ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	entries = skel->bss->entries;
+	flushes = st->flushes_full + st->flushes_end + st->flushes_early;
+	lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(skel->bss->gather_no_frame, 0, name);
+	ASSERT_EQ(st->frames, entries, name);
+	ASSERT_EQ(skel->bss->gather_took + skel->bss->gather_declined, entries, name);
+	ASSERT_EQ(st->gather_declined, skel->bss->gather_declined, name);
+	ASSERT_GE(skel->bss->gather_took, CHILD_SIZE / page_size * 9 / 10, name);
+	ASSERT_EQ(st->resumed, skel->bss->gather_resumed, name);
+	ASSERT_EQ(st->resumed + lost, skel->bss->gather_took, name);
+	/* A folio that is declined has no flush pending, so its flush finds nothing. */
+	ASSERT_LE(st->flushed, skel->bss->gather_declined, name);
+	ASSERT_GE(st->gathered, skel->bss->gather_took, name);
+	/* A batch has k folios, or what the list of the scan has left. */
+	ASSERT_LE(flushes * (k < 16 ? k : 16), st->gathered + flushes * k / 2, name);
+	if (k == 1)
+		ASSERT_EQ(flushes, st->gathered, name);
+	else if (k <= 16)
+		ASSERT_GE(st->flushes_full * k, st->gathered * 3 / 4, name);
+	if (mode == MODE_GATHER)
+		ASSERT_EQ(seen() - lost, swapped(&d), name);
+	if (mode == MODE_GATHER_WRITE) {
+		__u64 *out = skel->bss->outcome;
+
+		ASSERT_EQ(out[0] + out[1] + out[2] + out[3],
+			  st->resumed + skel->bss->gather_declined, name);
+		ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	}
+	if (mode == MODE_GATHER_KEEP)
+		ASSERT_EQ(swapped(&d), 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu took %llu declined, %llu gathered, "
+			"flushes %llu full %llu end %llu early, %llu resumed, lost %llu lock "
+			"%llu mapped %llu kept\n", name, entries, skel->bss->gather_took,
+			skel->bss->gather_declined, st->gathered, st->flushes_full,
+			st->flushes_end, st->flushes_early, st->resumed, st->relock_failed,
+			st->relock_mapped, st->relock_kept);
+}
+
+static void test_gather(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	gather_one(64, MODE_GATHER, "gather 64");
+	gather_one(64, MODE_GATHER_WRITE, "gather 64, write");
+	gather_one(64, MODE_GATHER_KEEP, "gather 64, keep");
+}
+
+static void test_gather_k(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	gather_one(1, MODE_GATHER, "gather 1");
+	gather_one(8, MODE_GATHER, "gather 8");
+	gather_one(1024, MODE_GATHER, "gather 1024");
+}
+
+/*
+ * The child runs on the CPU of the test and nowhere else, so an unmap leaves no flush for
+ * another CPU. Every folio is declined, and goes on in line.
+ */
+static void test_gather_decline(void)
+{
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	skel->bss->gather_k = 64;
+	child_cpu = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_gather, MODE_GATHER_WRITE, &d);
+	child_cpu = 1;
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, "entries");
+	ASSERT_EQ(skel->bss->gather_took, 0, "none waits");
+	ASSERT_EQ(skel->bss->gather_declined, skel->bss->entries, "declined");
+	ASSERT_EQ(st->gather_declined, skel->bss->entries, "counted declined");
+	ASSERT_EQ(st->gathered + st->resumed, 0, "no batch");
+	ASSERT_EQ(st->written, skel->bss->entries, "written in line");
+	ASSERT_EQ(seen(), swapped(&d), "entries, swapped");
+}
+
+/*
+ * The staged batch of the folios that an extension is not asked about. A thread of the child
+ * runs on another CPU, so every unmap leaves a flush. The null extension gives every folio
+ * to the kernel where it gets it, and a file folio never comes to it. Each of them has a
+ * flush of its own by default. With @batch 64 they wait in batches, which the list of the
+ * scan bounds at 32, and the batch of a scan of file folios alone is the same.
+ */
+static void batch_of(struct bpf_map *map, bool file, bool batched, const char *name)
+{
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	__u64 flushes;
+	struct child c = { .pid = -1 };
+	int err;
+
+	counts_reset(MODE_NATIVE);
+	if (file) {
+		child_file = file_setup(CHILD_SIZE);
+		if (child_file < 0) {
+			test__skip();
+			return;
+		}
+	}
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(map);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	err = reclaim(file ? "64M swappiness=0" : "64M");
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	flushes = st->flushes_full + st->flushes_end + st->flushes_early;
+	ASSERT_GT(st->gathered, CHILD_SIZE / page_size / 2, name);
+	if (file)
+		ASSERT_EQ(st->entries, 0, name);
+	else
+		ASSERT_EQ(st->staged, st->entries, name);
+	ASSERT_EQ(st->frames + st->resumed, 0, name);
+	if (batched)
+		ASSERT_GE(st->gathered, flushes * 16, name);
+	else
+		ASSERT_EQ(st->gathered, flushes, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu waited, flushes %llu full %llu end %llu "
+			"early\n", name, st->entries, st->gathered, st->flushes_full,
+			st->flushes_end, st->flushes_early);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	if (file) {
+		close(child_file);
+		child_file = -1;
+	}
+}
+
+static void test_batch(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	batch_of(skel->maps.reclaim_null, false, false, "anonymous, no batch");
+	batch_of(skel->maps.reclaim_null_b64, false, true, "anonymous, batch 64");
+	batch_of(skel->maps.reclaim_null, true, false, "file, no batch");
+	batch_of(skel->maps.reclaim_null_b64, true, true, "file, batch 64");
+	batch_of(skel->maps.reclaim_ext_gather_b64, true, true, "file, batch 64, gather");
+}
+
+/* Mirrors struct scan_args of progs/reclaim_ext.c. */
+struct scan_args {
+	__u64 nr_pages;
+	__u32 list;
+	int swappiness;
+};
+
+/*
+ * A request to reclaim, which a program makes and runs in the calling task. The scan of the
+ * request takes lists of @list folios off the LRU, where the kernel takes 32, so a staged
+ * batch can have that many. The request counts for itself what the extension counts for
+ * all scans, and nothing else scans here.
+ */
+static void scan_one(__u32 list, int k, const char *name)
+{
+	struct scan_args args = { .nr_pages = CHILD_SIZE / page_size, .list = list, .swappiness = -1 };
+	typeof(skel->bss->req) *req = &skel->bss->req;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	struct stats before, d;
+	__u64 flushes, per_flush;
+	struct child c;
+	int i;
+
+	counts_reset(MODE_GATHER);
+	skel->bss->gather_k = k;
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_gather);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	stats_read(&before);
+	/* A request is one pass, which may stop short. */
+	for (i = 0; i < 4 && args.nr_pages > 64; i++) {
+		if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, name))
+			goto out;
+		args.nr_pages -= args.nr_pages < skel->bss->scan_reclaimed ?
+				 args.nr_pages : skel->bss->scan_reclaimed;
+		if (i)
+			continue;
+		/* The first request scanned alone since the attach. */
+		st = ext_stats();
+		ASSERT_GT(req->entries, 0, name);
+		ASSERT_EQ(req->entries, st->entries, name);
+		ASSERT_EQ(req->scanned, st->scanned, name);
+		ASSERT_EQ(req->gathered, st->gathered, name);
+		ASSERT_EQ(req->resumed, st->resumed, name);
+		ASSERT_GE(req->scanned, req->entries, name);
+		ASSERT_GT(skel->bss->scan_reclaimed, 0, name);
+	}
+	stats_delta(&d, &before);
+	st = ext_stats();
+	flushes = st->flushes_full + st->flushes_end + st->flushes_early;
+	per_flush = flushes ? st->gathered / flushes : 0;
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_GT(d.v[S_PGSTEAL], CHILD_SIZE / page_size / 2, name);
+	/* A batch has what the list has, up to k. */
+	/* The list of the LRU has 32 folios, or 64 with MGLRU. */
+	if (!list)
+		ASSERT_LE(per_flush, 64, name);
+	else
+		ASSERT_GE(per_flush, (list < k ? list : k) / 2, name);
+	ASSERT_LE(per_flush, k, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu scanned, %llu entries, %llu gathered, flushes %llu full "
+			"%llu end %llu early (%llu for each), lost %llu lock %llu mapped %llu kept, "
+			"%lld stolen\n", name, st->scanned, st->entries, st->gathered,
+			st->flushes_full, st->flushes_end, st->flushes_early, per_flush,
+			st->relock_failed, st->relock_mapped, st->relock_kept, d.v[S_PGSTEAL]);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+static void test_scan(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_one(0, 1024, "scan, the list of the LRU");
+	scan_one(256, 1024, "scan, lists of 256");
+	scan_one(1024, 512, "scan, lists of 1024, batches of 512");
+	scan_one(512, 64, "scan, lists of 512, batches of 64");
+}
+
+/*
+ * Executors: threads of the test that run exec_run() in a loop, each on a CPU of its own
+ * next to the CPU of the test. A round takes what the queue has, and the thread rests for a
+ * moment when it had nothing.
+ */
+#define EXEC_MAX 4
+static pthread_t exec_threads[EXEC_MAX];
+static int exec_nr;
+static bool exec_stop;
+static __u64 exec_rounds, exec_failed;
+/* For a measurement: the executors are on the last CPUs, and ask again without a rest. */
+static bool exec_busy;
+
+static void *executor(void *arg)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int fd = bpf_program__fd(skel->progs.exec_run);
+
+	pin(exec_busy ? nr_cpus - 1 - (long)arg : 1 + (long)arg);
+	while (!exec_stop) {
+		if (bpf_prog_test_run_opts(fd, &opts) || (int)opts.retval < 0)
+			__sync_fetch_and_add(&exec_failed, 1);
+		else if (opts.retval)
+			__sync_fetch_and_add(&exec_rounds, 1);
+		else if (!exec_busy)
+			usleep(50);
+	}
+	return NULL;
+}
+
+static bool executors_start(int nr, int mode)
+{
+	long i;
+
+	skel->bss->exec_mode = mode;
+	exec_stop = false;
+	exec_rounds = exec_failed = 0;
+	for (i = 0; i < nr; i++) {
+		if (!ASSERT_OK(pthread_create(&exec_threads[i], NULL, executor, (void *)i),
+			       "pthread_create"))
+			break;
+		exec_nr++;
+	}
+	return exec_nr == nr;
+}
+
+static void executors_stop(void)
+{
+	exec_stop = true;
+	while (exec_nr)
+		pthread_join(exec_threads[--exec_nr], NULL);
+}
+
+/*
+ * Reclaim a child through folio_exec() with @nr executors that do @mode, and with the key
+ * @key. Every folio that came has gone to the swap, whoever wrote it: an executor, or the
+ * scan for a folio that it took back at its join, that came back from the queue after 20
+ * ms, that an executor dropped, or that the queue declined.
+ */
+static void exec_one(int nr, int mode, __u32 key, const char *name)
+{
+	__u64 *out = skel->bss->exec_outcome;
+	typeof(*ext_stats()) *st;
+	__u64 enqueued, lost, back;
+	struct stats d;
+	int err;
+
+	skel->bss->gather_k = 64;
+	skel->bss->exec_key = key;
+	if (!executors_start(nr, mode))
+		goto out;
+	err = reclaim_child_of(skel->maps.reclaim_ext_exec, MODE_NATIVE, &d, CHILD_SIZE, true);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	executors_stop();
+	st = ext_stats();
+	enqueued = skel->bss->exec_enqueued;
+	lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+	back = st->dequeued + st->taken_back + st->expired;
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(exec_failed, 0, name);
+	ASSERT_EQ(st->enqueued, enqueued, name);
+	ASSERT_EQ(st->enqueue_declined, skel->bss->exec_declined, name);
+	ASSERT_EQ(enqueued + skel->bss->exec_declined, st->resumed, name);
+	/* Every folio that went into the queue came out of it one way. */
+	ASSERT_EQ(back, enqueued, name);
+	ASSERT_EQ(skel->bss->exec_ran + skel->bss->exec_dropped, st->dequeued, name);
+	ASSERT_EQ(st->dropped, skel->bss->exec_dropped, name);
+	ASSERT_EQ(skel->bss->exec_no_round, 0, name);
+	/* An executor writes and the scan frees: both count what they did. */
+	ASSERT_EQ(st->written, skel->bss->exec_ran + skel->bss->exec_declined, name);
+	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	/* The scan wrote what the code of the extension did not get to write. */
+	ASSERT_EQ(seen() - lost - out[BPF_RECLAIM_NOT_WRITTEN] - out[BPF_RECLAIM_REFUSED],
+		  swapped(&d), name);
+	switch (mode) {
+	case EXEC_RUN:
+		if (nr && key < BPF_RECLAIM_KEYS)
+			ASSERT_GT(skel->bss->exec_ran, 0, name);
+		else
+			ASSERT_EQ(st->dequeued, 0, name);
+		break;
+	case EXEC_DROP:
+		ASSERT_EQ(skel->bss->exec_ran, 0, name);
+		ASSERT_GT(st->dropped, 0, name);
+		break;
+	case EXEC_NO_ROUND:
+		ASSERT_EQ(st->dequeued, 0, name);
+		break;
+	}
+	if (key >= BPF_RECLAIM_KEYS)
+		ASSERT_EQ(enqueued, 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu enqueued %llu declined, %llu dequeued "
+			"(%llu ran %llu dropped), %llu taken back, %llu expired, %llu rounds, "
+			"%lld swapped\n", name, skel->bss->entries, enqueued,
+			skel->bss->exec_declined, st->dequeued, skel->bss->exec_ran,
+			skel->bss->exec_dropped, st->taken_back, st->expired, exec_rounds,
+			swapped(&d));
+out:
+	executors_stop();
+}
+
+/* Executors write, and the scan takes back what they did not get to. */
+static void test_exec(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_RUN, 0, "one executor");
+	exec_one(2, EXEC_RUN, 63, "two executors");
+}
+
+/* No executor serves the key: the scan gets every folio back and writes it. */
+static void test_exec_none(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	exec_one(0, EXEC_RUN, 1, "no executor");
+	exec_one(1, EXEC_NO_ROUND, 1, "an executor without a round");
+	exec_one(1, EXEC_RUN, BPF_RECLAIM_KEYS, "a key out of range");
+}
+
+/*
+ * A folio waits in the queue for 20 ms at most. The scanning task is held up for 30 ms
+ * after it gave its first folio away, and no executor comes: the keeper gives the folios
+ * back to the scan, and the queue declines the next ones.
+ */
+static void test_exec_lease(void)
+{
+	typeof(*ext_stats()) *st;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	skel->bss->exec_stall_ns = 30 * 1000 * 1000;
+	exec_one(0, EXEC_RUN, 3, "no executor for 30 ms");
+	st = ext_stats();
+	ASSERT_GT(st->expired, 0, "expired");
+	ASSERT_GT(st->enqueue_declined, 0, "declined after");
+	ASSERT_EQ(skel->bss->exec_stall_ns, 0, "stalled");
+}
+
+/* An executor gives every continuation back: the scan writes the folios. */
+static void test_exec_drop(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_DROP, 2, "an executor that drops");
+}
+
+/* A task has one round, and no request to scan runs in it. */
+static void test_round(void)
+{
+	ASSERT_EQ(run_prog(skel->progs.round_rules, NULL, 0), 0, "round_rules");
+}
+
+/*
+ * A worker of the queue "scan": a thread of the test that runs scan_work() in a loop, on a
+ * CPU of its own, and rests for a moment when it had nothing.
+ */
+static pthread_t scan_thread;
+static bool scan_on, scan_stop;
+
+static void *scan_worker(void *arg)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int fd = bpf_program__fd(skel->progs.scan_work);
+
+	pin(nr_cpus > 2 ? 2 : nr_cpus - 1);
+	while (!scan_stop) {
+		if (bpf_prog_test_run_opts(fd, &opts) || !opts.retval)
+			usleep(200);
+	}
+	return NULL;
+}
+
+static bool scan_worker_start(int mode)
+{
+	skel->bss->work_mode = mode;
+	scan_stop = false;
+	scan_on = ASSERT_OK(pthread_create(&scan_thread, NULL, scan_worker, NULL), "pthread_create");
+	return scan_on;
+}
+
+static void scan_worker_stop(void)
+{
+	scan_stop = true;
+	if (scan_on)
+		pthread_join(scan_thread, NULL);
+	scan_on = false;
+}
+
+static void scan_reset(int scan_mode, __u32 key)
+{
+	counts_reset(MODE_NATIVE);
+	skel->bss->scan_mode = scan_mode;
+	skel->bss->scan_key = key;
+	skel->bss->scan_entered = skel->bss->scan_queued = 0;
+	skel->bss->scan_declined = skel->bss->scan_inline = 0;
+	skel->bss->scan_ran = skel->bss->scan_dropped = 0;
+	skel->bss->scan_asked = skel->bss->scan_freed = 0;
+}
+
+/* Wait for @v to reach @want, for 10 s at most. */
+static bool reaches(const __u64 *v, __u64 want)
+{
+	int i;
+
+	for (i = 0; i < 10000 && *(volatile const __u64 *)v < want; i++)
+		usleep(1000);
+	return *(volatile const __u64 *)v >= want;
+}
+
+/* A request of scan_post() for @nr_pages of the cgroup, into the queue of @key. */
+static bool post(__u32 key, __u64 nr_pages)
+{
+	struct scan_args args = { .nr_pages = nr_pages, .swappiness = -1 };
+
+	skel->bss->scan_key = key;
+	return ASSERT_EQ(run_prog(skel->progs.scan_post, &args, sizeof(args)), 0, "scan_post");
+}
+
+/*
+ * A program makes a request and gives it to the workers. Nothing happens until a worker
+ * comes. The worker runs the scan, and the folios enter folio() in it.
+ */
+static void test_request(void)
+{
+	__u64 nr_pages = CHILD_SIZE / page_size / 2;
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 5);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach") || !post(5, nr_pages))
+		goto out;
+	usleep(20000);
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no worker, no scan");
+	ASSERT_EQ(skel->bss->entries, 0, "no worker, no folio");
+	if (!scan_worker_start(WORK_RUN))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 1), "the worker ran the scan");
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_ran, 1, "one scan");
+	ASSERT_EQ(skel->bss->scan_asked, nr_pages, "pages asked");
+	ASSERT_GT(skel->bss->scan_freed, 0, "pages reclaimed");
+	ASSERT_GT(skel->bss->entries, 0, "folios entered in the worker");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], skel->bss->entries, "why");
+	st = ext_stats();
+	ASSERT_EQ(st->requests + st->requests_folded + st->requests_handed_back, 0, "counters");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "request: %llu pages asked, %llu reclaimed, %llu folios entered\n",
+			skel->bss->scan_asked, skel->bss->scan_freed, skel->bss->entries);
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * One request waits for a memcg in a key. The next ones for that key become part of it:
+ * the worker gets one continuation, which asks for the pages of all of them. Another key
+ * has a request of its own.
+ */
+static void test_request_fold(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 6);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	if (!post(6, 1000) || !post(6, 2000) || !post(6, 3000))
+		goto out;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_folded, 2, "folded");
+	if (!post(7, 500))
+		goto out;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_folded, 2, "another key does not fold");
+	/* The worker serves the key that scan_key names: 7 first, then 6. */
+	if (!scan_worker_start(WORK_RUN))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 1), "key 7");
+	ASSERT_EQ(skel->bss->scan_asked, 500, "pages of key 7");
+	skel->bss->scan_key = 6;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 2), "key 6");
+	usleep(20000);
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_ran, 2, "two scans for four requests");
+	ASSERT_EQ(skel->bss->scan_asked, 500 + 6000, "pages of all requests");
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, 0, "handed back");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/* A worker gives the continuation back: the request is handed back, and no scan runs. */
+static void test_request_drop(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 8);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach") || !post(8, 1000))
+		goto out;
+	if (!scan_worker_start(WORK_DROP))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_dropped, 1), "dropped");
+	scan_worker_stop();
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, 1, "handed back");
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no scan");
+	ASSERT_EQ(skel->bss->entries, 0, "no folio");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * Requests wait in two keys and no worker comes. The detach hands them back, and the next
+ * extension starts with empty queues.
+ */
+static void test_detach_requests(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	struct child c;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 9);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach") || !post(9, 1000) || !post(10, 1000))
+		goto out;
+	bpf_link__destroy(link);
+	link = NULL;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, 2, "handed back at the detach");
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach again") || !scan_worker_start(WORK_RUN))
+		goto out;
+	usleep(20000);
+	skel->bss->scan_key = 9;
+	usleep(20000);
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_ran, 0, "nothing waits");
+	ASSERT_EQ(skel->bss->entries, 0, "no folio");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+#define HIGH (24 * MB)
+
+static long long cg_read(const char *file)
+{
+	char buf[64];
+	int fd = openat(cg_fd, file, O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	return atoll(buf);
+}
+
+/* What a run of high_one() left: the charge of the cgroup, and the counters of the kernel. */
+struct high_run {
+	long long current;
+	typeof(((struct reclaim_ext__bss *)0)->st) st;
+};
+
+/*
+ * A child takes 64 MB in the cgroup, whose memory.high is 24 MB and whose policy answers
+ * @high_mode. @map is the extension that is attached, or NULL for none, and its scan() does
+ * @scan_mode with the requests of the kernel. With @worker a worker serves the queue.
+ */
+static bool high_one(struct bpf_map *map, int scan_mode, int high_mode, bool worker,
+		     struct high_run *r)
+{
+	struct bpf_link *link = NULL, *policy = NULL;
+	struct child c = { .pid = -1 };
+	bool ok = false;
+	char buf[32];
+	int i;
+
+	scan_reset(scan_mode, 11);
+	skel->bss->high_mode = high_mode;
+	skel->bss->high_asked = skel->bss->high_async = 0;
+	snprintf(buf, sizeof(buf), "%lu", HIGH);
+	if (!ASSERT_OK(cg_write("memory.high", buf), "memory.high"))
+		return false;
+	policy = bpf_map__attach_cgroup_opts(skel->maps.memcg_policy, cg_fd, NULL);
+	if (!ASSERT_OK_PTR(policy, "attach the policy"))
+		goto out;
+	if (map) {
+		link = bpf_map__attach_struct_ops(map);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	if (worker && !scan_worker_start(WORK_RUN))
+		goto out;
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	/* A worker reclaims beside the child, and may have requests left when the child is done. */
+	for (i = 0; worker && i < 10000 && cg_read("memory.current") > (long long)(HIGH + 8 * MB); i++)
+		usleep(1000);
+	scan_worker_stop();
+	r->current = cg_read("memory.current");
+	if (map)
+		r->st = *ext_stats();
+	ok = true;
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	bpf_link__destroy(policy);
+	child_stop(&c);
+	cg_write("memory.high", "max");
+	return ok;
+}
+
+static void high_say(const char *name, const struct high_run *r)
+{
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %lld MB charged; the policy asked %llu times, ASYNC %llu; "
+			"requests %llu taken %llu folded %llu handed back; scan() %llu entered "
+			"%llu queued %llu in line; the worker ran %llu scans for %llu pages and "
+			"reclaimed %llu; folios: %llu memcg, %llu proactive\n", name,
+			r->current / (long long)MB, skel->bss->high_asked, skel->bss->high_async,
+			r->st.requests, r->st.requests_folded, r->st.requests_handed_back,
+			skel->bss->scan_entered, skel->bss->scan_queued, skel->bss->scan_inline,
+			skel->bss->scan_ran, skel->bss->scan_asked, skel->bss->scan_freed,
+			skel->bss->why[BPF_RECLAIM_MEMCG], skel->bss->why[BPF_RECLAIM_PROACTIVE]);
+}
+
+/*
+ * The policy of the cgroup answers BPF_MEMCG_HIGH_ASYNC, and scan() gives the requests of
+ * the kernel to a worker. The worker reclaims for the cgroup, beside the task that charges,
+ * and that task reclaims nothing.
+ */
+static void test_high_async(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_QUEUE, HIGH_ASYNC, true, &r))
+		return;
+	high_say("high_async", &r);
+	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
+	ASSERT_GT(r.st.requests, 0, "requests");
+	/* One task charges, so a request folds before scan() or goes into the queue. */
+	ASSERT_EQ(skel->bss->scan_entered, r.st.requests, "entered");
+	ASSERT_EQ(skel->bss->scan_queued, r.st.requests, "queued");
+	ASSERT_EQ(r.st.requests_handed_back, 0, "handed back");
+	ASSERT_GT(skel->bss->scan_ran, 0, "the worker ran scans");
+	ASSERT_LE(skel->bss->scan_ran, skel->bss->scan_queued, "one scan for a request at most");
+	ASSERT_GT(skel->bss->scan_freed, 0, "the worker reclaimed");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "folios of the worker's scans");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "the task did not reclaim");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is back at its limit");
+}
+
+/*
+ * The policy answers BPF_MEMCG_HIGH_ASYNC and nobody takes the request: no extension is
+ * attached, the extension has no scan(), or scan() ends the request. The task reclaims as
+ * it does without a policy, and the cgroup stays at its limit.
+ */
+static void test_high_no_ext(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!high_one(NULL, SCAN_QUEUE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_no_ext, no extension", &r);
+	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "no extension");
+
+	if (!high_one(skel->maps.reclaim_ext, SCAN_QUEUE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_no_ext, no scan()", &r);
+	ASSERT_EQ(r.st.requests, 0, "no scan(): taken");
+	ASSERT_GT(r.st.requests_handed_back, 0, "no scan(): handed back");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "no scan(): the task reclaimed");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "no scan()");
+
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_BACK, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_no_ext, scan() ends the request", &r);
+	ASSERT_EQ(r.st.requests, 0, "ended: taken");
+	ASSERT_GT(r.st.requests_handed_back, 0, "ended: handed back");
+	ASSERT_EQ(skel->bss->scan_entered, r.st.requests_handed_back, "ended: entered");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "ended: the task reclaimed");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "ended: no scan of a request");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "ended");
+
+	/* A policy that answers nothing makes no request. */
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_QUEUE, HIGH_NOW, false, &r))
+		return;
+	high_say("high_no_ext, no answer", &r);
+	ASSERT_GT(skel->bss->high_asked, 0, "no answer: asked");
+	ASSERT_EQ(skel->bss->scan_entered, 0, "no answer: entered");
+	ASSERT_EQ(r.st.requests + r.st.requests_folded + r.st.requests_handed_back, 0,
+		  "no answer: requests");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "no answer");
+}
+
+/*
+ * scan() runs the scan of the request itself, in the task that charged: the task reclaims
+ * for its cgroup with the scan of a request, and the kernel does not have it reclaim again.
+ */
+static void test_scan_inline(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_INLINE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("scan_inline", &r);
+	ASSERT_GT(skel->bss->scan_inline, 0, "ran in line");
+	ASSERT_EQ(skel->bss->scan_inline, skel->bss->scan_entered, "every request ran");
+	ASSERT_EQ(r.st.requests, skel->bss->scan_inline, "taken");
+	ASSERT_EQ(r.st.requests_handed_back, 0, "handed back");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "folios of the scans of requests");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "no reclaim of the kernel's own");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is at its limit");
+}
+
+/*
+ * A folio() that may sleep takes the whole path in the scanning task: it flushes, writes,
+ * and gives the folio to the kernel, which frees it. Every folio that came went to the
+ * swap, and the counters are those of a run without the extension.
+ */
+static void written(struct bpf_map *map, const char *name)
+{
+	typeof(*ext_stats()) *st;
+	__u64 *out = skel->bss->outcome;
+	struct stats base, d;
+	int err;
+
+	err = reclaim_child(NULL, MODE_NATIVE, &base);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	err = reclaim_child(map, MODE_WRITE, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(out[0] + out[1] + out[2] + out[3], skel->bss->entries, name);
+	ASSERT_EQ(st->written, skel->bss->entries, name);
+	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	ASSERT_EQ(st->freed + st->put_back, skel->bss->entries, name);
+	ASSERT_EQ(st->staged, skel->bss->others, name);
+	if (!ASSERT_EQ(swapped(&d),
+		       skel->bss->others + out[BPF_RECLAIM_STORED] + out[BPF_RECLAIM_WRITTEN], name) ||
+	    !ASSERT_TRUE(near(d.v[S_PGSTEAL], base.v[S_PGSTEAL]), name) ||
+	    env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, not written %llu stored %llu written %llu "
+			"refused %llu, swapped %lld, pgsteal %lld (%lld without)\n", name,
+			skel->bss->entries, out[0], out[1], out[2], out[3], swapped(&d),
+			d.v[S_PGSTEAL], base.v[S_PGSTEAL]);
+}
+
+static void test_write(void)
+{
+	written(skel->maps.reclaim_ext_sleeps, "write");
+	written(skel->maps.reclaim_ext_sleeps_indirect, "write, indirect");
+	if (!zswap_was[0] || write_file(ZSWAP_ENABLED, "Y"))
+		return;
+	written(skel->maps.reclaim_ext_sleeps, "write, zswap");
+	write_file(ZSWAP_ENABLED, "N");
+}
+
+/*
+ * The extension is taken off and put back while a thread reclaims, and the child pages its
+ * memory out and writes it back.
+ */
+static volatile bool stop;
+
+static void *reclaimer(void *arg)
+{
+	while (!stop)
+		reclaim("16M");
+	return NULL;
+}
+
+static void detach_one(struct bpf_map *map, int mode, const char *name)
+{
+	struct bpf_link *link;
+	struct stats before, d;
+	pthread_t thread;
+	struct child c;
+	int i;
+
+	counts_reset(mode);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	stats_read(&before);
+	stop = false;
+	if (!ASSERT_OK(pthread_create(&thread, NULL, reclaimer, NULL), "pthread_create"))
+		goto out;
+	child_do(&c, CHILD_LOOP);
+	for (i = 0; i < 20; i++) {
+		link = bpf_map__attach_struct_ops(map);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			break;
+		usleep(10000);
+		bpf_link__destroy(link);
+		usleep(2000);
+	}
+	stop = true;
+	pthread_join(thread, NULL);
+	stats_delta(&d, &before);
+	ASSERT_GT(skel->bss->entries, 0, name);
+	if (!ASSERT_LE(seen(), swapped(&d), name) || env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %lld swapped\n", name, skel->bss->entries,
+			swapped(&d));
+out:
+	child_stop(&c);
+}
+
+static void test_detach(void)
+{
+	detach_one(skel->maps.reclaim_ext, MODE_NATIVE, "detach");
+	detach_one(skel->maps.reclaim_ext, MODE_FLUSH, "detach, flush");
+	detach_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "detach, write");
+	skel->bss->gather_k = 64;
+	detach_one(skel->maps.reclaim_ext_gather, MODE_GATHER_WRITE, "detach, gather");
+}
+
+/* One extension at a time. */
+static void test_busy(void)
+{
+	struct bpf_link *a, *b;
+
+	a = bpf_map__attach_struct_ops(skel->maps.reclaim_ext);
+	if (!ASSERT_OK_PTR(a, "attach"))
+		return;
+	b = bpf_map__attach_struct_ops(skel->maps.reclaim_null);
+	if (!ASSERT_ERR_PTR(b, "attach second"))
+		bpf_link__destroy(b);
+	else
+		ASSERT_EQ(errno, EBUSY, "EBUSY");
+	bpf_link__destroy(a);
+	b = bpf_map__attach_struct_ops(skel->maps.reclaim_null);
+	ASSERT_OK_PTR(b, "attach after");
+	bpf_link__destroy(b);
+}
+
+/*
+ * While code of the extension has a folio, the kernel keeps a word in folio->lru.next. That
+ * is the first word of the union of struct page, whose bit 0 is PageTail(). Another task that
+ * looks the folio up by its first page reads it meanwhile: a fault that finds the folio in
+ * the swap cache does. A word with bit 0 set has page_folio() take the page for a tail page,
+ * and the fault goes on with a folio that is not one.
+ *
+ * One thread of the child pages its memory out in a loop while the other writes it back,
+ * with an extension that takes its time over each folio. The extension reads the word at
+ * the entry and after each kfunc that ends the folio. The test runs until LOOKUP_SWAPINS
+ * pages came back, or for LOOKUP_SECS at most on a slow guest. It asserts the bit and not
+ * the pace, and skips if there were too few faults to tell.
+ */
+#define LOOKUP_SWAPINS	2000
+#define LOOKUP_SECS	20
+
+static void test_lookup(void)
+{
+	struct bpf_link *link = NULL, *words[2] = {};
+	struct stats before, d;
+	struct child c;
+	int i;
+
+	counts_reset(MODE_SLOW);
+	skel->bss->slow_ns = 50 * 1000;
+	skel->bss->odd_entry = skel->bss->odd_end = skel->bss->words = 0;
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	words[0] = bpf_program__attach(skel->progs.word_finish);
+	words[1] = bpf_program__attach(skel->progs.word_keep);
+	if (!ASSERT_OK_PTR(words[0], "attach word_finish") ||
+	    !ASSERT_OK_PTR(words[1], "attach word_keep"))
+		goto out;
+	stats_read(&before);
+	child_do(&c, CHILD_STRESS);
+	for (i = 0; i < LOOKUP_SECS * 10; i++) {
+		usleep(100 * 1000);
+		stats_read(&d);
+		if (d.v[S_PSWPIN] - before.v[S_PSWPIN] >= LOOKUP_SWAPINS)
+			break;
+	}
+	child_stop(&c);
+	stats_delta(&d, &before);
+	ASSERT_GT(skel->bss->words, 0, "words looked at");
+	ASSERT_EQ(skel->bss->odd_entry, 0, "bit 0 at the entry");
+	ASSERT_EQ(skel->bss->odd_end, 0, "bit 0 after the end");
+	if (env.verbosity > VERBOSE_NONE || d.v[S_PSWPIN] < LOOKUP_SWAPINS)
+		fprintf(stderr, "lookup: %llu entries, %lld swapped in, in %d ms\n",
+			skel->bss->entries, d.v[S_PSWPIN], (i + 1) * 100);
+	if (d.v[S_PSWPIN] < LOOKUP_SWAPINS / 10)
+		test__skip();
+out:
+	bpf_link__destroy(words[0]);
+	bpf_link__destroy(words[1]);
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * A case is one struct_ops map of progs/reclaim_ext_fail.c. The load fails with @msg in the
+ * log, or succeeds if @msg is NULL.
+ */
+static const struct {
+	const char *name;
+	const char *msg;
+} cases[] = {
+	{ "case_ok_path" },
+	{ "case_ok_keep" },
+	{ "case_ok_throw" },
+	{ "case_leak", "Unreleased reference" },
+	{ "case_leak_ready", "Unreleased reference" },
+	{ "case_twice", "R1 type=scalar expected=" },
+	{ "case_keep_after", "R1 type=scalar expected=" },
+	{ "case_read_after", "invalid mem access 'scalar'" },
+	{ "case_ask_after", "R1 type=scalar expected=" },
+	{ "case_stores", "only read is supported" },
+	{ "case_write_unmapped",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node unmapped of path reclaim_folio" },
+	{ "case_write_twice",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node written of path reclaim_folio" },
+	{ "case_flush_ready",
+	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
+	{ "case_flush_written",
+	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node written of path reclaim_folio" },
+	{ "case_write_maybe",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node unmapped of path reclaim_folio" },
+	{ "case_write_no_sleep",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write" },
+	{ "case_ok_gather" },
+	{ "case_ok_room" },
+	{ "case_frame_fat",
+	  "coro_frame of 200 bytes does not fit in its host: bpf_coro_frame_alloc_folio() has 192" },
+	{ "case_gather_ready",
+	  "kfunc bpf_reclaim_gather cannot suspend the invocation at node ready of path reclaim_folio" },
+	{ "case_gather_then_end", "R1 type=scalar expected=" },
+	{ "case_gather_declined", "Unreleased reference" },
+	{ "case_cont_flushes",
+	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
+	{ "case_cont_leak", "Unreleased reference" },
+	{ "case_ok_enqueue" },
+	{ "case_ok_gather_enqueue" },
+	{ "case_enqueue_unmapped",
+	  "kfunc bpf_reclaim_enqueue cannot suspend the invocation at node unmapped of path reclaim_folio" },
+	{ "case_enqueue_again",
+	  "kfunc bpf_reclaim_enqueue needs a context with self, but this code runs in a context with task" },
+	{ "case_exec_cont_leak", "Unreleased reference" },
+	{ "case_dequeue_in_folio", "calling kernel function bpf_reclaim_dequeue is not allowed" },
+	{ "ok_scan" },
+	{ "scan_leak", "Unreleased reference" },
+	{ "scan_twice",
+	  "kfunc bpf_reclaim_scan_run cannot be called while the invocation is at node scanned of path reclaim_scan" },
+	{ "scan_read_after", "invalid mem access 'scalar'" },
+	{ "scan_stores", "only read is supported" },
+	{ "scan_no_sleep", "calling kernel function bpf_reclaim_request is not allowed" },
+	{ "ok_executor" },
+	{ "exec_leak", "Unreleased reference" },
+	{ "round_end_in_hand", "cannot sleep with a continuation of queue exec" },
+	{ "round_leak", "Unreleased reference" },
+	{ "round_twice", "R1 type=scalar expected=" },
+	{ "round_no_sleep", "calling kernel function bpf_reclaim_round_begin is not allowed" },
+	{ "case_ok_scan_queue" },
+	{ "case_ok_scan_back" },
+	{ "case_ok_scan_room" },
+	{ "case_scan_frame_fat",
+	  "coro_frame of 72 bytes does not fit in its host: bpf_coro_frame_alloc_scan() has 64" },
+	{ "case_scan_run_no_sleep",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_scan_run" },
+	{ "case_scan_member_leak", "Unreleased reference" },
+	{ "case_scan_enqueue_scanned",
+	  "kfunc bpf_reclaim_scan_enqueue cannot suspend the invocation at node scanned of path reclaim_scan" },
+	{ "case_scan_dequeue_in_scan",
+	  "calling kernel function bpf_reclaim_scan_dequeue is not allowed" },
+	{ "case_scan_request_in_scan", "calling kernel function bpf_reclaim_request is not allowed" },
+	{ "case_scan_cont_leak", "Unreleased reference" },
+	{ "case_folio_scan_done",
+	  "bpf_reclaim_scan_done R1 expected pointer to STRUCT bpf_reclaim_scan but R1 has a pointer to STRUCT folio" },
+	{ "ok_worker" },
+	{ "worker_leak", "Unreleased reference" },
+	{ "worker_sleeps", "cannot sleep with a continuation of queue scan" },
+	{ "ok_post" },
+};
+
+static void refused(const char *name, const char *msg)
+{
+	struct reclaim_ext_fail *fail = reclaim_ext_fail__open();
+	struct bpf_program *prog;
+	struct bpf_map *map;
+	int err;
+
+	if (!ASSERT_OK_PTR(fail, "reclaim_ext_fail__open"))
+		return;
+	bpf_object__for_each_map(map, fail->obj)
+		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
+			bpf_map__set_autocreate(map, !strcmp(bpf_map__name(map), name));
+	/* The program of case_x is x. Any other case is a program that is no member. */
+	if (!strncmp(name, "case_", 5)) {
+		prog = bpf_object__find_program_by_name(fail->obj, name + 5);
+	} else {
+		prog = bpf_object__find_program_by_name(fail->obj, name);
+		if (prog)
+			bpf_program__set_autoload(prog, true);
+	}
+	if (!ASSERT_OK_PTR(prog, name))
+		goto out;
+	log_buf[0] = 0;
+	bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf));
+	err = reclaim_ext_fail__load(fail);
+	if (!msg) {
+		if (!ASSERT_OK(err, name))
+			fprintf(stderr, "%s\n", log_buf);
+	} else if (ASSERT_ERR(err, name) && !strstr(log_buf, msg)) {
+		PRINT_FAIL("%s: the log does not say '%s'\n", name, msg);
+		fprintf(stderr, "%s\n",
+			log_buf + (strlen(log_buf) > 2000 ? strlen(log_buf) - 2000 : 0));
+	}
+out:
+	reclaim_ext_fail__destroy(fail);
+}
+
+/*
+ * Flags that do not exist, and a staged batch that is too large. The map takes its values at
+ * the attachment, past the verifier.
+ */
+static void refused_values(const char *name)
+{
+	struct reclaim_ext_fail *fail = reclaim_ext_fail__open();
+	struct bpf_map *map, *mine = NULL;
+	struct bpf_link *link;
+
+	if (!ASSERT_OK_PTR(fail, "reclaim_ext_fail__open"))
+		return;
+	bpf_object__for_each_map(map, fail->obj) {
+		if (bpf_map__type(map) != BPF_MAP_TYPE_STRUCT_OPS)
+			continue;
+		if (!strcmp(bpf_map__name(map), name))
+			mine = map;
+		bpf_map__set_autocreate(map, map == mine);
+	}
+	if (!ASSERT_OK_PTR(mine, name) || !ASSERT_OK(reclaim_ext_fail__load(fail), name))
+		goto out;
+	link = bpf_map__attach_struct_ops(mine);
+	if (!ASSERT_ERR_PTR(link, name))
+		bpf_link__destroy(link);
+	else
+		ASSERT_EQ(errno, EINVAL, name);
+out:
+	reclaim_ext_fail__destroy(fail);
+}
+
+static void test_refused(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		refused(cases[i].name, cases[i].msg);
+	refused_values("case_flags");
+	refused_values("case_batch");
+}
+
+/*
+ * What the size of the staged batch (K) and of the list of the scan (S) cost and gain, with
+ * one task that reclaims and a child whose workers run on the other CPUs:
+ *
+ * - the megabytes that the task reclaims for each second, and for each second of its CPU;
+ * - the TLB shootdown interrupts of the guest for each megabyte;
+ * - the work of the workers while they are reclaimed from, against their work before;
+ * - the folios that waited for each flush, which is the batch in effect, and the folios
+ *   that stage (c) lost after the flush.
+ *
+ * The task makes requests to scan with lists of S folios, with an extension whose frames
+ * wait for the flush of a batch of K, and whose continuations write: folio_policy() of
+ * progs/reclaim_ext.c, which does nothing else. Without an extension
+ * the kernel flushes once for each folio. Cold: the workers do not touch what is reclaimed.
+ * Warm: each worker writes to a random page of it every RECLAIM_EXT_WARM_US microseconds,
+ * or of its first RECLAIM_EXT_WARM_MB megabytes if that is set. A run ends when it has
+ * reclaimed the memory once, or RECLAIM_EXT_TARGET_MB megabytes if that is set: memory
+ * that the workers bring back can be reclaimed many times over.
+ *
+ * By default this runs a few sizes on little memory, as a test that the knobs work.
+ * RECLAIM_EXT_BATCH=full runs K in {1, 8, 32, 64, 128, 256, 512} by S in {0, 128, 256,
+ * 512}, and no extension by the same S, cold and warm, on RECLAIM_EXT_MB megabytes,
+ * RECLAIM_EXT_ROUNDS times each, and writes a line for each run to the file
+ * RECLAIM_EXT_OUT. RECLAIM_EXT_LOADS=cold or warm runs one of the two. RECLAIM_EXT_COMP
+ * names the compressor of the swap. RECLAIM_EXT_BATCH=compare runs batch_compare() in its
+ * place. It is a measurement on a kernel that was built for one,
+ * and a default kernel is not. It takes minutes, so it needs test_progs -w 0: the watchdog
+ * of test_progs interrupts a subtest after two minutes.
+ */
+static long long tlb_shootdowns(void)
+{
+	static char buf[65536];
+	long long sum = 0;
+	char *line, *tok;
+	ssize_t n, len = 0;
+	int fd;
+
+	fd = open("/proc/interrupts", O_RDONLY);
+	if (fd < 0)
+		return -1;
+	/* A read gives a part of the file. */
+	while (len < sizeof(buf) - 1 && (n = read(fd, buf + len, sizeof(buf) - 1 - len)) > 0)
+		len += n;
+	close(fd);
+	if (!len)
+		return -1;
+	buf[len] = 0;
+	line = strstr(buf, "TLB:");
+	if (!line)
+		return -1;
+	line += 4;
+	*strchrnul(line, '\n') = 0;
+	for (tok = strtok(line, " "); tok && isdigit(*tok); tok = strtok(NULL, " "))
+		sum += atoll(tok);
+	return sum;
+}
+
+static __u64 work_sum(volatile __u64 *v)
+{
+	__u64 sum = 0;
+	int i;
+
+	for (i = 0; i < MAX_WORKERS; i++)
+		sum += v[i];
+	return sum;
+}
+
+static double thread_cpu(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static __u64 work_max(volatile __u64 *v)
+{
+	__u64 max = 0;
+	int i;
+
+	for (i = 0; i < MAX_WORKERS; i++)
+		max = v[i] > max ? v[i] : max;
+	return max;
+}
+
+struct batch_run {
+	double mb, secs, cpu, ipis, work_pct, k_eff, touch_us, touch_max_us;
+	__u64 touches, gathered, flushes, lost_lock, lost_mapped, lost_kept, resumed;
+	__u64 dequeued, taken_back;
+};
+
+static size_t batch_warm_size, batch_target;
+
+/*
+ * One run: reclaim the memory of a child once, with @map attached unless it is NULL. The
+ * memory is a file that the child has read if @file, and the scan takes file folios alone
+ * then.
+ */
+static bool batch_one(struct bpf_map *map, int k, __u32 list, int warm_us, size_t size, bool file,
+		      struct batch_run *r)
+{
+	struct scan_args args = { .list = list, .swappiness = file ? 0 : -1 };
+	__u64 target = (batch_target ?: size) / page_size, done = 0, ops0, ops1, t0, t1, tch0, tns0;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	long long ipis0, ipis1;
+	double base, during, cpu0;
+	struct child c = { .pid = -1 };
+	bool ok = false;
+	int i, idle = 0;
+
+	memset(r, 0, sizeof(*r));
+	counts_reset(MODE_GATHER_WRITE);
+	skel->bss->gather_k = k;
+	memset(work, 0, sizeof(*work));
+	if (file) {
+		child_file = file_setup(size);
+		if (!ASSERT_OK_FD(child_file, "file"))
+			goto out;
+	}
+	if (!child_start(&c, size, false) || !child_do(&c, CHILD_WORK))
+		goto out;
+	if (map) {
+		link = bpf_map__attach_struct_ops(map);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	/* The work of the workers before they are reclaimed from. */
+	usleep(100 * 1000);
+	work->warm_size = batch_warm_size;
+	work->warm_us = warm_us;
+	ops0 = work_sum(work->ops);
+	t0 = now_ns();
+	usleep(200 * 1000);
+	base = (work_sum(work->ops) - ops0) * 1e9 / (now_ns() - t0);
+
+	ipis0 = tlb_shootdowns();
+	tch0 = work_sum(work->touches);
+	tns0 = work_sum(work->touch_ns);
+	memset((void *)work->touch_max_ns, 0, sizeof(work->touch_max_ns));
+	ops0 = work_sum(work->ops);
+	cpu0 = thread_cpu();
+	t0 = now_ns();
+	for (i = 0; i < 65536 && done < target && idle < 3; i++) {
+		args.nr_pages = target - done;
+		if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, "scan"))
+			goto out;
+		done += skel->bss->scan_reclaimed;
+		idle = skel->bss->scan_reclaimed ? 0 : idle + 1;
+	}
+	t1 = now_ns();
+	r->cpu = thread_cpu() - cpu0;
+	ops1 = work_sum(work->ops);
+	ipis1 = tlb_shootdowns();
+	r->touches = work_sum(work->touches) - tch0;
+	r->touch_us = r->touches ? (work_sum(work->touch_ns) - tns0) / 1e3 / r->touches : 0;
+	r->touch_max_us = work_max(work->touch_max_ns) / 1e3;
+	r->secs = (t1 - t0) / 1e9;
+	r->mb = done * (double)page_size / MB;
+	during = (ops1 - ops0) / r->secs;
+	r->work_pct = base > 0 ? 100 * during / base : 0;
+	r->ipis = r->mb > 0 ? (ipis1 - ipis0) / r->mb : 0;
+	if (map) {
+		st = ext_stats();
+		r->gathered = st->gathered;
+		r->flushes = st->flushes_full + st->flushes_end + st->flushes_early + st->flushed;
+		r->k_eff = r->flushes ? (double)r->gathered / r->flushes : 0;
+		r->lost_lock = st->relock_failed;
+		r->lost_mapped = st->relock_mapped;
+		r->lost_kept = st->relock_kept;
+		r->resumed = st->resumed;
+		r->dequeued = st->dequeued;
+		r->taken_back = st->taken_back;
+	}
+	ok = r->mb > 0;
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	if (child_file >= 0)
+		close(child_file);
+	child_file = -1;
+	return ok;
+}
+
+/* @arm is "none" without an extension, and names the extension otherwise. */
+static void batch_line(FILE *f, const char *load, const char *arm, int k, __u32 list, int round,
+		       const struct batch_run *r)
+{
+	fprintf(f, "%s\t%s\t%d\t%u\t%d\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.2f\t%llu\t%llu\t"
+		"%llu\t%llu\t%llu\t%llu\t%llu\t%.1f\t%.0f\t%llu\t%llu\n", load, arm,
+		strcmp(arm, "none") ? k : 1, list, round, r->mb, r->mb / r->secs,
+		r->cpu > 0 ? r->mb / r->cpu : 0,
+		r->ipis, r->work_pct, r->k_eff, r->gathered, r->flushes, r->resumed, r->lost_lock,
+		r->lost_mapped, r->lost_kept, r->touches, r->touch_us, r->touch_max_us,
+		r->dequeued, r->taken_back);
+	fflush(f);
+}
+
+/*
+ * The constant policy against the kernel that it stands for: staged batches of 64 for every
+ * folio. "none" is the kernel alone, which is that kernel if it was built with
+ * DEFAULT_STAGED_FOLIOS 64. "batch" is the null extension with @batch 64: the kernel's own
+ * path with batches of 64. "policy" is the extension whose frames gather 64 and whose
+ * continuations write, with @batch 64, and "ext" is the same with the counters that the
+ * other subtests read, which cost as much as the path. The loads are cold and warm as above,
+ * and "file": the memory is a file that the child has read, and no extension is asked about
+ * its folios.
+ * RECLAIM_EXT_ARMS names the arms to run, for a profile of one.
+ */
+static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const char *loads)
+{
+	const char *only = getenv("RECLAIM_EXT_ARMS");
+	static const char * const names[] = { "cold", "warm", "file" };
+	const struct {
+		const char *arm;
+		struct bpf_map *map;
+	} arms[] = {
+		{ "none" },
+		{ "batch", skel->maps.reclaim_null_b64 },
+		{ "ext", skel->maps.reclaim_ext_gather_b64 },
+		{ "policy", skel->maps.reclaim_policy_b64 },
+	};
+	struct batch_run r;
+	int load, round, a;
+
+	for (load = 0; load < ARRAY_SIZE(names); load++) {
+		if (loads && !strstr(loads, names[load]))
+			continue;
+		for (round = 0; round < rounds; round++) {
+			for (a = 0; a < ARRAY_SIZE(arms); a++) {
+				if (only && !strstr(only, arms[a].arm))
+					continue;
+				if (ASSERT_TRUE(batch_one(arms[a].map, 64, 0, load == 1 ? warm_us : 0,
+							  size, load == 2, &r), names[load]))
+					batch_line(f, names[load], arms[a].arm, 64, 0, round, &r);
+			}
+		}
+	}
+}
+
+/*
+ * What executors add to the constant policy. "none" is the kernel alone, and "policy" the
+ * extension that gathers RECLAIM_EXT_K folios and writes in the scanning task. The arms
+ * "exec0" to "exec4" give each folio to the executors after the flush of its batch, with
+ * that many executors: with none, the scan takes every folio back at its join. Executors
+ * are on the last EXEC_MAX CPUs and the child has no workers there, in every arm. The scan
+ * takes RECLAIM_EXT_LIST folios off the LRU at a time.
+ */
+static void batch_exec(FILE *f, int rounds, int warm_us, size_t size, const char *loads)
+{
+	static const struct {
+		const char *arm;
+		int execs;
+	} arms[] = {
+		{ "none", -1 }, { "policy", -1 }, { "exec0", 0 }, { "exec1", 1 }, { "exec2", 2 },
+		{ "exec4", 4 },
+	};
+	static const char * const names[] = { "cold", "warm" };
+	int k = getenv("RECLAIM_EXT_K") ? atoi(getenv("RECLAIM_EXT_K")) : 64;
+	__u32 list = getenv("RECLAIM_EXT_LIST") ? atoi(getenv("RECLAIM_EXT_LIST")) : 0;
+	const char *only = getenv("RECLAIM_EXT_ARMS");
+	struct bpf_map *map;
+	struct batch_run r;
+	int load, round, a;
+	bool ok;
+
+	if (!ASSERT_GT(nr_cpus, EXEC_MAX + 2, "CPUs for the executors"))
+		return;
+	child_workers = nr_cpus - 1 - EXEC_MAX;
+	exec_busy = true;
+	skel->bss->exec_key = 0;
+	for (load = 0; load < ARRAY_SIZE(names); load++) {
+		if (!strstr(loads ?: "cold", names[load]))
+			continue;
+		for (round = 0; round < rounds; round++) {
+			for (a = 0; a < ARRAY_SIZE(arms); a++) {
+				if (only && !strstr(only, arms[a].arm))
+					continue;
+				map = !a ? NULL : arms[a].execs < 0 ? skel->maps.reclaim_policy :
+				      skel->maps.reclaim_policy_exec;
+				if (arms[a].execs > 0 && !executors_start(arms[a].execs, EXEC_RUN))
+					break;
+				ok = batch_one(map, k, list, load ? warm_us : 0, size, false, &r);
+				executors_stop();
+				if (ASSERT_TRUE(ok, arms[a].arm))
+					batch_line(f, names[load], arms[a].arm, k, list, round, &r);
+			}
+		}
+	}
+	child_workers = MAX_WORKERS;
+	exec_busy = false;
+}
+
+static void test_batch_cost(void)
+{
+	static const int ks[] = { 1, 8, 32, 64, 128, 256, 512 };
+	static const __u32 lists[] = { 0, 128, 256, 512 };
+	const char *what = getenv("RECLAIM_EXT_BATCH") ?: "";
+	bool full = !strcmp(what, "full"), compare = !strcmp(what, "compare");
+	bool exec = !strcmp(what, "exec");
+	struct bpf_map *gather = skel->maps.reclaim_policy;
+	int rounds = getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 1;
+	int warm_us = getenv("RECLAIM_EXT_WARM_US") ? atoi(getenv("RECLAIM_EXT_WARM_US")) : 400;
+	size_t size = (getenv("RECLAIM_EXT_MB") ? atoi(getenv("RECLAIM_EXT_MB")) : 32) * MB;
+	FILE *f = getenv("RECLAIM_EXT_OUT") ? fopen(getenv("RECLAIM_EXT_OUT"), "w") : NULL;
+	const char *loads = getenv("RECLAIM_EXT_LOADS");
+	struct batch_run r;
+	int warm, round, i, j;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	work = mmap(NULL, sizeof(*work), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS,
+		    -1, 0);
+	if (!ASSERT_NEQ(work, MAP_FAILED, "mmap"))
+		return;
+	if (!f)
+		f = stderr;
+	fprintf(f, "load\text\tK\tS\tround\tMB\tMB/s\tMB/cpu-s\tIPIs/MB\twork%%\tK_eff\t"
+		"gathered\tflushes\tresumed\tlost_lock\tlost_mapped\tlost_kept\ttouches\t"
+		"touch_us\ttouch_max_us\tdequeued\ttaken_back\n");
+	if (getenv("RECLAIM_EXT_WARM_MB"))
+		batch_warm_size = atoi(getenv("RECLAIM_EXT_WARM_MB")) * MB;
+	if (getenv("RECLAIM_EXT_TARGET_MB"))
+		batch_target = atoi(getenv("RECLAIM_EXT_TARGET_MB")) * MB;
+	for (warm = 0; warm < (full ? 2 : 1) && !compare && !exec; warm++) {
+		const char *load = warm ? "warm" : "cold";
+
+		if (full && loads && strcmp(loads, load))
+			continue;
+		for (round = 0; round < rounds; round++) {
+			for (j = 0; j < (full ? ARRAY_SIZE(lists) : 1); j++)
+				if (ASSERT_TRUE(batch_one(NULL, 1, lists[j], warm ? warm_us : 0, size,
+							  false, &r), load))
+					batch_line(f, load, "none", 1, lists[j], round, &r);
+			if (!full) {
+				/* The knobs work: larger batches with a larger K and S. */
+				double k64, k256;
+
+				if (!ASSERT_TRUE(batch_one(gather, 64, 0, 0, size, false, &r), "K 64"))
+					break;
+				batch_line(f, load, "ext", 64, 0, round, &r);
+				k64 = r.k_eff;
+				if (!ASSERT_TRUE(batch_one(gather, 256, 256, 0, size, false, &r),
+						 "K 256"))
+					break;
+				batch_line(f, load, "ext", 256, 256, round, &r);
+				k256 = r.k_eff;
+				ASSERT_GT(k64, 8, "batch in effect, K 64");
+				ASSERT_GT(k256, k64, "batch in effect, K 256 and S 256");
+				continue;
+			}
+			for (j = 0; j < ARRAY_SIZE(lists); j++)
+				for (i = 0; i < ARRAY_SIZE(ks); i++)
+					if (ASSERT_TRUE(batch_one(gather, ks[i], lists[j],
+								  warm ? warm_us : 0, size, false, &r),
+							load))
+						batch_line(f, load, "ext", ks[i], lists[j], round, &r);
+		}
+	}
+	if (compare)
+		batch_compare(f, rounds, warm_us, size, loads);
+	if (exec)
+		batch_exec(f, rounds, warm_us, size, loads);
+	if (f != stderr)
+		fclose(f);
+	munmap(work, sizeof(*work));
+	work = NULL;
+}
+
+/*
+ * What a folio costs the scanning task: the time of the writer of memory.reclaim for each
+ * page that was reclaimed. Without an extension, with the null extension directly and
+ * through its struct_ops member, with a flush for each folio, and with a folio() that
+ * writes. RECLAIM_EXT_ROUNDS makes it a measurement, and a default kernel is no place for
+ * one: the numbers that count are those of a bench kernel.
+ */
+#define MAX_ROUNDS 15
+
+static int cmp_double(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static double cost_one(struct bpf_map *map, int mode)
+{
+	struct bpf_link *link = NULL;
+	struct stats before, d;
+	struct timespec t0, t1;
+	struct child c;
+	double ns = 0;
+
+	counts_reset(mode);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	if (map) {
+		link = bpf_map__attach_struct_ops(map);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	stats_read(&before);
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
+	reclaim("64M");
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
+	stats_delta(&d, &before);
+	if (d.v[S_PGSTEAL] > 0)
+		ns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / d.v[S_PGSTEAL];
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	return ns;
+}
+
+static void test_cost(void)
+{
+	const struct {
+		const char *name;
+		struct bpf_map *map;
+		int mode;
+	} modes[] = {
+		{ "native" },
+		{ "null", skel->maps.reclaim_null },
+		{ "null, indirect", skel->maps.reclaim_null_indirect },
+		{ "flush each", skel->maps.reclaim_ext, MODE_FLUSH },
+		{ "write", skel->maps.reclaim_ext_sleeps, MODE_WRITE },
+	};
+	int rounds = getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 3;
+	static double v[ARRAY_SIZE(modes)][MAX_ROUNDS];
+	int r, m;
+
+	if (rounds < 1 || rounds > MAX_ROUNDS)
+		rounds = 3;
+	/* The modes in turn, so that what drifts drifts for all. */
+	for (r = 0; r < rounds; r++)
+		for (m = 0; m < ARRAY_SIZE(modes); m++)
+			v[m][r] = cost_one(modes[m].map, modes[m].mode);
+	for (m = 0; m < ARRAY_SIZE(modes); m++) {
+		qsort(v[m], rounds, sizeof(double), cmp_double);
+		ASSERT_GT(v[m][rounds / 2], 0, modes[m].name);
+		fprintf(stderr, "reclaim_ext cost: %-14s %9.1f ns (%.1f-%.1f) of the scanning task "
+			"per reclaimed page, median (range) of %d, guest\n", modes[m].name,
+			v[m][rounds / 2], v[m][0], v[m][rounds - 1], rounds);
+	}
+}
+
+void serial_test_reclaim_ext(void)
+{
+	int exec_fds[2], scan_fds[2];
+	cpu_set_t was;
+
+	page_size = sysconf(_SC_PAGESIZE);
+	nr_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	if (access("/sys/class/zram-control/hot_add", F_OK)) {
+		test__skip();
+		return;
+	}
+	sched_getaffinity(0, sizeof(was), &was);
+	pin(0);
+	if (!swap_setup())
+		goto out;
+	if (!ASSERT_OK(setup_cgroup_environment(), "setup_cgroup_environment"))
+		goto out;
+	cg_fd = create_and_get_cgroup(CG);
+	if (!ASSERT_OK_FD(cg_fd, "create_and_get_cgroup"))
+		goto out;
+	skel = reclaim_ext__open();
+	if (!ASSERT_OK_PTR(skel, "reclaim_ext__open"))
+		goto out;
+	/*
+	 * An executor's program calls the continuations of folio_exec() and of
+	 * folio_policy_exec(), so it is bound to those programs, which are loaded first.
+	 */
+	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.exec_run,
+						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
+	    !ASSERT_OK(bpf_program__set_load_strategy(skel->progs.scan_work,
+						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
+	    !ASSERT_OK(reclaim_ext__load(skel), "reclaim_ext__load"))
+		goto out;
+	exec_fds[0] = bpf_program__fd(skel->progs.folio_exec);
+	exec_fds[1] = bpf_program__fd(skel->progs.folio_policy_exec);
+	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.exec_run, exec_fds, 2), "bind") ||
+	    !ASSERT_OK(bpf_program__load(skel->progs.exec_run), "load exec_run"))
+		goto out;
+	/* And a worker's program calls the continuations of scan_req() and of scan_post(). */
+	scan_fds[0] = bpf_program__fd(skel->progs.scan_req);
+	scan_fds[1] = bpf_program__fd(skel->progs.scan_post);
+	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.scan_work, scan_fds, 2), "bind") ||
+	    !ASSERT_OK(bpf_program__load(skel->progs.scan_work), "load scan_work"))
+		goto out;
+	skel->bss->cgid = get_cgroup_id(CG);
+
+	if (test__start_subtest("native"))
+		test_native();
+	if (test__start_subtest("keep"))
+		test_keep();
+	if (test__start_subtest("activate"))
+		test_activate();
+	if (test__start_subtest("why"))
+		test_why();
+	if (test__start_subtest("thp"))
+		test_thp();
+	if (test__start_subtest("unwound"))
+		test_unwound();
+	if (test__start_subtest("flush"))
+		test_flush();
+	if (test__start_subtest("gather"))
+		test_gather();
+	if (test__start_subtest("gather_k"))
+		test_gather_k();
+	if (test__start_subtest("gather_decline"))
+		test_gather_decline();
+	if (test__start_subtest("batch"))
+		test_batch();
+	if (test__start_subtest("scan"))
+		test_scan();
+	if (test__start_subtest("exec"))
+		test_exec();
+	if (test__start_subtest("exec_none"))
+		test_exec_none();
+	if (test__start_subtest("exec_drop"))
+		test_exec_drop();
+	if (test__start_subtest("exec_lease"))
+		test_exec_lease();
+	if (test__start_subtest("round"))
+		test_round();
+	if (test__start_subtest("request"))
+		test_request();
+	if (test__start_subtest("request_fold"))
+		test_request_fold();
+	if (test__start_subtest("request_drop"))
+		test_request_drop();
+	if (test__start_subtest("detach_requests"))
+		test_detach_requests();
+	if (test__start_subtest("high_async"))
+		test_high_async();
+	if (test__start_subtest("high_no_ext"))
+		test_high_no_ext();
+	if (test__start_subtest("scan_inline"))
+		test_scan_inline();
+	if (test__start_subtest("write"))
+		test_write();
+	if (test__start_subtest("written_keep"))
+		test_written_keep();
+	if (test__start_subtest("detach"))
+		test_detach();
+	if (test__start_subtest("busy"))
+		test_busy();
+	if (test__start_subtest("lookup"))
+		test_lookup();
+	if (test__start_subtest("refused"))
+		test_refused();
+	if (test__start_subtest("cost"))
+		test_cost();
+	if (test__start_subtest("batch_cost"))
+		test_batch_cost();
+out:
+	reclaim_ext__destroy(skel);
+	skel = NULL;
+	if (cg_fd >= 0)
+		close(cg_fd);
+	cg_fd = -1;
+	cleanup_cgroup_environment();
+	swap_cleanup();
+	sched_setaffinity(0, sizeof(was), &was);
+}

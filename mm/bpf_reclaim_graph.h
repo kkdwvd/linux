@@ -1,0 +1,336 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * The computation graphs of reclaim: the path of a folio, and the path of a request to scan.
+ *
+ * The path "reclaim_folio" is the way of one anonymous folio from its unmap to its end.
+ * shrink_folio_list() works in three stages. Stage (a) locks a folio, decides, adds it to
+ * the swap cache and unmaps it. The unmap leaves the TLB entries of the folio to a flush
+ * that can serve many folios, and the folio stays locked in the staged batch until then.
+ * Stage (b) is that flush, after which the batch is unlocked. Stage (c) locks each folio
+ * again, writes it with pageout() and frees it. A batch is one folio by default, see
+ * DEFAULT_STAGED_FOLIOS in mm/vmscan.c. An extension gives another default as @batch of its
+ * bpf_reclaim_ops, which also holds for the folios that it is not asked about.
+ *
+ * The kernel enters bpf_reclaim_ops.folio() in stage (a), right after the unmap, for a
+ * folio that it would write in stage (c): anonymous, in the swap cache, not mapped any
+ * more, dirty, not pinned, in a scan that may write. The folio is the invocation.
+ *
+ * What a program may do at each node:
+ *
+ * unmapped
+ *	Where folio() gets the folio, in stage (a). The folio is isolated, locked and
+ *	unmapped. TLB entries of it may wait for a flush that only the scanning task can
+ *	run, so the folio cannot leave this task.
+ *	- bpf_reclaim_flush() flushes now and moves the folio to "ready". The staged batch
+ *	  of the scan is flushed and unlocked with it. This is a batch of one.
+ *	- bpf_reclaim_gather() suspends the frame of the folio into the queue "gather",
+ *	  which is the staged batch. The folio waits locked for stage (b), the one flush
+ *	  of the batch, and the kernel resumes the frame in stage (c) at "ready". The
+ *	  kfunc says how many folios the batch may have: it sets the size of a batch that
+ *	  the folio opens, and can only lower the size of one that it joins. It declines
+ *	  if the folio has no flush to wait for.
+ *	- bpf_reclaim_finish() gives the folio to the kernel's own path. It joins the
+ *	  staged batch, and stage (c) writes and frees it after the flush of the batch.
+ *	- bpf_reclaim_keep() puts the folio back on the LRU. The kernel flushes first.
+ *
+ * ready
+ *	The TLB entries are flushed, and the folio is locked. Any task may write it. A
+ *	program is here in stage (a) after bpf_reclaim_flush(), in stage (c) in a
+ *	continuation that waited in "gather", and in an executor in a continuation that
+ *	waited in "exec". The continuation may sleep.
+ *	- bpf_reclaim_write() runs pageout(), which may sleep, and moves the folio to
+ *	  "written". It returns what the write did, an enum bpf_reclaim_outcome.
+ *	- bpf_reclaim_enqueue() suspends the frame of the folio into the queue "exec" of a
+ *	  key, in the scanning task only. An executor takes the continuation out and calls
+ *	  it at "ready". It declines if the queue of the key does not take the folio.
+ *	- bpf_reclaim_finish() gives the folio to the kernel's own path, as above.
+ *	- bpf_reclaim_keep() puts the folio back on the LRU.
+ *
+ * written
+ *	pageout() has run. The folio is clean and locked, or under writeback, or it was
+ *	not taken. The program has no claim on the lock any more.
+ *	- bpf_reclaim_finish() does what the kernel does after its write. A clean folio is
+ *	  taken off its mapping and freed. Any other folio goes back on the LRU.
+ *	- bpf_reclaim_keep() puts the folio back on the LRU and does not free it.
+ *
+ * bpf_reclaim_nr_pages() and bpf_reclaim_cgroup_id() read the folio at every node.
+ * bpf_coro_frame_alloc_folio() gives the folio a coroutine frame at every node.
+ *
+ * The queue "gather" has no kfunc that takes a frame out: the kernel resumes every frame
+ * itself, after the flush. A folio that stage (c) cannot lock again, or that was mapped
+ * again while it was unlocked, is not resumed. The kernel's path completes it, which is
+ * the drop of the queue.
+ *
+ * The queue "exec" is the way of a folio to another task, for its write. The keeper of
+ * the kernel keeps it, see <linux/bpf_coro_queue.h>, with one instance for each key from 0
+ * to BPF_RECLAIM_KEYS - 1. An executor is a task that runs a syscall program which is
+ * bound to folio(): a BPF kthread, or a thread of the loader. It begins a round with
+ * bpf_reclaim_round_begin(), takes continuations out with bpf_reclaim_dequeue() and calls
+ * them, and ends the round. The continuation writes and ends the folio. The end hands the
+ * folio back to its scan, which frees it or puts it back on the LRU with its own lists
+ * and counts: an executor adds the write to a scan, and nothing else. The scan collects
+ * its folios at its join, when it has nothing else to do for its list. There it takes
+ * back, one at a time, each folio that no executor has taken out, and writes it itself.
+ * It sleeps only for the folios that executors have in their hands. A folio waits in the
+ * queue for as long as it may hold its lock, 20 ms. Then the keeper gives it back to its
+ * scan, and the queue of that key takes no folio until an executor serves it again. A
+ * folio that an executor drops with bpf_reclaim_drop() goes back to its scan as well. All
+ * of these are the drop of the queue: the kernel's path completes the folio.
+ *
+ * The staged batch and its stages are those of the series [1] [2]. A larger batch keeps more
+ * folios locked for longer [3]. Earlier work batches the flush for a fixed number of folios
+ * [4] [5].
+ *
+ * [1] https://patch.msgid.link/20261118-file_folio_flush-v1-4-e9e739ed14e0@kernel.org
+ * [2] https://lore.kernel.org/linux-mm/20261201-file_folio_flush-v2-0-994d587aec8e@kernel.org/
+ * [3] https://lore.kernel.org/linux-mm/CAMgjq7DWWCF_iB+GmTciuXr=m=uk7mMmidvY=8yg6MH98X4oPg@mail.gmail.com/
+ * [4] https://lore.kernel.org/linux-mm/20261031-batch-tlb-flush-v6-0-190539839eec@tencent.com/
+ * [5] https://lore.kernel.org/linux-mm/CALf+9Yc3WjbG89uRWiDC_qYshJ5z_9WCrbEJe42Vbv+gJjs26g@mail.gmail.com/
+ *
+ * The path "reclaim_scan" is a request to reclaim from a memcg. A scan takes lists of
+ * folios off the LRU. Each list is one shrink_folio_list() call, which unmaps the folios
+ * and opens an invocation of "reclaim_folio" for each folio that it would write. The
+ * folios borrow the list from the scan: the scan puts the list back when every folio of it
+ * has ended.
+ *
+ * requested
+ *	A program has made the request with bpf_reclaim_request(), which says how many
+ *	pages to reclaim and how many folios a list has. Or the kernel has made it for a
+ *	memcg that is over memory.high and whose policy answered BPF_MEMCG_HIGH_ASYNC, and
+ *	enters bpf_reclaim_ops.scan() with it, in the task that charged. The request holds
+ *	nothing.
+ *	- bpf_reclaim_scan_run() runs the kernel's scan in the calling task, and moves the
+ *	  request to "scanned". It sleeps. It declines in a task that is reclaiming.
+ *	- bpf_reclaim_scan_enqueue() suspends the frame of the request into the queue
+ *	  "scan" of a key. A worker takes the continuation out and calls it at
+ *	  "requested", where it runs the scan. It declines for a key out of range, and
+ *	  while no extension is attached.
+ *	- bpf_reclaim_scan_done() ends the request. A request of the kernel that ends here
+ *	  is handed back: the task reclaims as it does without a policy.
+ *
+ * isolated
+ *	Kernel only, inside bpf_reclaim_scan_run(): the scan has a list off the LRU, and
+ *	the folios of the list are in "reclaim_folio".
+ *
+ * scanned
+ *	The scan has run. The request says what it reclaimed and counted.
+ *	- bpf_reclaim_scan_done() ends the request.
+ *
+ * bpf_coro_frame_alloc_scan() gives the request a coroutine frame at every node.
+ *
+ * The queue "scan" is the way of a request to another task, which reclaims for the memcg.
+ * The keeper of the kernel keeps it, see <linux/bpf_coro_queue.h>, with one instance for
+ * each key from 0 to BPF_RECLAIM_KEYS - 1. A worker is a task that runs a syscall program
+ * which is bound to the program of the request: it takes continuations out with
+ * bpf_reclaim_scan_dequeue() and calls them. The queue folds: one request waits for a memcg
+ * in a key, and the next request for that memcg becomes part of it, with its pages added.
+ * A request holds nothing, so it waits for as long as it takes. A request that a worker
+ * drops with bpf_reclaim_scan_drop(), and one that waits when the extension goes away, are
+ * handed back: the kernel frees them, and its own enforcement of memory.high holds for the
+ * memcg again.
+ *
+ * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
+ * host as well, to check the graphs, see scripts/Makefile.computation_graph.
+ */
+#ifndef _MM_BPF_RECLAIM_GRAPH_H
+#define _MM_BPF_RECLAIM_GRAPH_H
+
+#include <linux/bpf_computation_graph.h>
+
+/* nodes */
+enum {
+	F_UNMAPPED,	/* stage (a), after the unmap: the flush is pending */
+	F_READY,	/* flushed and locked: stage (a) after a flush of its own, or stage (c) */
+	F_WRITTEN,	/* stage (c), after pageout() */
+};
+
+/* resources */
+enum {
+	F_ISOLATED,
+	F_LOCK,
+	F_TLB,
+};
+
+/* queues */
+enum {
+	F_Q_GATHER,
+	F_Q_EXEC,
+};
+
+/*
+ * A task. No edge asks for PF_MEMALLOC: the scanning task has it from its scan, and an
+ * executor has it from its round, see bpf_reclaim_round_begin().
+ */
+#define RECLAIM_TASK	BPF_COMPUTE_CTX_TASK
+/* The task that scans, inside the shrink_folio_list() call that has the folio. */
+#define RECLAIM_SCANNER	(RECLAIM_TASK | BPF_COMPUTE_CTX_SELF)
+#define RECLAIM_MS	(1000ULL * 1000)
+
+static const char *const reclaim_folio_nodes[] = {
+	[F_UNMAPPED] = "unmapped",
+	[F_READY] = "ready",
+	[F_WRITTEN] = "written",
+};
+
+static const struct bpf_compute_resource reclaim_folio_res[] = {
+	/*
+	 * The batch that the scan took off the LRU: its list and its counts. The scan lends
+	 * it to its folios, and waits for them before it puts the batch back.
+	 */
+	[F_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 20 * RECLAIM_MS, .borrowed = true),
+	/* The folio lock. A fault on the folio sleeps on it. */
+	[F_LOCK] = BPF_COMPUTE_RESOURCE("lock", 20 * RECLAIM_MS),
+	/*
+	 * The flush that the unmap left pending. It is in the batch of the task that
+	 * unmapped, so only that task can run it. The 4 ms are a start value and are not
+	 * measured.
+	 */
+	[F_TLB] = BPF_COMPUTE_RESOURCE("tlb", 4 * RECLAIM_MS, .ctx = BPF_COMPUTE_CTX_SELF),
+};
+
+static const struct bpf_compute_queue reclaim_folio_queues[] = {
+	/*
+	 * The staged batch of the scanning task: stage (b) is one flush for all that wait.
+	 * 1024 is BPF_RECLAIM_GATHER_MAX, the largest batch that a folio can ask for.
+	 */
+	[F_Q_GATHER] = BPF_COMPUTE_KERNEL_QUEUE("gather", RECLAIM_SCANNER,
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1024,
+			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
+	/*
+	 * The executors: one instance for each key. An instance takes 4096 folios, which is
+	 * the reserve of slots. Syscall programs serve it, in a task.
+	 */
+	[F_Q_EXEC] = BPF_COMPUTE_PROG_QUEUE("exec", RECLAIM_TASK, BPF_PROG_TYPE_SYSCALL,
+			"bpf_reclaim_cont",
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 4096,
+			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
+};
+
+static const struct bpf_compute_edge reclaim_folio_edges[] = {
+	/* Stage (b) for this folio alone, and for what the staged batch holds. */
+	BPF_COMPUTE_OP("bpf_reclaim_flush", F_UNMAPPED, F_READY, .rel = BIT(F_TLB)),
+	/* Stage (b) for the batch: the folio waits for it, and goes on in stage (c). */
+	BPF_COMPUTE_ENQ("bpf_reclaim_gather", F_UNMAPPED, F_READY, F_Q_GATHER,
+			.rel = BIT(F_TLB),
+			.flags = BPF_COMPUTE_E_BATCHED | BPF_COMPUTE_E_DECLINES),
+	/* To an executor. Only the scanning task hands a folio over, so the join is its own. */
+	BPF_COMPUTE_ENQ("bpf_reclaim_enqueue", F_READY, F_READY, F_Q_EXEC,
+			.ctx = BPF_COMPUTE_CTX_SELF, .flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_reclaim_dequeue", F_Q_EXEC, .ctx = RECLAIM_TASK),
+	BPF_COMPUTE_DROP("bpf_reclaim_drop", F_Q_EXEC),
+	/* The write of stage (c): pageout(), which may sleep. */
+	BPF_COMPUTE_OP("bpf_reclaim_write", F_READY, F_WRITTEN, .rel = BIT(F_LOCK),
+		       .ctx = RECLAIM_TASK),
+	/* The kernel runs the rest of its own path from the node that the folio is at. */
+	BPF_COMPUTE_END("bpf_reclaim_finish", BPF_COMPUTE_ANY, .ctx = RECLAIM_TASK),
+	/* Back on the LRU, not reclaimed. */
+	BPF_COMPUTE_END("bpf_reclaim_keep", F_UNMAPPED, .ctx = RECLAIM_TASK,
+			.flags = BPF_COMPUTE_E_ABANDON),
+	BPF_COMPUTE_END("bpf_reclaim_keep", F_READY, .ctx = RECLAIM_TASK,
+			.flags = BPF_COMPUTE_E_ABANDON),
+	BPF_COMPUTE_END("bpf_reclaim_keep", F_WRITTEN, .ctx = RECLAIM_TASK,
+			.flags = BPF_COMPUTE_E_ABANDON),
+	BPF_COMPUTE_READ("bpf_reclaim_nr_pages"),
+	BPF_COMPUTE_READ("bpf_reclaim_cgroup_id"),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_folio"),
+};
+
+static const struct bpf_compute_entry reclaim_folio_entries[] = {
+	BPF_COMPUTE_ENTRY("bpf_reclaim_ops", "folio", F_UNMAPPED, RECLAIM_SCANNER),
+};
+
+static struct bpf_computation_graph reclaim_folio_graph = {
+	.name = "reclaim_folio",
+	.obj = "folio",
+	.held = BIT(F_ISOLATED) | BIT(F_LOCK) | BIT(F_TLB),
+	BPF_COMPUTE_NODES(reclaim_folio_nodes),
+	BPF_COMPUTE_RESOURCES(reclaim_folio_res),
+	BPF_COMPUTE_QUEUES(reclaim_folio_queues),
+	BPF_COMPUTE_EDGES(reclaim_folio_edges),
+	BPF_COMPUTE_ENTRIES(reclaim_folio_entries),
+};
+
+/* nodes of "reclaim_scan" */
+enum {
+	S_REQUESTED,
+	S_ISOLATED,
+	S_SCANNED,
+};
+
+/* resources of "reclaim_scan" */
+enum {
+	S_R_ISOLATED,
+};
+
+/* queues of "reclaim_scan" */
+enum {
+	S_Q_SCAN,
+};
+
+static const char *const reclaim_scan_nodes[] = {
+	[S_REQUESTED] = "requested",
+	[S_ISOLATED] = "isolated",
+	[S_SCANNED] = "scanned",
+};
+
+static const struct bpf_compute_resource reclaim_scan_res[] = {
+	/* The list that the scan took off the LRU. It lends the list to the folios. */
+	[S_R_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 20 * RECLAIM_MS),
+};
+
+static const struct bpf_compute_queue reclaim_scan_queues[] = {
+	/*
+	 * The workers: one instance for each key, and one request for each memcg in it.
+	 * Syscall programs serve it, in a task, where the scan sleeps.
+	 */
+	[S_Q_SCAN] = BPF_COMPUTE_PROG_QUEUE("scan", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
+			"bpf_reclaim_scan_cont",
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1,
+			.full = BPF_COMPUTE_FOLD, .drop = BPF_COMPUTE_HANDBACK),
+};
+
+static const struct bpf_compute_edge reclaim_scan_edges[] = {
+	BPF_COMPUTE_OPEN("bpf_reclaim_request", S_REQUESTED, .ctx = BPF_COMPUTE_CTX_TASK),
+	/* To a worker, which runs the scan. */
+	BPF_COMPUTE_ENQ("bpf_reclaim_scan_enqueue", S_REQUESTED, S_REQUESTED, S_Q_SCAN,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_reclaim_scan_dequeue", S_Q_SCAN, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_reclaim_scan_drop", S_Q_SCAN),
+	/* The kernel's scan, from the LRU to the last list put back. It sleeps. */
+	BPF_COMPUTE_OP("bpf_reclaim_scan_run", S_REQUESTED, S_SCANNED,
+		       .ctx = BPF_COMPUTE_CTX_TASK, .flags = BPF_COMPUTE_E_DECLINES),
+	/*
+	 * Inside bpf_reclaim_scan_run(), and in every scan that the kernel runs on its own:
+	 * one round for each list off the LRU. The kernel isolates and unmaps, and opens an
+	 * invocation of "reclaim_folio" for each folio to write. It puts the list back
+	 * when the folios have ended.
+	 */
+	BPF_COMPUTE_OP(NULL, S_REQUESTED, S_ISOLATED, .acq = BIT(S_R_ISOLATED)),
+	BPF_COMPUTE_OP(NULL, S_ISOLATED, S_REQUESTED, .rel = BIT(S_R_ISOLATED)),
+	BPF_COMPUTE_END("bpf_reclaim_scan_done", BPF_COMPUTE_ANY),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_scan"),
+};
+
+static const struct bpf_compute_entry reclaim_scan_entries[] = {
+	BPF_COMPUTE_ENTRY("bpf_reclaim_ops", "scan", S_REQUESTED, BPF_COMPUTE_CTX_TASK),
+};
+
+static const struct bpf_compute_spawn reclaim_scan_spawns[] = {
+	{ .child = "reclaim_folio", .borrows = BIT(S_R_ISOLATED) },
+};
+
+static struct bpf_computation_graph reclaim_scan_graph = {
+	.name = "reclaim_scan",
+	.obj = "bpf_reclaim_scan",
+	BPF_COMPUTE_NODES(reclaim_scan_nodes),
+	BPF_COMPUTE_RESOURCES(reclaim_scan_res),
+	BPF_COMPUTE_QUEUES(reclaim_scan_queues),
+	BPF_COMPUTE_EDGES(reclaim_scan_edges),
+	BPF_COMPUTE_ENTRIES(reclaim_scan_entries),
+	BPF_COMPUTE_SPAWNS(reclaim_scan_spawns),
+};
+
+/* The child path first. */
+#define BPF_COMPUTATION_GRAPHS &reclaim_folio_graph, &reclaim_scan_graph
+
+#endif /* _MM_BPF_RECLAIM_GRAPH_H */

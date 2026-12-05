@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Extensions on the path of a folio through reclaim that the verifier rejects, and a few that
+ * it accepts. The path is the computation graph "reclaim_folio" of mm/bpf_reclaim_graph.h.
+ *
+ * Each case is a struct_ops map of its own. prog_tests/reclaim_ext.c loads one map at a time
+ * and has the message that it expects.
+ */
+#include <vmlinux.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "bpf_misc.h"
+#include "bpf_experimental.h"
+
+extern void bpf_reclaim_finish(struct folio *folio) __ksym;
+extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
+extern void bpf_reclaim_flush(struct folio *folio) __ksym;
+extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
+extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
+extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
+extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
+extern bool bpf_reclaim_enqueue(void *frame, __u32 key) __ksym;
+extern struct bpf_reclaim_round *bpf_reclaim_round_begin(void) __ksym;
+extern void bpf_reclaim_round_end(struct bpf_reclaim_round *round) __ksym;
+extern struct bpf_reclaim_cont *bpf_reclaim_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_drop(struct bpf_reclaim_cont *cont) __ksym;
+extern struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
+						    unsigned long nr_pages, int swappiness,
+						    __u32 list) __ksym;
+extern bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan) __ksym;
+extern void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan) __ksym;
+extern void *bpf_coro_frame_alloc_scan(__u64 size, struct bpf_reclaim_scan *scan) __ksym;
+extern bool bpf_reclaim_scan_enqueue(void *frame, struct bpf_reclaim_scan *scan,
+				     __u32 key) __ksym;
+extern struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont) __ksym;
+extern struct mem_cgroup *bpf_get_root_mem_cgroup(void) __ksym;
+extern void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
+
+char _license[] SEC("license") = "GPL";
+
+__u64 sum;
+
+#define CASE(name, fn, ...)						\
+	SEC(".struct_ops.link")						\
+	struct bpf_reclaim_ops name = {					\
+		.folio = (void *)fn, __VA_ARGS__			\
+	}
+
+/* The whole path in the scanning task. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_path, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	sum += bpf_reclaim_write(folio);
+	sum += bpf_reclaim_nr_pages(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_path, ok_path);
+
+/* A folio can be kept at every node. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_keep, struct folio *folio, __u32 why)
+{
+	if (why == 1) {
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_flush(folio);
+	if (why == 2) {
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		return;
+	}
+	bpf_reclaim_write(folio);
+	bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+}
+CASE(case_ok_keep, ok_keep);
+
+/* Code that throws at each node. The landing pad ends the folio with bpf_reclaim_finish(). */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_throw, struct folio *folio, __u32 why)
+{
+	if (why == 1)
+		bpf_throw(0);
+	bpf_reclaim_flush(folio);
+	if (why == 2)
+		bpf_throw(0);
+	bpf_reclaim_write(folio);
+	bpf_throw(0);
+}
+CASE(case_ok_throw, ok_throw);
+
+/* The code returns with the folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(leak, struct folio *folio, __u32 why)
+{
+	sum += folio->flags.f;
+}
+CASE(case_leak, leak);
+
+/* It returns with the folio at "ready". */
+SEC("struct_ops/folio")
+void BPF_PROG(leak_ready, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+}
+CASE(case_leak_ready, leak_ready);
+
+/* It ends the folio twice. */
+SEC("struct_ops/folio")
+void BPF_PROG(twice, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_twice, twice);
+
+/* It keeps a folio that it has given to the kernel. */
+SEC("struct_ops/folio")
+void BPF_PROG(keep_after, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+}
+CASE(case_keep_after, keep_after);
+
+/* It reads the folio after the end. */
+SEC("struct_ops/folio")
+void BPF_PROG(read_after, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	sum += folio->flags.f;
+}
+CASE(case_read_after, read_after);
+
+/* It asks about the folio after the end. */
+SEC("struct_ops/folio")
+void BPF_PROG(ask_after, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+	sum += bpf_reclaim_nr_pages(folio);
+}
+CASE(case_ask_after, ask_after);
+
+/* It writes to the folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(stores, struct folio *folio, __u32 why)
+{
+	folio->flags.f = 0;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_stores, stores);
+
+/* bpf_reclaim_write() is an edge from "ready", and the folio is at "unmapped". */
+SEC("struct_ops.s/folio")
+void BPF_PROG(write_unmapped, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_unmapped, write_unmapped);
+
+/* The folio is written once. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(write_twice, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_twice, write_twice);
+
+/* bpf_reclaim_flush() is an edge from "unmapped", and the folio is at "ready". */
+SEC("struct_ops/folio")
+void BPF_PROG(flush_ready, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_flush_ready, flush_ready);
+
+/* And not from "written". */
+SEC("struct_ops.s/folio")
+void BPF_PROG(flush_written, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_flush_written, flush_written);
+
+/* The folio is at "ready" on one way and at "unmapped" on the other. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(write_maybe, struct folio *folio, __u32 why)
+{
+	if (why)
+		bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_maybe, write_maybe);
+
+/* bpf_reclaim_write() sleeps, and this member may not. */
+SEC("struct_ops/folio")
+void BPF_PROG(write_no_sleep, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_no_sleep, write_no_sleep);
+
+/* A continuation of "gather" ends the folio at "ready". */
+static __noinline __used void resume_finish(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+/* The destroy function of every frame. */
+static __noinline __used void destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+/* A frame of the folio with the functions @resume and destroy(), or NULL. */
+#define FRAME(folio, size, resume)					\
+	({								\
+		__u64 *__f = bpf_coro_frame_alloc_folio(size, folio);	\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)destroy;			\
+			__f[2] = (__u64)(folio);			\
+		}							\
+		__f;							\
+	})
+
+/* The frame waits for the flush of the batch, and its continuation writes. It may sleep. */
+static __noinline __used void resume_write(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	sum += bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(ok_gather, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_write);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_gather, ok_gather);
+
+/* The largest frame that a folio hosts. */
+SEC("struct_ops/folio")
+void BPF_PROG(ok_room, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 192, resume_finish);
+
+	if (f && bpf_reclaim_gather(f, 1))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_room, ok_room);
+
+/* A frame that does not fit in the slot of a folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(frame_fat, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 200, resume_finish);
+
+	if (f && bpf_reclaim_gather(f, 1))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_frame_fat, frame_fat);
+
+/* bpf_reclaim_gather() is an edge from "unmapped", and the folio is at "ready". */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_ready, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_finish);
+
+	bpf_reclaim_flush(folio);
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_gather_ready, gather_ready);
+
+/* The frame took the folio, and the code ends it. */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_then_end, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_finish);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_gather(f, 64);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_gather_then_end, gather_then_end);
+
+/* The kfunc declined, and the code returns with the folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_declined, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_finish);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_gather(f, 64);
+}
+CASE(case_gather_declined, gather_declined);
+
+/* The continuation is at "ready", where there is nothing to flush. */
+static __noinline __used void resume_flush(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	bpf_reclaim_flush(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(cont_flushes, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_flush);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_cont_flushes, cont_flushes);
+
+/* The continuation returns with the folio. */
+static __noinline __used void resume_leak(void *frame)
+{
+	__u64 *f = frame;
+
+	sum += bpf_reclaim_nr_pages((struct folio *)f[2]);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(cont_leak, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_leak);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_cont_leak, cont_leak);
+
+/* Flags that do not exist. The map takes its values at the attachment, past the verifier. */
+/*
+ * The queue "exec". A folio goes to the executors at "ready", from the scanning task. Its
+ * continuation runs in an executor, where it writes and ends the folio.
+ */
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_enqueue, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_write);
+
+	bpf_reclaim_flush(folio);
+	if (f && bpf_reclaim_enqueue(f, 0))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_enqueue, ok_enqueue);
+
+/* After the flush of the batch, from the continuation in the scanning task. */
+static __noinline __used void resume_enqueue(void *frame)
+{
+	__u64 *f = frame;
+
+	f[0] = (__u64)resume_write;
+	if (bpf_reclaim_enqueue(frame, 0))
+		return;
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(ok_gather_enqueue, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_enqueue);
+
+	if (f && bpf_reclaim_gather(f, 64))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_gather_enqueue, ok_gather_enqueue);
+
+/* The flush of the folio is pending, and only the scanning task can run it. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(enqueue_unmapped, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_write);
+
+	if (f && bpf_reclaim_enqueue(f, 0))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_enqueue_unmapped, enqueue_unmapped);
+
+/* An executor does not give the folio to another one: only the scanning task does. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(enqueue_again, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_enqueue);
+
+	bpf_reclaim_flush(folio);
+	if (f && bpf_reclaim_enqueue(f, 0))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_enqueue_again, enqueue_again);
+
+/* The continuation in the executor returns with the folio. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(exec_cont_leak, struct folio *folio, __u32 why)
+{
+	__u64 *f = FRAME(folio, 24, resume_leak);
+
+	bpf_reclaim_flush(folio);
+	if (f && bpf_reclaim_enqueue(f, 0))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_exec_cont_leak, exec_cont_leak);
+
+/* The scanning task does not serve the queue. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(dequeue_in_folio, struct folio *folio, __u32 why)
+{
+	struct bpf_reclaim_cont *cont = bpf_reclaim_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_drop(cont);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_dequeue_in_folio, dequeue_in_folio);
+
+SEC("struct_ops/folio")
+void BPF_PROG(flags, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_finish(folio);
+}
+CASE(case_flags, flags, .flags = 1U << 31);
+/* A staged batch above BPF_RECLAIM_GATHER_MAX. */
+CASE(case_batch, flags, .batch = 1025);
+
+/*
+ * The path "reclaim_scan": programs that are no member of a struct_ops. A program makes a
+ * request for the root memcg, which is never run with a number of pages of 0.
+ */
+static __always_inline struct bpf_reclaim_scan *request(void)
+{
+	struct mem_cgroup *memcg = bpf_get_root_mem_cgroup();
+	struct bpf_reclaim_scan *scan;
+
+	if (!memcg)
+		return NULL;
+	scan = bpf_reclaim_request(memcg, 0, -1, 0);
+	bpf_put_mem_cgroup(memcg);
+	return scan;
+}
+
+/* The whole path. */
+SEC("?syscall")
+int ok_scan(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	if (bpf_reclaim_scan_run(scan))
+		sum += scan->nr_reclaimed;
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* The program returns with the request. */
+SEC("?syscall")
+int scan_leak(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	bpf_reclaim_scan_run(scan);
+	return 0;
+}
+
+/* A request is scanned once. */
+SEC("?syscall")
+int scan_twice(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	if (bpf_reclaim_scan_run(scan))
+		bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* It reads the request after the end. */
+SEC("?syscall")
+int scan_read_after(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	bpf_reclaim_scan_done(scan);
+	sum += scan->nr_reclaimed;
+	return 0;
+}
+
+/* The kernel writes the request. A program does not. */
+SEC("?syscall")
+int scan_stores(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	scan->list = 512;
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* The scan sleeps, and this program may not. */
+SEC("?tc")
+int scan_no_sleep(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+
+	if (!scan)
+		return 1;
+	bpf_reclaim_scan_done(scan);
+	return 0;
+}
+
+/* An executor: a round, in which it takes a continuation out and gives it back. */
+SEC("?syscall")
+int ok_executor(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+	struct bpf_reclaim_cont *cont;
+
+	if (!round)
+		return 1;
+	cont = bpf_reclaim_dequeue(0);
+	if (cont)
+		bpf_reclaim_drop(cont);
+	bpf_reclaim_round_end(round);
+	return 0;
+}
+
+/* The program returns with a continuation that it neither called nor gave back. */
+SEC("?syscall")
+int exec_leak(void *ctx)
+{
+	bpf_reclaim_dequeue(0);
+	return 0;
+}
+
+/* The end of a round may sleep, and a program does not sleep with a continuation. */
+SEC("?syscall")
+int round_end_in_hand(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+	struct bpf_reclaim_cont *cont;
+
+	if (!round)
+		return 1;
+	cont = bpf_reclaim_dequeue(0);
+	bpf_reclaim_round_end(round);
+	if (cont)
+		bpf_reclaim_drop(cont);
+	return 0;
+}
+
+/* The program returns in its round. */
+SEC("?syscall")
+int round_leak(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+
+	return !round;
+}
+
+/* A round ends once. */
+SEC("?syscall")
+int round_twice(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+
+	if (!round)
+		return 1;
+	bpf_reclaim_round_end(round);
+	bpf_reclaim_round_end(round);
+	return 0;
+}
+
+/* A program that may not sleep does not begin a round. */
+SEC("?tc")
+int round_no_sleep(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+
+	if (round)
+		bpf_reclaim_round_end(round);
+	return 0;
+}
+
+/*
+ * The member scan(), which the kernel enters with a request of its own, and the workers of
+ * the queue "scan". A case has folio() of case_flags, which leaves every folio to the kernel.
+ */
+#define SCAN_CASE(name, fn)						\
+	SEC(".struct_ops.link")						\
+	struct bpf_reclaim_ops name = {					\
+		.folio = (void *)flags, .scan = (void *)fn,		\
+	}
+
+/* The continuation in a worker runs the scan and ends the request. */
+static __noinline __used void scan_resume(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	if (bpf_reclaim_scan_run(scan))
+		sum += scan->nr_reclaimed;
+	bpf_reclaim_scan_done(scan);
+}
+
+static __noinline __used void scan_destroy(void *frame)
+{
+	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)((__u64 *)frame)[2]);
+}
+
+/* A frame of the request with the functions @resume and scan_destroy(), or NULL. */
+#define SCAN_FRAME(scan, size, resume)					\
+	({								\
+		__u64 *__f = bpf_coro_frame_alloc_scan(size, scan);	\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)scan_destroy;			\
+			__f[2] = (__u64)(scan);				\
+		}							\
+		__f;							\
+	})
+
+/* scan() gives the request to a worker, or runs its scan itself. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(ok_scan_queue, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_ok_scan_queue, ok_scan_queue);
+
+/* A scan() that may not sleep gives the request away or hands it back. */
+SEC("struct_ops/scan")
+void BPF_PROG(ok_scan_back, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_ok_scan_back, ok_scan_back);
+
+/* The largest frame that a request hosts. */
+SEC("struct_ops/scan")
+void BPF_PROG(ok_scan_room, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 64, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_ok_scan_room, ok_scan_room);
+
+/* And one that is larger. */
+SEC("struct_ops/scan")
+void BPF_PROG(scan_frame_fat, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 72, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_frame_fat, scan_frame_fat);
+
+/* The scan sleeps, and this scan() may not. */
+SEC("struct_ops/scan")
+void BPF_PROG(scan_run_no_sleep, struct bpf_reclaim_scan *scan)
+{
+	bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_run_no_sleep, scan_run_no_sleep);
+
+/* scan() returns with the request: it neither ended it nor gave it away. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_member_leak, struct bpf_reclaim_scan *scan)
+{
+	bpf_reclaim_scan_run(scan);
+}
+SCAN_CASE(case_scan_member_leak, scan_member_leak);
+
+/* A request goes to the workers before its scan, not after it. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_enqueue_scanned, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume);
+
+	if (bpf_reclaim_scan_run(scan) && f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_enqueue_scanned, scan_enqueue_scanned);
+
+/* scan() does not serve the queue. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_dequeue_in_scan, struct bpf_reclaim_scan *scan)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_scan_drop(cont);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_dequeue_in_scan, scan_dequeue_in_scan);
+
+/* A member of the struct_ops makes no request of its own. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_request_in_scan, struct bpf_reclaim_scan *scan)
+{
+	struct bpf_reclaim_scan *mine = request();
+
+	if (mine)
+		bpf_reclaim_scan_done(mine);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_request_in_scan, scan_request_in_scan);
+
+/* The continuation in the worker returns with the request. */
+static __noinline __used void scan_resume_leak(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	bpf_reclaim_scan_run(scan);
+}
+
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_cont_leak, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume_leak);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_cont_leak, scan_cont_leak);
+
+/* The code of a folio ends its folio, not a request. */
+SEC("struct_ops/folio")
+void BPF_PROG(folio_scan_done, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)folio);
+}
+CASE(case_folio_scan_done, folio_scan_done);
+
+/* A worker: it takes a continuation out and gives it back. */
+SEC("?syscall")
+int ok_worker(void *ctx)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_scan_drop(cont);
+	return 0;
+}
+
+/* The worker returns with a continuation that it neither called nor gave back. */
+SEC("?syscall")
+int worker_leak(void *ctx)
+{
+	bpf_reclaim_scan_dequeue(0);
+	return 0;
+}
+
+/* A program does not sleep with a continuation: here in a request of its own. */
+SEC("?syscall")
+int worker_sleeps(void *ctx)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(0);
+	struct bpf_reclaim_scan *scan = request();
+
+	if (scan)
+		bpf_reclaim_scan_done(scan);
+	if (cont)
+		bpf_reclaim_scan_drop(cont);
+	return 0;
+}
+
+/* A program gives a request of its own to the workers. */
+SEC("?syscall")
+int ok_post(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+	__u64 *f;
+
+	if (!scan)
+		return 1;
+	f = SCAN_FRAME(scan, 24, scan_resume);
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return 0;
+	bpf_reclaim_scan_done(scan);
+	return 2;
+}

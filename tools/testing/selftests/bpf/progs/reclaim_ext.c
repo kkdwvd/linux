@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Extensions on the path of a folio through reclaim, see mm/bpf_reclaim_graph.h. Each one
+ * decides for the folios of one cgroup, and counts what came. See prog_tests/reclaim_ext.c.
+ */
+#include <vmlinux.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "bpf_misc.h"
+#include "bpf_experimental.h"
+
+extern void bpf_reclaim_finish(struct folio *folio) __ksym;
+extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
+extern void bpf_reclaim_flush(struct folio *folio) __ksym;
+extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
+extern __u64 bpf_reclaim_cgroup_id(struct folio *folio) __ksym;
+extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
+extern __u64 bpf_reclaim_stat(__u32 item) __ksym;
+extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
+extern bool bpf_reclaim_gather(void *frame, __u32 k) __ksym;
+extern bool bpf_reclaim_enqueue(void *frame, __u32 key) __ksym;
+extern struct bpf_reclaim_round *bpf_reclaim_round_begin(void) __ksym;
+extern void bpf_reclaim_round_end(struct bpf_reclaim_round *round) __ksym;
+extern struct bpf_reclaim_cont *bpf_reclaim_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_drop(struct bpf_reclaim_cont *cont) __ksym;
+extern struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
+						    unsigned long nr_pages, int swappiness,
+						    __u32 list) __ksym;
+extern bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan) __ksym;
+extern void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan) __ksym;
+extern struct cgroup *bpf_cgroup_from_id(__u64 cgid) __ksym;
+extern void bpf_cgroup_release(struct cgroup *cgrp) __ksym;
+extern struct mem_cgroup *bpf_get_mem_cgroup(struct cgroup_subsys_state *css) __ksym;
+extern void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
+
+char _license[] SEC("license") = "GPL";
+
+/* Mirrors linux/bpf_reclaim.h. */
+#define BPF_RECLAIM_OPS_F_INDIRECT 1
+
+/* What folio() does with a folio of the cgroup. */
+enum {
+	MODE_NATIVE,	/* ends it at "unmapped": the kernel's staged batch */
+	MODE_KEEP,	/* keeps it at "unmapped" */
+	MODE_ACTIVATE,	/* activates it at "unmapped" */
+	MODE_THROW,	/* throws */
+	MODE_DIVES,	/* runs out of stack */
+	MODE_SLOW,	/* waits for slow_ns, then ends it at "unmapped" */
+	MODE_FLUSH,	/* flushes, and ends it at "ready": a batch of one */
+	MODE_FLUSH_KEEP,	/* flushes, and keeps it at "ready" */
+	/* and folio_sleeps(), which may sleep: */
+	MODE_WRITE,	/* flushes, writes, and ends it at "written" */
+	MODE_WRITE_KEEP,	/* flushes, writes, and keeps it at "written" */
+	MODE_WRITE_ACTIVATE,	/* flushes, writes, and activates it at "written" */
+	/* and folio_gather(), whose frame waits for the flush of the staged batch: */
+	MODE_GATHER,	/* the continuation ends it at "ready": the kernel writes */
+	MODE_GATHER_WRITE,	/* the continuation writes, and ends it at "written" */
+	MODE_GATHER_KEEP,	/* the continuation keeps it at "ready" */
+};
+
+/* Set by the test: what the extension does with the folios of cgroup @cgid. */
+int mode;
+__u64 cgid;
+/* Set by the test: how long MODE_SLOW waits. */
+__u64 slow_ns;
+
+/* The folios of @cgid, their pages, why they came, and the large ones. */
+__u64 entries, pages, large;
+__u64 why[8];
+__u32 max_nr;
+/* The folios of other cgroups, which go the kernel's way. */
+__u64 others;
+/* What bpf_reclaim_write() said, by enum bpf_reclaim_outcome. */
+__u64 outcome[4];
+
+unsigned long frames;
+
+/*
+ * While code of the extension has a folio, the kernel keeps a word of its own in
+ * folio->lru.next. That is the first word of the union of struct page, the compound_info of
+ * the folio's first page. A lookup of the folio by another task reads it while the code
+ * runs, and bit 0 set would make the page a tail page to it. These count the words seen
+ * with bit 0 set, at the entry and after the code ended the folio, and the words looked at.
+ */
+__u64 odd_entry, odd_end, words;
+
+static __always_inline void word_check(struct folio *folio, __u64 *odd)
+{
+	__sync_fetch_and_add(&words, 1);
+	if (folio->page.compound_info & 1)
+		__sync_fetch_and_add(odd, 1);
+}
+
+/* It calls itself until the stack has no room, and the kernel unwinds the program. */
+__naked __noinline __used
+static unsigned long dives(void)
+{
+	asm volatile (
+		"r1 = %[frames] ll;"
+		"r2 = *(u64 *)(r1 + 0);"
+		"r2 += 1;"
+		"*(u64 *)(r1 + 0) = r2;"
+		"*(u64 *)(r10 - 128) = r2;"
+		"call dives;"
+		"exit;"
+		:
+		: __imm_addr(frames)
+		: __clobber_all
+	);
+}
+
+/* Count a folio. Returns false for a folio of another cgroup. */
+static __always_inline bool counted(struct folio *folio, __u32 reason)
+{
+	__u32 nr;
+
+	if (bpf_reclaim_cgroup_id(folio) != cgid) {
+		__sync_fetch_and_add(&others, 1);
+		return false;
+	}
+	word_check(folio, &odd_entry);
+	nr = bpf_reclaim_nr_pages(folio);
+	__sync_fetch_and_add(&entries, 1);
+	__sync_fetch_and_add(&pages, nr);
+	if (nr > 1)
+		__sync_fetch_and_add(&large, 1);
+	if (nr > max_nr)
+		max_nr = nr;
+	if (reason < 8)
+		__sync_fetch_and_add(&why[reason], 1);
+	return true;
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(folio, struct folio *folio, __u32 reason)
+{
+	if (!counted(folio, reason)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	switch (mode) {
+	case MODE_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	case MODE_ACTIVATE:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		return;
+	case MODE_THROW:
+		/* The landing pad gives the folio to bpf_reclaim_finish(). */
+		bpf_throw(0);
+		break;
+	case MODE_DIVES:
+		dives();
+		break;
+	case MODE_SLOW: {
+		__u64 t = bpf_ktime_get_ns();
+
+		while (bpf_ktime_get_ns() - t < slow_ns && can_loop)
+			;
+		break;
+	}
+	case MODE_FLUSH:
+		bpf_reclaim_flush(folio);
+		break;
+	case MODE_FLUSH_KEEP:
+		bpf_reclaim_flush(folio);
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext = {
+	.folio = (void *)folio,
+};
+
+/* The same through its struct_ops member. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_indirect = {
+	.folio = (void *)folio,
+	.flags = BPF_RECLAIM_OPS_F_INDIRECT,
+};
+
+/* A folio() that may sleep. It writes the folio in the scanning task. */
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_sleeps, struct folio *folio, __u32 reason)
+{
+	__u32 out;
+
+	if (!counted(folio, reason) || mode < MODE_WRITE) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_flush(folio);
+	out = bpf_reclaim_write(folio);
+	if (out < 4)
+		__sync_fetch_and_add(&outcome[out], 1);
+	switch (mode) {
+	case MODE_WRITE_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	case MODE_WRITE_ACTIVATE:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_sleeps = {
+	.folio = (void *)folio_sleeps,
+};
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_sleeps_indirect = {
+	.folio = (void *)folio_sleeps,
+	.flags = BPF_RECLAIM_OPS_F_INDIRECT,
+};
+
+/*
+ * A folio() whose frame waits for the flush of the staged batch, which may grow to gather_k
+ * folios. The kernel resumes gather_resume() after the flush, at "ready". A folio with no
+ * flush to wait for is declined, and goes the same way in line.
+ */
+__u32 gather_k;
+__u64 gather_took, gather_declined, gather_resumed, gather_no_frame;
+
+static __always_inline void ready(struct folio *folio)
+{
+	__u32 out;
+
+	switch (mode) {
+	case MODE_GATHER_WRITE:
+		out = bpf_reclaim_write(folio);
+		if (out < 4)
+			__sync_fetch_and_add(&outcome[out], 1);
+		break;
+	case MODE_GATHER_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+static __noinline __used void gather_resume(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&gather_resumed, 1);
+	ready((struct folio *)f[2]);
+}
+
+/* The kernel does not destroy a frame of "gather": it forgets it. */
+static __noinline __used void gather_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_gather, struct folio *folio, __u32 reason)
+{
+	__u64 *f;
+
+	if (!counted(folio, reason)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f = bpf_coro_frame_alloc_folio(24, folio);
+	if (!f) {
+		__sync_fetch_and_add(&gather_no_frame, 1);
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)gather_resume;
+	f[1] = (__u64)gather_destroy;
+	f[2] = (__u64)folio;
+	if (bpf_reclaim_gather(f, gather_k)) {
+		__sync_fetch_and_add(&gather_took, 1);
+		return;
+	}
+	__sync_fetch_and_add(&gather_declined, 1);
+	bpf_reclaim_flush(folio);
+	ready(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_gather = {
+	.folio = (void *)folio_gather,
+};
+
+/*
+ * The same with staged batches of 64 by default, for the folios that folio() is not asked
+ * about. With gather_k 64 this is the batch of the kernel that always collects 64.
+ */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_gather_b64 = {
+	.folio = (void *)folio_gather,
+	.batch = 64,
+};
+
+/*
+ * The policy of a constant batch and nothing else, for the measurements: a frame for each
+ * folio, which waits for the flush of a staged batch of gather_k folios, and a continuation
+ * that writes. It counts nothing and asks nothing about the folio, so what it costs is what
+ * the path costs. A folio that is declined, or that gets no frame, goes the kernel's way.
+ */
+static __noinline __used void policy_resume(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+static __noinline __used void policy_destroy(void *frame)
+{
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_policy, struct folio *folio, __u32 reason)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	if (f) {
+		f[0] = (__u64)policy_resume;
+		f[1] = (__u64)policy_destroy;
+		f[2] = (__u64)folio;
+		if (bpf_reclaim_gather(f, gather_k))
+			return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy = {
+	.folio = (void *)folio_policy,
+};
+
+/* With staged batches of 64 by default: the kernel that always collects 64, as a policy. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy_b64 = {
+	.folio = (void *)folio_policy,
+	.batch = 64,
+};
+
+/*
+ * Executors. folio_exec() lets each folio wait for the flush of a staged batch of gather_k
+ * folios, and then gives it to the executors of exec_key. An executor is a thread that runs
+ * exec_run(), which the test binds to folio_exec(): it takes continuations out in a round
+ * and calls them. exec_write() is the continuation, in the executor: it writes the folio and
+ * ends it, and the scan frees it. A folio that the queue declines is written in line.
+ */
+#define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
+
+__u32 exec_key;
+/* What exec_run() does with a continuation, and how many it takes in a round. */
+enum {
+	EXEC_RUN,	/* call it */
+	EXEC_DROP,	/* give it back */
+	EXEC_NO_ROUND,	/* ask for it outside a round */
+};
+__u32 exec_mode, exec_budget = 64;
+/* Set by the test: the scanning task waits this long once, after it gave a folio away. */
+__u64 exec_stall_ns;
+__u64 exec_enqueued, exec_declined, exec_ran, exec_dropped, exec_no_round;
+__u64 exec_outcome[4];
+
+static __noinline __used void exec_write(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+	__u32 out;
+
+	__sync_fetch_and_add(&exec_ran, 1);
+	out = bpf_reclaim_write(folio);
+	if (out < 4)
+		__sync_fetch_and_add(&exec_outcome[out], 1);
+	bpf_reclaim_finish(folio);
+}
+
+/* In the scanning task, after the flush of the batch. */
+static __noinline __used void exec_ready(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+	__u32 out;
+
+	f[0] = (__u64)exec_write;
+	if (bpf_reclaim_enqueue(frame, exec_key)) {
+		__u64 t = bpf_ktime_get_ns(), ns = exec_stall_ns;
+
+		__sync_fetch_and_add(&exec_enqueued, 1);
+		exec_stall_ns = 0;
+		while (bpf_ktime_get_ns() - t < ns && can_loop)
+			;
+		return;
+	}
+	__sync_fetch_and_add(&exec_declined, 1);
+	out = bpf_reclaim_write(folio);
+	if (out < 4)
+		__sync_fetch_and_add(&exec_outcome[out], 1);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_exec, struct folio *folio, __u32 reason)
+{
+	__u64 *f;
+
+	if (!counted(folio, reason)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f = bpf_coro_frame_alloc_folio(24, folio);
+	if (f) {
+		f[0] = (__u64)exec_ready;
+		f[1] = (__u64)policy_destroy;
+		f[2] = (__u64)folio;
+		if (bpf_reclaim_gather(f, gather_k))
+			return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_exec = {
+	.folio = (void *)folio_exec,
+};
+
+/*
+ * The same policy as folio_policy() with the write in an executor, for the measurements:
+ * after the flush of its batch, a folio goes to the executors of exec_key, and
+ * policy_resume() is its continuation there. A folio that the queue declines is written
+ * in line.
+ */
+static __noinline __used void policy_exec_ready(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	((__u64 *)frame)[0] = (__u64)policy_resume;
+	if (bpf_reclaim_enqueue(frame, exec_key))
+		return;
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_policy_exec, struct folio *folio, __u32 reason)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	if (f) {
+		f[0] = (__u64)policy_exec_ready;
+		f[1] = (__u64)policy_destroy;
+		f[2] = (__u64)folio;
+		if (bpf_reclaim_gather(f, gather_k))
+			return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy_exec = {
+	.folio = (void *)folio_policy_exec,
+};
+
+/*
+ * One round of an executor of exec_key, of exec_budget folios at most. Returns the number
+ * of continuations that it took out, or -1 if it got no round.
+ */
+SEC("syscall")
+int exec_run(void *ctx)
+{
+	struct bpf_reclaim_round *round;
+	struct bpf_reclaim_cont *cont;
+	int i, n = 0;
+
+	if (exec_mode == EXEC_NO_ROUND) {
+		cont = bpf_reclaim_dequeue(exec_key);
+		if (!cont)
+			return 0;
+		/* Not reached: nothing comes out of the queue outside a round. */
+		__sync_fetch_and_add(&exec_no_round, 1);
+		bpf_reclaim_drop(cont);
+		return 1;
+	}
+	round = bpf_reclaim_round_begin();
+	if (!round)
+		return -1;
+	bpf_for(i, 0, exec_budget) {
+		cont = bpf_reclaim_dequeue(exec_key);
+		if (!cont)
+			break;
+		n++;
+		if (exec_mode == EXEC_DROP) {
+			__sync_fetch_and_add(&exec_dropped, 1);
+			bpf_reclaim_drop(cont);
+			continue;
+		}
+		coro_resume(cont);
+	}
+	bpf_reclaim_round_end(round);
+	return n;
+}
+
+/*
+ * What a round is. A task has one round at a time, and a request to scan does not run in
+ * it. Returns a bit for each thing that went wrong.
+ */
+SEC("syscall")
+int round_rules(void *ctx)
+{
+	struct bpf_reclaim_round *round, *second;
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	int ret = 0;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, 16, -1, 0);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 4;
+	round = bpf_reclaim_round_begin();
+	if (!round) {
+		bpf_reclaim_scan_done(scan);
+		return 8;
+	}
+	second = bpf_reclaim_round_begin();
+	if (second) {
+		bpf_reclaim_round_end(second);
+		ret |= 16;
+	}
+	if (bpf_reclaim_scan_run(scan))
+		ret |= 32;
+	bpf_reclaim_round_end(round);
+	/* After the round the task can have another one. */
+	round = bpf_reclaim_round_begin();
+	if (round)
+		bpf_reclaim_round_end(round);
+	else
+		ret |= 64;
+	bpf_reclaim_scan_done(scan);
+	return ret;
+}
+
+/* The null extension: the kernel's own path for every folio. */
+SEC("struct_ops/folio")
+void BPF_PROG(folio_null, struct folio *folio, __u32 reason)
+{
+	bpf_reclaim_finish(folio);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_null = {
+	.folio = (void *)folio_null,
+};
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_null_indirect = {
+	.folio = (void *)folio_null,
+	.flags = BPF_RECLAIM_OPS_F_INDIRECT,
+};
+
+/* The null extension with staged batches of 64: the kernel's own path, and its batch. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_null_b64 = {
+	.folio = (void *)folio_null,
+	.batch = 64,
+};
+
+/* The word after the code ended the folio, see word_check(). */
+SEC("fexit/bpf_reclaim_finish")
+int BPF_PROG(word_finish, struct folio *folio)
+{
+	word_check(folio, &odd_end);
+	return 0;
+}
+
+SEC("fexit/bpf_reclaim_keep")
+int BPF_PROG(word_keep, struct folio *folio, __u32 how)
+{
+	word_check(folio, &odd_end);
+	return 0;
+}
+
+/* The kernel's counters of the extension that was attached last. */
+struct {
+	__u64 scanned, entries, staged, kept, flushed, written, freed, put_back;
+	__u64 gathered, flushes_full, flushes_end, flushes_early, flushes_keep;
+	__u64 frames, no_slot, gather_declined, resumed;
+	__u64 relock_failed, relock_mapped, relock_kept;
+	__u64 enqueued, enqueue_declined, dequeued, dropped, taken_back, expired;
+	__u64 requests, requests_folded, requests_handed_back;
+} st;
+
+SEC("syscall")
+int read_stats(void *ctx)
+{
+	st.scanned = bpf_reclaim_stat(BPF_RECLAIM_STAT_SCANNED);
+	st.entries = bpf_reclaim_stat(BPF_RECLAIM_STAT_ENTRIES);
+	st.staged = bpf_reclaim_stat(BPF_RECLAIM_STAT_STAGED);
+	st.kept = bpf_reclaim_stat(BPF_RECLAIM_STAT_KEPT);
+	st.flushed = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHED);
+	st.written = bpf_reclaim_stat(BPF_RECLAIM_STAT_WRITTEN);
+	st.freed = bpf_reclaim_stat(BPF_RECLAIM_STAT_FREED);
+	st.put_back = bpf_reclaim_stat(BPF_RECLAIM_STAT_PUT_BACK);
+	st.gathered = bpf_reclaim_stat(BPF_RECLAIM_STAT_GATHERED);
+	st.flushes_full = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_FULL);
+	st.flushes_end = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_END);
+	st.flushes_early = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_EARLY);
+	st.flushes_keep = bpf_reclaim_stat(BPF_RECLAIM_STAT_FLUSHES_KEEP);
+	st.frames = bpf_reclaim_stat(BPF_RECLAIM_STAT_FRAMES);
+	st.no_slot = bpf_reclaim_stat(BPF_RECLAIM_STAT_NO_SLOT);
+	st.gather_declined = bpf_reclaim_stat(BPF_RECLAIM_STAT_GATHER_DECLINED);
+	st.resumed = bpf_reclaim_stat(BPF_RECLAIM_STAT_RESUMED);
+	st.relock_failed = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_FAILED);
+	st.relock_mapped = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_MAPPED);
+	st.relock_kept = bpf_reclaim_stat(BPF_RECLAIM_STAT_RELOCK_KEPT);
+	st.enqueued = bpf_reclaim_stat(BPF_RECLAIM_STAT_ENQUEUED);
+	st.enqueue_declined = bpf_reclaim_stat(BPF_RECLAIM_STAT_ENQUEUE_DECLINED);
+	st.dequeued = bpf_reclaim_stat(BPF_RECLAIM_STAT_DEQUEUED);
+	st.dropped = bpf_reclaim_stat(BPF_RECLAIM_STAT_DROPPED);
+	st.taken_back = bpf_reclaim_stat(BPF_RECLAIM_STAT_TAKEN_BACK);
+	st.expired = bpf_reclaim_stat(BPF_RECLAIM_STAT_EXPIRED);
+	st.requests = bpf_reclaim_stat(BPF_RECLAIM_STAT_REQUESTS);
+	st.requests_folded = bpf_reclaim_stat(BPF_RECLAIM_STAT_REQUESTS_FOLDED);
+	st.requests_handed_back = bpf_reclaim_stat(BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK);
+	return 0;
+}
+
+/*
+ * A request to reclaim from the cgroup, which the program runs in the calling task. The
+ * scan takes @list folios off the LRU at a time.
+ */
+struct scan_args {
+	__u64 nr_pages;
+	__u32 list;
+	int swappiness;
+};
+
+/* What the request reclaimed, and its own counters. */
+__u64 scan_reclaimed;
+struct {
+	__u64 scanned, entries, gathered, flushes_full, flushes_end, flushes_early, resumed;
+	__u64 relock_failed, relock_mapped, relock_kept;
+} req;
+
+SEC("syscall")
+int scan(struct scan_args *ctx)
+{
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	bool ran;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, ctx->nr_pages, ctx->swappiness, ctx->list);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 3;
+	ran = bpf_reclaim_scan_run(scan);
+	scan_reclaimed = scan->nr_reclaimed;
+	req.scanned = scan->stat[BPF_RECLAIM_STAT_SCANNED];
+	req.entries = scan->stat[BPF_RECLAIM_STAT_ENTRIES];
+	req.gathered = scan->stat[BPF_RECLAIM_STAT_GATHERED];
+	req.flushes_full = scan->stat[BPF_RECLAIM_STAT_FLUSHES_FULL];
+	req.flushes_end = scan->stat[BPF_RECLAIM_STAT_FLUSHES_END];
+	req.flushes_early = scan->stat[BPF_RECLAIM_STAT_FLUSHES_EARLY];
+	req.resumed = scan->stat[BPF_RECLAIM_STAT_RESUMED];
+	req.relock_failed = scan->stat[BPF_RECLAIM_STAT_RELOCK_FAILED];
+	req.relock_mapped = scan->stat[BPF_RECLAIM_STAT_RELOCK_MAPPED];
+	req.relock_kept = scan->stat[BPF_RECLAIM_STAT_RELOCK_KEPT];
+	bpf_reclaim_scan_done(scan);
+	return ran ? 0 : 4;
+}
+
+/*
+ * Requests in the queue "scan". The kernel enters scan_req() with a request that it made
+ * for a memcg over memory.high, in the task that charged. scan_req() gives the request to
+ * the workers of scan_key, runs its scan in line, or ends it, which hands it back. A worker
+ * is a thread that runs scan_work(), which the test binds to scan_req() and to scan_post():
+ * it takes a continuation out and calls it, or gives it back. scan_resume() is the
+ * continuation, in the worker: it runs the scan and ends the request. scan_post() gives a
+ * request of its own to the workers.
+ */
+extern void *bpf_coro_frame_alloc_scan(__u64 size, struct bpf_reclaim_scan *scan) __ksym;
+extern bool bpf_reclaim_scan_enqueue(void *frame, struct bpf_reclaim_scan *scan,
+				     __u32 key) __ksym;
+extern struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont) __ksym;
+
+/* What scan_req() does with a request of the kernel. */
+enum {
+	SCAN_QUEUE,	/* gives it to the workers of scan_key */
+	SCAN_INLINE,	/* runs its scan in the task that charged */
+	SCAN_BACK,	/* ends it: the kernel has the task reclaim */
+};
+/* What scan_work() does with a continuation. */
+enum {
+	WORK_RUN,	/* calls it */
+	WORK_DROP,	/* gives it back */
+};
+__u32 scan_key, scan_mode, work_mode;
+/* By scan_req(): the requests that came, went to the queue, were declined, ran in line. */
+__u64 scan_entered, scan_queued, scan_declined, scan_inline;
+/* By the worker: the continuations that it called and dropped, and what their scans did. */
+__u64 scan_ran, scan_dropped, scan_asked, scan_freed;
+
+static __noinline __used void scan_resume(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	__sync_fetch_and_add(&scan_asked, scan->nr_to_reclaim);
+	if (bpf_reclaim_scan_run(scan)) {
+		__sync_fetch_and_add(&scan_ran, 1);
+		__sync_fetch_and_add(&scan_freed, scan->nr_reclaimed);
+	}
+	bpf_reclaim_scan_done(scan);
+}
+
+static __noinline __used void scan_destroy(void *frame)
+{
+	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_req, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f;
+
+	__sync_fetch_and_add(&scan_entered, 1);
+	switch (scan_mode) {
+	case SCAN_QUEUE:
+		f = bpf_coro_frame_alloc_scan(24, scan);
+		if (!f)
+			break;
+		f[0] = (__u64)scan_resume;
+		f[1] = (__u64)scan_destroy;
+		f[2] = (__u64)scan;
+		if (bpf_reclaim_scan_enqueue(f, scan, scan_key)) {
+			__sync_fetch_and_add(&scan_queued, 1);
+			return;
+		}
+		__sync_fetch_and_add(&scan_declined, 1);
+		break;
+	case SCAN_INLINE:
+		if (bpf_reclaim_scan_run(scan))
+			__sync_fetch_and_add(&scan_inline, 1);
+		break;
+	}
+	bpf_reclaim_scan_done(scan);
+}
+
+/* folio() counts the folios of the cgroup and leaves them to the kernel. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_scan = {
+	.folio = (void *)folio,
+	.scan = (void *)scan_req,
+};
+
+/*
+ * A request of the program for the cgroup, which goes to the workers of scan_key. Returns 0
+ * if it waits there or became part of one that does.
+ */
+SEC("syscall")
+int scan_post(struct scan_args *ctx)
+{
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	__u64 *f;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, ctx->nr_pages, ctx->swappiness, ctx->list);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 3;
+	f = bpf_coro_frame_alloc_scan(24, scan);
+	if (f) {
+		f[0] = (__u64)scan_resume;
+		f[1] = (__u64)scan_destroy;
+		f[2] = (__u64)scan;
+		if (bpf_reclaim_scan_enqueue(f, scan, scan_key))
+			return 0;
+	}
+	bpf_reclaim_scan_done(scan);
+	return 4;
+}
+
+/* One request of scan_key, in the worker. Returns the number that it took out. */
+SEC("syscall")
+int scan_work(void *ctx)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(scan_key);
+
+	if (!cont)
+		return 0;
+	if (work_mode == WORK_DROP) {
+		__sync_fetch_and_add(&scan_dropped, 1);
+		bpf_reclaim_scan_drop(cont);
+		return 1;
+	}
+	coro_resume(cont);
+	return 1;
+}
+
+/*
+ * The policy of the cgroup at memory.high, see mm/bpf_memcontrol.c. With HIGH_ASYNC the
+ * kernel makes a request for the cgroup where a task of it would reclaim, and enters
+ * scan_req() with it.
+ */
+enum {
+	HIGH_NOW,	/* no answer: the task reclaims */
+	HIGH_ASYNC,	/* BPF_MEMCG_HIGH_ASYNC */
+};
+__u32 high_mode;
+/* How often the policy was asked for the cgroup, and answered BPF_MEMCG_HIGH_ASYNC. */
+__u64 high_asked, high_async;
+
+SEC("struct_ops/high_policy")
+__u32 BPF_PROG(high_policy, const struct bpf_memcg_ctx *c)
+{
+	if (c->cgroup_id != cgid)
+		return 0;
+	__sync_fetch_and_add(&high_asked, 1);
+	if (high_mode != HIGH_ASYNC)
+		return 0;
+	__sync_fetch_and_add(&high_async, 1);
+	return BPF_MEMCG_HIGH_ASYNC;
+}
+
+SEC(".struct_ops.link")
+struct bpf_memcg_ops memcg_policy = {
+	.high_policy = (void *)high_policy,
+};
