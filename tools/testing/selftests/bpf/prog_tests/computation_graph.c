@@ -811,6 +811,36 @@ out:
 	computation_graph_cap__destroy(flushes);
 }
 
+/*
+ * The rules for the kfuncs that a graph lists, which the build checks too: a kfunc is listed
+ * once, and it is no edge. Registration runs the same rules, and then looks at the kfunc: it
+ * exists, it takes no invocation, and no other path has it. The module tries to register a
+ * graph for each case, see enum bpf_testmod_graph_list. Two graphs break no rule and fail
+ * later, because their kfunc belongs to the path "testmod_job": they show that the others
+ * fail for what they list.
+ */
+static void test_kfunc_lists(struct computation_graph *skel)
+{
+	static const struct {
+		enum bpf_testmod_graph_list how;
+		int err;
+		const char *what;
+	} lists[] = {
+		{ BPF_TESTMOD_LIST_TAKEN, -EEXIST, "a kfunc of another path" },
+		{ BPF_TESTMOD_LIST_TWICE, -EINVAL, "a kfunc twice" },
+		{ BPF_TESTMOD_LIST_ONLY_EDGE, -EEXIST, "an edge of another path" },
+		{ BPF_TESTMOD_LIST_EDGE, -EINVAL, "a kfunc that is an edge" },
+		{ BPF_TESTMOD_LIST_JOB, -EINVAL, "a kfunc that takes a job" },
+		{ BPF_TESTMOD_LIST_MISSING, -ENOENT, "a function that does not exist" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(lists); i++) {
+		skel->bss->list_how = lists[i].how;
+		ASSERT_EQ(run(skel->progs.graph_lists), lists[i].err, lists[i].what);
+	}
+}
+
 void test_computation_graph(void)
 {
 	struct bpf_link *link = NULL;
@@ -867,6 +897,8 @@ void test_computation_graph(void)
 		test_capability();
 	if (test__start_subtest("listed_kfunc"))
 		test_listed_kfunc();
+	if (test__start_subtest("kfunc_lists"))
+		test_kfunc_lists(skel);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
