@@ -13,6 +13,8 @@
 #include <bpf/bpf_tracing.h>
 #include "bpf_misc.h"
 #include "../test_kmods/bpf_testmod_kfunc.h"
+/* The servers call the frames of schedule_thread(), whose polls wait for a thread. */
+#define NAPI_EXT_SERVES	schedule_thread
 #include "napi_ext_thread.h"
 
 extern void *bpf_coro_frame_alloc_napi(__u64 size, struct napi_struct *napi) __ksym;

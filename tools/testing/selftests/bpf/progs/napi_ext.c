@@ -13,6 +13,8 @@
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 #include "napi_ext.h"
+/* The servers call the frames of schedule(). */
+#define NAPI_EXT_SERVES	schedule
 #include "napi_ext_thread.h"
 
 extern void *bpf_coro_frame_alloc_napi(__u64 size, struct napi_struct *napi) __ksym;
