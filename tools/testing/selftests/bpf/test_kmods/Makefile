@@ -37,6 +37,12 @@ $(foreach m,$(MODULES),$(eval obj-m += $(m:.ko=.o)))
 
 CFLAGS_bpf_testmod.o = -I$(src)
 
+# The build checks the computation graph of bpf_testmod on the host.
+ifneq ($(srctree),)
+computation-graphs := bpf_testmod_graph.h bpf_testmod_item_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
+endif
+
 # When BPF_STRICT_BUILD != 0, a missing KDIR is fatal (the default).
 # When permissive, skip silently.
 PERMISSIVE := $(filter 0,$(BPF_STRICT_BUILD))

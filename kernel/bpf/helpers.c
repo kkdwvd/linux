@@ -2,6 +2,7 @@
 /* Copyright (c) 2011-2014 PLUMgrid, http://plumgrid.com
  */
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
 #include <linux/bpf_unwind.h>
 #include <linux/btf.h>
 #include <linux/bpf-cgroup.h>
@@ -2028,6 +2029,8 @@ static int __bpf_dynptr_read(void *dst, u64 len, const struct bpf_dynptr_kern *s
 		return __bpf_skb_load_bytes(src->data, src->offset + offset, dst, len);
 	case BPF_DYNPTR_TYPE_XDP:
 		return __bpf_xdp_load_bytes(src->data, src->offset + offset, dst, len);
+	case BPF_DYNPTR_TYPE_XDP_FRAME:
+		return __bpf_xdp_frame_load_bytes(src->data, src->offset + offset, dst, len);
 	case BPF_DYNPTR_TYPE_SKB_META:
 		memmove(dst, bpf_skb_meta_pointer(src->data, src->offset + offset), len);
 		return 0;
@@ -2089,6 +2092,10 @@ int __bpf_dynptr_write(const struct bpf_dynptr_kern *dst, u64 offset, void *src,
 		if (flags)
 			return -EINVAL;
 		return __bpf_xdp_store_bytes(dst->data, dst->offset + offset, src, len);
+	case BPF_DYNPTR_TYPE_XDP_FRAME:
+		if (flags)
+			return -EINVAL;
+		return __bpf_xdp_frame_store_bytes(dst->data, dst->offset + offset, src, len);
 	case BPF_DYNPTR_TYPE_SKB_META:
 		return __bpf_skb_meta_store_bytes(dst->data, dst->offset + offset, src,
 						  len, flags);
@@ -2139,6 +2146,7 @@ BPF_CALL_3(bpf_dynptr_data, const struct bpf_dynptr_kern *, ptr, u64, offset, u6
 	case BPF_DYNPTR_TYPE_SKB:
 	case BPF_DYNPTR_TYPE_XDP:
 	case BPF_DYNPTR_TYPE_SKB_META:
+	case BPF_DYNPTR_TYPE_XDP_FRAME:
 		/* skb and xdp dynptrs should use bpf_dynptr_slice / bpf_dynptr_slice_rdwr */
 		return 0;
 	default:
@@ -3224,6 +3232,18 @@ __bpf_kfunc void *bpf_dynptr_slice(const struct bpf_dynptr *p, u64 offset,
 		bpf_xdp_copy_buf(ptr->data, ptr->offset + offset, buffer__nullable, len, false);
 		return buffer__nullable;
 	}
+	case BPF_DYNPTR_TYPE_XDP_FRAME:
+	{
+		void *frame_ptr = bpf_xdp_frame_pointer(ptr->data, ptr->offset + offset, len);
+
+		if (!IS_ERR_OR_NULL(frame_ptr))
+			return frame_ptr;
+
+		if (!buffer__nullable)
+			return NULL;
+		bpf_xdp_frame_copy_buf(ptr->data, ptr->offset + offset, buffer__nullable, len, false);
+		return buffer__nullable;
+	}
 	case BPF_DYNPTR_TYPE_SKB_META:
 		return bpf_skb_meta_pointer(ptr->data, ptr->offset + offset);
 	case BPF_DYNPTR_TYPE_FILE:
@@ -3587,6 +3607,61 @@ __bpf_kfunc void bpf_preempt_disable(void)
 __bpf_kfunc void bpf_preempt_enable(void)
 {
 	preempt_enable();
+}
+
+/**
+ * bpf_local_bh_disable - disable bottom halves on this CPU
+ *
+ * No softirq runs on this CPU until the matching bpf_local_bh_enable(): a packet that arrives
+ * waits for it, and so does a timer. The verifier treats the region as one of
+ * bpf_preempt_disable(): it counts it, the region is a read section of RCU and nests, also with
+ * regions of preemption in either order, the program calls nothing that may sleep in it, and
+ * leaves it before it returns. Where the kernel unwinds the program, the landing pad leaves it,
+ * and leaves a region of a caller around a release that may sleep and enters it again. The pad
+ * restores IRQs first and leaves regions with preemption off before those with bottom halves
+ * off, and enters them again the other way round.
+ *
+ * The region is a read section of RCU for lockdep too: local_bh_disable() alone is one for the
+ * grace period and not for rcu_read_lock_held(), which a kfunc that the verifier allows in the
+ * region may ask.
+ *
+ * A program has few regions open at a time, see BPF_MAX_BH_REGIONS: the softirq count has room
+ * for 127.
+ *
+ * It is called with IRQs on and with no lock held, as bpf_local_bh_enable() is, and on
+ * PREEMPT_RT with preemption on: the verifier sees to it, also for a global function and for the
+ * continuation of a parked coroutine frame, which do not know their caller. So on PREEMPT_RT a
+ * region with preemption off is always inside the region with bottom halves off, and the order of
+ * the pad is the reverse of the program's. Elsewhere the two nest in any order, and any order of
+ * leaving them is right. The verifier does not see the IRQ state of the kernel code that calls a
+ * program: whoever runs code that can call this, a syscall program or a continuation that is
+ * verified as one, runs it with IRQs on and outside hardirq context. The assertion is for a
+ * subsystem that does not.
+ *
+ * On PREEMPT_RT the task stays preemptible in the region and only cannot migrate. With
+ * PREEMPT_RT_NEEDS_BH_LOCK the first call takes the lock of the CPU that softirqs take, which
+ * sleeps, so that no softirq and no other such region of the CPU runs before the last
+ * bpf_local_bh_enable(). Without it nothing is excluded, as for local_bh_disable() anywhere in
+ * such a kernel: softirq handlers run in threads that may preempt the region.
+ */
+__bpf_kfunc void bpf_local_bh_disable(void)
+{
+	lockdep_assert_irqs_enabled();
+	local_bh_disable();
+	rcu_read_lock();
+}
+
+/**
+ * bpf_local_bh_enable - enable bottom halves on this CPU again
+ *
+ * Leaves the region of the last bpf_local_bh_disable(). When it was the outermost one and the
+ * program does not run in softirq context, the softirqs that are pending run before this returns,
+ * also with preemption off where that may be.
+ */
+__bpf_kfunc void bpf_local_bh_enable(void)
+{
+	rcu_read_unlock();
+	local_bh_enable();
 }
 
 struct bpf_iter_bits {
@@ -5361,6 +5436,20 @@ BTF_ID(struct, cgroup)
 BTF_ID(func, bpf_cgroup_release_dtor)
 #endif
 
+/*
+ * A syscall program runs in a task, in a kernel thread that it made or in a callback of softirq
+ * context, never in hardirq context or with IRQs off: bottom halves are its to disable.
+ */
+BTF_KFUNCS_START(bh_btf_ids)
+BTF_ID_FLAGS(func, bpf_local_bh_disable)
+BTF_ID_FLAGS(func, bpf_local_bh_enable)
+BTF_KFUNCS_END(bh_btf_ids)
+
+static const struct btf_kfunc_id_set bh_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set   = &bh_btf_ids,
+};
+
 BTF_KFUNCS_START(common_btf_ids)
 BTF_ID_FLAGS(func, bpf_cast_to_kern_ctx, KF_FASTCALL)
 BTF_ID_FLAGS(func, bpf_rdonly_cast, KF_FASTCALL | KF_PERFMON)
@@ -5457,6 +5546,8 @@ BTF_ID_FLAGS(func, bpf_call_rcu_tasks_trace, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_dynptr_from_file)
 BTF_ID_FLAGS(func, bpf_dynptr_file_discard, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_timer_cancel_async)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_coro_frame_free)
 BTF_KFUNCS_END(common_btf_ids)
 
 static const struct btf_kfunc_id_set common_kfunc_set = {
@@ -5486,6 +5577,7 @@ static int __init kfunc_init(void)
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &generic_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &generic_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &generic_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &bh_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_CGROUP_SKB, &generic_kfunc_set);
 	ret = ret ?: register_btf_id_dtor_kfuncs(generic_dtors,
 						  ARRAY_SIZE(generic_dtors),
@@ -5514,6 +5606,230 @@ void *__bpf_dynptr_data_rw(const struct bpf_dynptr_kern *ptr, u64 len)
 	if (__bpf_dynptr_is_rdonly(ptr))
 		return NULL;
 	return (void *)__bpf_dynptr_data(ptr, len);
+}
+
+/*
+ * Which fields of a value with @rec hold a parked coroutine frame, see kernel/bpf/coro.c, or
+ * lead to one: a kptr field of the type of such a frame, a kptr field that points to an
+ * allocated object with such a field, a list or an rbtree with such nodes, and so on from
+ * there. A parked frame takes no reference on its program, and whoever takes one out of a map
+ * may call it: the map is for the program whose frames they are and for the programs that hold
+ * that one, see claim_coro_maps() in verifier.c.
+ *
+ * A list or an rbtree counts if a bpf_spin_lock guards it. No other one takes nodes that can
+ * hold a frame, see __process_kf_arg_ptr_to_graph_root() in verifier.c: nothing empties it
+ * when its value or its program goes, see bpf_obj_free_fields().
+ */
+
+/* that many records without memory of its own, see bpf_obj_free_parked() */
+#define BPF_PARKED_FEW_RECS	32
+
+/*
+ * The records that a search has been in, each once. @grows: the caller can sleep, and the
+ * search is exact unless memory runs out, which @nomem says then.
+ */
+struct bpf_parked_seen {
+	const struct btf_record **recs;
+	int cnt, cap;
+	bool grows;
+	bool nomem;
+	const struct btf_record *few[BPF_PARKED_FEW_RECS];
+};
+
+static void parked_seen_init(struct bpf_parked_seen *seen, bool grows)
+{
+	seen->recs = seen->few;
+	seen->cnt = 0;
+	seen->cap = ARRAY_SIZE(seen->few);
+	seen->grows = grows;
+	seen->nomem = false;
+}
+
+static void parked_seen_free(struct bpf_parked_seen *seen)
+{
+	if (seen->recs != seen->few)
+		kvfree(seen->recs);
+}
+
+/* Put @rec on the list unless it is there. False: there is no room, the search cannot go on. */
+static bool parked_seen_visit(struct bpf_parked_seen *seen, const struct btf_record *rec)
+{
+	const struct btf_record **recs;
+	int i;
+
+	if (IS_ERR_OR_NULL(rec))
+		return true;
+	for (i = 0; i < seen->cnt; i++)
+		if (seen->recs[i] == rec)
+			return true;
+	if (seen->cnt == seen->cap) {
+		if (!seen->grows)
+			return false;
+		recs = kvmalloc_array(seen->cap, 2 * sizeof(*recs),
+				      GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+		if (!recs) {
+			seen->nomem = true;
+			return false;
+		}
+		memcpy(recs, seen->recs, seen->cnt * sizeof(*recs));
+		parked_seen_free(seen);
+		seen->recs = recs;
+		seen->cap *= 2;
+	}
+	seen->recs[seen->cnt++] = rec;
+	return true;
+}
+
+/*
+ * True if @field of a value with @rec holds a parked frame itself. Else *@next is the record of
+ * what it points to or of its nodes, NULL if there is nothing to look into.
+ */
+static bool field_is_parked(const struct btf_record *rec, const struct btf_field *field,
+			    const struct btf_record **next)
+{
+	const struct btf_struct_meta *meta;
+
+	*next = NULL;
+	switch (field->type) {
+	case BPF_KPTR_REF:
+		if (btf_is_kernel(field->kptr.btf))
+			return bpf_coro_is_parked_dtor(field->kptr.dtor);
+		meta = btf_find_struct_meta(field->kptr.btf, field->kptr.btf_id);
+		*next = meta ? meta->record : NULL;
+		return false;
+	case BPF_LIST_HEAD:
+	case BPF_RB_ROOT:
+		if (rec->spin_lock_off >= 0)
+			*next = field->graph_root.value_rec;
+		return false;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Does @field of a value with @rec hold a parked frame, or lead to one? The records on the
+ * list of @seen were found to lead to none and are not looked into again, and so is every
+ * record that this search adds if it finds none. If it finds one it has stopped there: the
+ * caller empties the list before the next search.
+ * Without room for a record the answer is yes: for a search that grows that is no memory.
+ */
+static bool field_holds_parked(const struct btf_record *rec, const struct btf_field *field,
+			       struct bpf_parked_seen *seen)
+{
+	const struct btf_record *next, *cur;
+	int i, n = seen->cnt;
+
+	if (field_is_parked(rec, field, &next) || !parked_seen_visit(seen, next))
+		return true;
+	for (; n < seen->cnt; n++) {
+		cur = seen->recs[n];
+		for (i = 0; i < cur->cnt; i++)
+			if (field_is_parked(cur, &cur->fields[i], &next) ||
+			    !parked_seen_visit(seen, next))
+				return true;
+	}
+	return false;
+}
+
+/*
+ * Can a value with @rec hold a parked frame? 1 if so, 0 if not, -ENOMEM if the search had no
+ * memory to tell. It may sleep.
+ */
+int bpf_record_holds_parked(const struct btf_record *rec)
+{
+	struct bpf_parked_seen seen;
+	bool holds = false;
+	int i;
+
+	if (IS_ERR_OR_NULL(rec))
+		return 0;
+	parked_seen_init(&seen, true);
+	for (i = 0; i < rec->cnt && !holds; i++)
+		holds = field_holds_parked(rec, &rec->fields[i], &seen);
+	parked_seen_free(&seen);
+	return seen.nomem ? -ENOMEM : holds;
+}
+
+/*
+ * The same for each field, as a bitmap by index in @rec->fields that the caller frees. NULL if
+ * there is no memory for it. It may sleep.
+ */
+unsigned long *bpf_record_parked_fields(const struct btf_record *rec)
+{
+	struct bpf_parked_seen seen;
+	unsigned long *fields;
+	int i;
+
+	fields = bitmap_zalloc(rec->cnt, GFP_KERNEL);
+	if (!fields)
+		return NULL;
+	parked_seen_init(&seen, true);
+	for (i = 0; i < rec->cnt && !seen.nomem; i++) {
+		if (!field_holds_parked(rec, &rec->fields[i], &seen))
+			continue;
+		__set_bit(i, fields);
+		/* the search stopped at the frame: what it saw on the way may lead to one */
+		seen.cnt = 0;
+	}
+	parked_seen_free(&seen);
+	if (seen.nomem) {
+		bitmap_free(fields);
+		return NULL;
+	}
+	return fields;
+}
+
+/*
+ * Give the parked frames that the value @obj with @rec holds to the kernel to destroy, see
+ * bpf_coro_prog_release(): those in its fields, and with the objects that its fields point to
+ * and the lists and rbtrees that it has, if their type can hold a frame, all that is in them.
+ * @fields is bpf_record_parked_fields() of @rec, or NULL to ask for each field, where there
+ * was no memory for that: here is none either, and a field whose types are more than
+ * BPF_PARKED_FEW_RECS is taken to lead to a frame. The program that used them is gone, and the
+ * caller has disabled migration, see __bpf_obj_drop_impl().
+ */
+void bpf_obj_free_parked(const struct btf_record *rec, void *obj, const unsigned long *fields)
+{
+	const struct btf_struct_meta *meta;
+	struct bpf_parked_seen seen;
+	const struct btf_field *field;
+	void *ptr, *p;
+	int i;
+
+	for (i = 0; i < rec->cnt; i++) {
+		field = &rec->fields[i];
+		if (fields) {
+			if (!test_bit(i, fields))
+				continue;
+		} else {
+			parked_seen_init(&seen, false);
+			if (!field_holds_parked(rec, field, &seen))
+				continue;
+		}
+		ptr = obj + field->offset;
+		switch (field->type) {
+		case BPF_KPTR_REF:
+			p = (void *)xchg((unsigned long *)ptr, 0);
+			if (!p)
+				break;
+			if (btf_is_kernel(field->kptr.btf)) {
+				field->kptr.dtor(p);
+				break;
+			}
+			meta = btf_find_struct_meta(field->kptr.btf, field->kptr.btf_id);
+			__bpf_obj_drop_impl(p, meta ? meta->record : NULL, false);
+			break;
+		case BPF_LIST_HEAD:
+			bpf_list_head_free(field, ptr, obj + rec->spin_lock_off);
+			break;
+		case BPF_RB_ROOT:
+			bpf_rb_root_free(field, ptr, obj + rec->spin_lock_off);
+			break;
+		default:
+			break;
+		}
+	}
 }
 
 void bpf_map_free_internal_structs(struct bpf_map *map, void *val)
