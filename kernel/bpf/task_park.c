@@ -209,6 +209,7 @@ int bpf_task_wake_direct(struct task_struct *task)
 	xchg(&task->bpf_wake_pending, 1);
 	return wake_up_state(task, TASK_INTERRUPTIBLE);
 }
+EXPORT_SYMBOL_GPL(bpf_task_wake_direct);
 
 __bpf_kfunc_start_defs();
 

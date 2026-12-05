@@ -35,4 +35,8 @@ nvme-fc-y				+= fc.o
 
 nvme-tcp-y				+= tcp.o
 
+# The computation graph of the requests that BPF programs see, checked by the build.
+computation-graphs			:= tcp_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
+
 nvme-apple-y				+= apple.o
