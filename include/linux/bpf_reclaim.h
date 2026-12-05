@@ -56,7 +56,7 @@ enum bpf_reclaim_outcome {
  *	must be to call bpf_reclaim_write(). Folios of the staged batch are locked while
  *	it runs, so it should sleep in bpf_reclaim_write() only.
  * @scan: the kernel has made a request to reclaim from a memcg that is over memory.high,
- *	see reclaim_ext_request(). The request is at the
+ *	because a policy of the memcg answered BPF_MEMCG_HIGH_ASYNC. The request is at the
  *	node "requested" of the path "reclaim_scan". The code gives it to a worker with
  *	bpf_reclaim_scan_enqueue(), runs it with bpf_reclaim_scan_run(), or ends it with
  *	bpf_reclaim_scan_done(), which hands it back: the task reclaims as without a

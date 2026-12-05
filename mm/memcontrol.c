@@ -29,6 +29,8 @@
 #include <linux/page_counter.h>
 #include <linux/memcontrol.h>
 #include <linux/bpf_memcontrol.h>
+#include <linux/bpf_reclaim.h>
+#include <linux/bpf-cgroup.h>
 #include <linux/cgroup.h>
 #include <linux/cpuset.h>
 #include <linux/sched/mm.h>
@@ -2612,6 +2614,74 @@ static unsigned long calculate_high_delay(unsigned int nr_pages,
 }
 
 /*
+ * Ask the policies of @memcg where the task would reclaim for memory.high.
+ * If one answers BPF_MEMCG_HIGH_ASYNC, make a request to reclaim from the
+ * first memcg over memory.high and give it to the reclaim extension.
+ *
+ * Returns true if the extension took the request, or nothing is over
+ * memory.high any more. The task reclaims nothing then, and has paid the
+ * penalty for the overage that is left, as it would after its own reclaim.
+ * Returns false if the task reclaims as it does without a policy: no policy
+ * answered ASYNC, no extension took the request, or the task may not enter
+ * the filesystem here, where the code of the extension may sleep and scan.
+ */
+static noinline bool mem_cgroup_high_async(struct mem_cgroup *memcg,
+					   unsigned int nr_pages,
+					   gfp_t gfp_mask)
+{
+	unsigned long penalty_jiffies, pflags;
+	struct mem_cgroup *over, *high;
+	bool taken;
+
+	if ((gfp_mask & GFP_KERNEL) != GFP_KERNEL)
+		return false;
+	/* the first memcg over memory.high or swap.high, as the charge has it */
+	for (over = memcg; over; over = parent_mem_cgroup(over))
+		if (page_counter_read(&over->memory) >
+		    READ_ONCE(over->memory.high) ||
+		    page_counter_read(&over->swap) > READ_ONCE(over->swap.high))
+			break;
+	if (!(bpf_memcg_high_policy(memcg, over, gfp_mask) &
+	      BPF_MEMCG_HIGH_ASYNC))
+		return false;
+
+	/* and the first one that reclaim helps, where reclaim_high() starts */
+	for (high = memcg; high; high = parent_mem_cgroup(high))
+		if (page_counter_read(&high->memory) >
+		    READ_ONCE(high->memory.high))
+			break;
+	if (high) {
+		if (!reclaim_ext_on())
+			return false;
+		/*
+		 * scan() of the extension is code of a program as well: a
+		 * charge in it does not ask the policies, and so does not
+		 * get here again.
+		 */
+		current->in_bpf_memcg = 1;
+		taken = reclaim_ext_request(high, nr_pages);
+		current->in_bpf_memcg = 0;
+		if (!taken)
+			return false;
+	}
+
+	current->memcg_nr_pages_over_high = 0;
+	if (task_is_dying())
+		return true;
+	penalty_jiffies = calculate_high_delay(nr_pages,
+					       mem_find_max_overage(memcg));
+	penalty_jiffies += calculate_high_delay(nr_pages,
+						swap_find_max_overage(memcg));
+	penalty_jiffies = min(penalty_jiffies, MEMCG_MAX_HIGH_DELAY_JIFFIES);
+	if (penalty_jiffies <= HZ / 100)
+		return true;
+	psi_memstall_enter(&pflags);
+	schedule_timeout_killable(penalty_jiffies);
+	psi_memstall_leave(&pflags);
+	return true;
+}
+
+/*
  * Reclaims memory over the high limit. Called directly from
  * try_charge() (context permitting), as well as from the userland
  * return path where reclaim is always able to block.
@@ -2627,6 +2697,9 @@ void __mem_cgroup_handle_over_high(gfp_t gfp_mask)
 	bool in_retry = false;
 
 	memcg = get_mem_cgroup_from_mm(current->mm);
+	if (cgroup_bpf_enabled(CGROUP_MEMCG_OPS) &&
+	    mem_cgroup_high_async(memcg, nr_pages, gfp_mask))
+		goto out;
 	current->memcg_nr_pages_over_high = 0;
 
 retry_reclaim:
@@ -2719,7 +2792,8 @@ static bool bpf_memcg_high_defer(struct mem_cgroup *memcg,
 {
 	u32 req = bpf_memcg_high_policy(memcg, over_limit, gfp_mask);
 
-	return req & BPF_MEMCG_HIGH_DEFER_INLINE;
+	/* someone else reclaims for the memcg: not here either */
+	return req & (BPF_MEMCG_HIGH_DEFER_INLINE | BPF_MEMCG_HIGH_ASYNC);
 }
 
 static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,

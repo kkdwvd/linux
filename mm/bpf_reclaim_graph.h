@@ -96,7 +96,7 @@
  * requested
  *	A program has made the request with bpf_reclaim_request(), which says how many
  *	pages to reclaim and how many folios a list has. Or the kernel has made it for a
- *	memcg that is over memory.high, see reclaim_ext_request() in mm/bpf_reclaim.c, and
+ *	memcg that is over memory.high and whose policy answered BPF_MEMCG_HIGH_ASYNC, and
  *	enters bpf_reclaim_ops.scan() with it, in the task that charged. The request holds
  *	nothing.
  *	- bpf_reclaim_scan_run() runs the kernel's scan in the calling task, and moves the
