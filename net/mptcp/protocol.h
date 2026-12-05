@@ -392,6 +392,7 @@ struct mptcp_sock {
 	struct list_head backlog_list;	/* protected by the data lock */
 	u32		backlog_len;
 	u32		backlog_unaccounted;
+	u32		copy;		/* SOCK_COPY_CONF() of a send, 0 for none */
 };
 
 #define mptcp_data_lock(sk) spin_lock_bh(&(sk)->sk_lock.slock)
@@ -863,6 +864,9 @@ int mptcp_subflow_create_socket(struct sock *sk, unsigned short family,
 void mptcp_info2sockaddr(const struct mptcp_addr_info *info,
 			 struct sockaddr_storage *addr,
 			 unsigned short family);
+#ifdef CONFIG_BPF_SYSCALL
+void mptcp_set_copy(struct mptcp_sock *msk, u32 conf);
+#endif
 struct mptcp_sched_ops *mptcp_sched_find(const char *name);
 int mptcp_validate_scheduler(struct mptcp_sched_ops *sched);
 int mptcp_register_scheduler(struct mptcp_sched_ops *sched);
