@@ -1330,6 +1330,8 @@ enum {
 	NAPI_TEST_RX,
 	/* schedule the NAPI once, and do not wait for its poll */
 	NAPI_TEST_SCHED,
+	/* as NAPI_TEST_TAIL, and the upper half says milliseconds */
+	NAPI_TEST_TAIL_MS,
 };
 
 /* What a poll receives */
@@ -1467,8 +1469,12 @@ static int napi_test_poll(struct napi_struct *napi, int budget)
 	} else {
 		napi_test_missed = false;
 	}
-	if (!napi_complete_done(napi, work) && READ_ONCE(napi_test_tail_us))
-		udelay(READ_ONCE(napi_test_tail_us));
+	if (!napi_complete_done(napi, work) && READ_ONCE(napi_test_tail_us)) {
+		u32 us = READ_ONCE(napi_test_tail_us);
+
+		mdelay(us / 1000);
+		udelay(us % 1000);
+	}
 	atomic_set(&napi_test_in_poll, 0);
 	atomic64_inc(&napi_test_polls);
 	if (wq_has_sleeper(&napi_test_wq))
@@ -1592,6 +1598,9 @@ __bpf_kfunc s64 bpf_kfunc_napi_test_ctl(u32 op)
 		break;
 	case NAPI_TEST_TAIL:
 		WRITE_ONCE(napi_test_tail_us, op >> 16);
+		break;
+	case NAPI_TEST_TAIL_MS:
+		WRITE_ONCE(napi_test_tail_us, (op >> 16) * 1000);
 		break;
 	case NAPI_TEST_OVERLAPS:
 		ret = atomic64_read(&napi_test_overlaps);

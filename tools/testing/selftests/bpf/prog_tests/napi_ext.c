@@ -55,6 +55,7 @@ enum {
 	NAPI_TEST_OVERLAPS,
 	NAPI_TEST_RX,
 	NAPI_TEST_SCHED,
+	NAPI_TEST_TAIL_MS,
 };
 
 /* The budget of the test NAPI: the work of a poll that wants another one */
@@ -1400,6 +1401,169 @@ out:
 	server_stop(&thr, id);
 }
 
+/* The thread of the test NAPI serves one schedule in one turn, and does not ask for the result */
+static void one_turn(struct napi_ext_null *drv, const char *what)
+{
+	__u64 resumed = ext->bss->thread_resumed;
+
+	*thr.paused = 0;
+	*thr.polls_too = 0;
+	ext->bss->mode = MODE_THREAD;
+	ASSERT_GT(run_null(drv->progs.test_run, 1, NULL), 0, what);
+	wait_ge(&ext->bss->thread_resumed, resumed + 1, what);
+	/* the thread is through with the turn, and parks */
+	usleep(50000);
+}
+
+/*
+ * What the kernel forgets. A turn of the thread leaves the result of its poll for the next
+ * bpf_napi_poll() of the thread. The result is of a poll that the thread ran. Where the
+ * kernel takes the NAPI, or a poll of it, from the thread, softirq polls after that turn,
+ * and the result is no answer to the thread's next call: the kernel forgets it. Each poll
+ * of the test NAPI receives three packets, so a result that was kept would say 3.
+ */
+static void forgotten(struct napi_ext_null *drv, int id)
+{
+	__u64 total, ok, enqueued;
+
+	if (!server_start(&thr, id))
+		goto out;
+	ext->bss->thread_cont = 0;
+	ext->bss->repoll_set = 0;
+	run_null(drv->progs.test_ctl, NAPI_TEST_RX | 3 << 16, NULL);
+
+	/*
+	 * the watchdog: a poll is pending natively at the thread, which does not poll. The
+	 * kernel takes the scheduling from the thread after a second, and softirq polls.
+	 */
+	one_turn(drv, "a turn, before the watchdog");
+	*thr.paused = 1;
+	ext->bss->mode = MODE_AT;
+	ext->bss->where = BPF_NAPI_THREAD;
+	total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	wait_polls(drv, total + 1, "polled by softirq, behind the watchdog");
+	ok = thr.ok[CALL_EMPTY];
+	*thr.paused = 0;
+	ask("ask, behind the watchdog");
+	ASSERT_EQ(thr.last[CALL_EMPTY], -ECANCELED, "no result behind the watchdog");
+	ASSERT_EQ(thr.ok[CALL_EMPTY], ok, "results behind the watchdog");
+	*thr.polls_too = 0;
+	/* a bind gives the scheduling back */
+	if (!ASSERT_OK(run_prog(thr.bind_server, 0, id, 0), "bind_server, behind the watchdog"))
+		goto out;
+
+	/*
+	 * a detach: a poll waits in the queue for the thread, which does not serve. The
+	 * kernel takes that poll back, and softirq polls before the detach returns.
+	 */
+	one_turn(drv, "a turn, before the detach");
+	*thr.paused = 1;
+	enqueued = ext->bss->thread_enqueued;
+	total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	ASSERT_EQ(ext->bss->thread_enqueued, enqueued + 1, "waits in the queue, before the detach");
+	detach();
+	wait_polls(drv, total + 1, "polled by softirq, at the detach");
+	ok = thr.ok[CALL_EMPTY];
+	*thr.paused = 0;
+	ask("ask, behind the detach");
+	ASSERT_EQ(thr.last[CALL_EMPTY], -EAGAIN, "no result behind the detach");
+	ASSERT_EQ(thr.ok[CALL_EMPTY], ok, "results behind the detach");
+	*thr.polls_too = 0;
+	if (!attach())
+		goto out;
+
+	/* a turn whose result nothing took away is still there for the thread */
+	one_turn(drv, "a turn, kept");
+	ok = thr.ok[CALL_EMPTY];
+	ask("ask, kept");
+	ASSERT_EQ(thr.last[CALL_EMPTY], 3, "the result of the turn");
+	ASSERT_EQ(thr.ok[CALL_EMPTY], ok + 1, "results, kept");
+	*thr.polls_too = 0;
+	ASSERT_OK(server_stop(&thr, id), "stop_server, forgotten");
+out:
+	run_null(drv->progs.test_ctl, NAPI_TEST_RX, NULL);
+	server_stop(&thr, id);
+}
+
+/*
+ * A NAPI that moves to another thread during a continuation's poll. The thread of the NAPI
+ * calls the continuation, which is in the driver's poll when the NAPI is bound to a thread
+ * of the pool. The poll finds a schedule that was missed, so the NAPI is pending natively
+ * when the poll is over. The result of the turn is for the thread of the NAPI, and the
+ * thread that polled is not that any more: the turn leaves none. The new thread polls what
+ * is pending natively, and its call is a poll of its own. The old thread has no result
+ * either. Each poll receives three packets, so a result would say 3 without a poll.
+ * Nothing runs on a machine with one CPU, where the bind cannot run during the poll.
+ */
+static void rebound(struct napi_ext_null *drv, int id)
+{
+	__u64 total, resumed, of_pool, work, ok;
+	cpu_set_t old, one;
+
+	if (libbpf_num_possible_cpus() < 2)
+		return;
+	sched_getaffinity(0, sizeof(old), &old);
+	CPU_ZERO(&one);
+	CPU_SET(0, &one);
+	if (!ASSERT_OK(sched_setaffinity(0, sizeof(one), &one), "this task on a CPU, rebound"))
+		return;
+	if (!server_start(&thr, id))
+		goto out;
+	SYS_NOFAIL("for p in $(pgrep '^bpfk/'); do taskset -pc 1 $p > /dev/null; done");
+	pool->bss->paused[0] = 1;
+	*thr.polls_too = 0;
+	ext->bss->thread_cont = 0;
+	ext->bss->repoll_set = 0;
+	ext->bss->decline_native = 1;
+	ext->bss->mode = MODE_THREAD;
+	run_null(drv->progs.test_ctl, NAPI_TEST_RX | 3 << 16, NULL);
+	/* the poll stays in the driver for half a second behind the completion that fails */
+	run_null(drv->progs.test_ctl, NAPI_TEST_TAIL_MS | 500 << 16, NULL);
+	run_null(drv->progs.test_ctl, NAPI_TEST_MISS, NULL);
+
+	total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
+	resumed = ext->bss->thread_resumed;
+	of_pool = pool->bss->polls[0];
+	work = pool->bss->work[0];
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	wait_ge(&ext->bss->thread_resumed, resumed + 1, "the continuation runs");
+	if (!ASSERT_OK(run_prog(pool->progs.bind_napi, 0, id, 0), "bind in the poll"))
+		goto out;
+	ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), total,
+		  "the poll is not over at the bind");
+	wait_polls(drv, total + 1, "the poll of the continuation");
+	usleep(50000);
+	ASSERT_EQ(pool->bss->polls[0], of_pool, "calls of the new thread, paused");
+
+	/* the new thread polls what the poll found missed */
+	pool->bss->paused[0] = 0;
+	ASSERT_GE(run_prog(pool->progs.wake_poller, 0, 0, 0), 0, "wake_poller, rebound");
+	wait_polls(drv, total + 2, "the poll of the new thread");
+	usleep(50000);
+	ASSERT_EQ(pool->bss->polls[0], of_pool + 1, "calls of the new thread");
+	ASSERT_EQ(pool->bss->work[0], work + 3, "work of the new thread");
+
+	/* the old thread asks: the NAPI is not its own, and nothing is pending */
+	ok = thr.ok[CALL_EMPTY];
+	ask("ask, rebound");
+	ASSERT_EQ(thr.last[CALL_EMPTY], -EAGAIN, "no result for the old thread");
+	ASSERT_EQ(thr.ok[CALL_EMPTY], ok, "results of the old thread");
+	ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), total + 2, "polls, rebound");
+	ASSERT_OK(run_prog(pool->progs.unbind_napi, 0, id, 0), "unbind from the pool, rebound");
+	ASSERT_OK(server_stop(&thr, id), "stop_server, rebound");
+out:
+	pool->bss->paused[0] = 0;
+	ext->bss->decline_native = 0;
+	run_null(drv->progs.test_ctl, NAPI_TEST_NO_MISS, NULL);
+	run_null(drv->progs.test_ctl, NAPI_TEST_TAIL, NULL);
+	run_null(drv->progs.test_ctl, NAPI_TEST_RX, NULL);
+	run_prog(pool->progs.unbind_napi, 0, id, 0);
+	server_stop(&thr, id);
+	sched_setaffinity(0, sizeof(old), &old);
+}
+
 /*
  * What a device does with its NAPIs while an extension is about. One that it adds has the
  * extension if the device has it, whatever its memory was before: a driver that reopens
@@ -1444,6 +1608,8 @@ static void test_device(void)
 	ASSERT_OK(run_prog(pool->progs.unbind_napi, 0, id, 0), "unbind");
 	queue_thread_device(drv, id);
 	looked(drv, id);
+	forgotten(drv, id);
+	rebound(drv, id);
 	ext->bss->mode = MODE_ENQUEUE;
 	ext->bss->where = BPF_NAPI_SOFTIRQ;
 
