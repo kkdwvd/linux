@@ -14,6 +14,7 @@
 #include <sched.h>
 #include <linux/magic.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/swap.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
@@ -974,6 +975,8 @@ static pthread_t piece_threads[PIECE_EXEC_MAX];
 static int piece_nr;
 static bool piece_stop;
 static __u64 piece_rounds, piece_failed;
+/* For a measurement: an executor asks again without a rest. */
+static bool piece_busy;
 
 static void *piece_executor(void *arg)
 {
@@ -986,7 +989,7 @@ static void *piece_executor(void *arg)
 			__sync_fetch_and_add(&piece_failed, 1);
 		else if (opts.retval)
 			__sync_fetch_and_add(&piece_rounds, 1);
-		else
+		else if (!piece_busy)
 			usleep(50);
 	}
 	return NULL;
@@ -1030,6 +1033,7 @@ struct piece_run {
 	__u64 each;		/* the pages of one */
 	struct stats d;		/* the counters of the kernel over the reclaim */
 	double secs;		/* how long the reclaim took */
+	long sleeps;		/* how often the reclaiming task went to sleep in it */
 	bool intact;		/* the child found its memory as it had written it */
 };
 
@@ -1040,6 +1044,7 @@ struct piece_how {
 	bool huge;		/* in THPs */
 	int folio_kb;		/* or in large folios of this size, below that of a THP */
 	bool spin;		/* with a thread that runs, so that an unmap leaves a flush */
+	bool exact;		/* ask for the size of the child, and not for twice as much */
 	bool zswap;		/* with zswap on */
 	__u32 nr, here;		/* the pieces that folio_cut() asks for, and those it leaves */
 	__u32 key;
@@ -1110,6 +1115,7 @@ static bool pieces_run(const struct piece_how *how, struct piece_run *r, const c
 	struct bpf_link *link = NULL, *kp = NULL;
 	struct stats before;
 	struct timespec t0, t1;
+	struct rusage u0, u1;
 	bool ran = false, paired = false, sized = false;
 	pthread_t second;
 	struct child c;
@@ -1157,8 +1163,8 @@ static bool pieces_run(const struct piece_how *how, struct piece_run *r, const c
 	if (!pieces_attach(how, &link, &kp))
 		goto out;
 	stats_read(&before);
-	/* Twice the size leaves nothing of the child. */
-	snprintf(what, sizeof(what), "%zuM", 2 * how->size / MB);
+	/* Twice the size leaves nothing of the child. The size ends when it is reclaimed. */
+	snprintf(what, sizeof(what), "%zuM", (how->exact ? 1 : 2) * how->size / MB);
 	if (how->pair) {
 		pair_go = false;
 		pair_what = what;
@@ -1167,14 +1173,17 @@ static bool pieces_run(const struct piece_how *how, struct piece_run *r, const c
 			goto out;
 		pair_go = true;
 	}
+	getrusage(RUSAGE_THREAD, &u0);
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	err = reclaim(what);
 	clock_gettime(CLOCK_MONOTONIC, &t1);
+	getrusage(RUSAGE_THREAD, &u1);
 	if (paired)
 		pthread_join(second, NULL);
 	piece_executors_stop();
 	stats_delta(&r->d, &before);
 	r->secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+	r->sleeps = u1.ru_nvcsw - u0.ru_nvcsw;
 	ASSERT_TRUE(!err || err == -EAGAIN, name);
 check:
 	ASSERT_EQ(piece_failed, 0, name);
@@ -1659,6 +1668,101 @@ static void test_pieces_record(void)
 	ASSERT_GE(r.d.v[S_ZSWPOUT], r.thps * r.each, name);
 	ASSERT_EQ(r.d.v[S_PSWPOUT], 0, name);
 	ASSERT_TRUE(r.intact, name);
+}
+
+#define MAX_PIECE_ROUNDS 31
+
+static int cmp_secs(const void *a, const void *b)
+{
+	double x = *(const double *)a, y = *(const double *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * What pieces gain: the megabytes of THPs that one task reclaims into zswap for each second,
+ * with every folio written whole in the task, and with every folio cut into pieces that
+ * executors store beside the task. The executors ask without a rest, so that no wake-up is
+ * in the numbers: the extension of the test wakes nobody. The scanning task keeps one piece
+ * and takes back what the executors did not get to.
+ *
+ * By default this runs once on little memory, as a test that the knobs work.
+ * RECLAIM_EXT_PIECES=full runs RECLAIM_EXT_ROUNDS rounds on RECLAIM_EXT_MB megabytes, and
+ * writes a line for each run to the file RECLAIM_EXT_OUT. It is a measurement on a kernel
+ * that was built for one, and a default kernel is not.
+ */
+static void test_pieces_cost(void)
+{
+	static const struct {
+		const char *arm;
+		__u32 nr;
+		int execs;
+	} arms[] = {
+		{ "whole", 0, 0 },
+		{ "pieces-0", 8, 0 },
+		{ "pieces-1", 8, 1 },
+		{ "pieces-2", 8, 2 },
+		{ "pieces-4", 8, 4 },
+		{ "pieces-6", 16, 6 },
+	};
+	bool full = getenv("RECLAIM_EXT_PIECES") && !strcmp(getenv("RECLAIM_EXT_PIECES"), "full");
+	int rounds = full && getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 1;
+	size_t mb = full && getenv("RECLAIM_EXT_MB") ? atoi(getenv("RECLAIM_EXT_MB")) : 16;
+	FILE *f = full && getenv("RECLAIM_EXT_OUT") ? fopen(getenv("RECLAIM_EXT_OUT"), "w") : NULL;
+	static double secs[ARRAY_SIZE(arms)][MAX_PIECE_ROUNDS], mbs[ARRAY_SIZE(arms)];
+	typeof(*piece_stats()) *ps;
+	struct piece_run r;
+	int i, round;
+
+	if (rounds < 1 || rounds > MAX_PIECE_ROUNDS)
+		rounds = 1;
+	piece_busy = true;
+	/* The arms in turn, so that what drifts drifts for all. */
+	for (round = 0; round < rounds; round++) {
+		for (i = 0; i < ARRAY_SIZE(arms); i++) {
+			struct piece_how how = {
+				.map = skel->maps.reclaim_ext_cut, .size = mb * MB, .huge = true,
+				.exact = true, .zswap = true, .nr = arms[i].nr, .here = 1,
+				.execs = arms[i].execs, .mode = PIECE_RUN, .fail_first = -1,
+			};
+
+			/* The test has CPU 0, and each executor a CPU of its own. */
+			if (arms[i].execs > nr_cpus - 1)
+				continue;
+			if (!pieces_run(&how, &r, arms[i].arm))
+				goto out;
+			ps = piece_stats();
+			ASSERT_TRUE(r.intact, arms[i].arm);
+			ASSERT_EQ(ps->failed, 0, arms[i].arm);
+			/* All of the THPs but the last, if the small folios came first. */
+			if (arms[i].nr)
+				ASSERT_GE(ps->cuts + 1, r.thps, arms[i].arm);
+			else
+				ASSERT_EQ(ps->cuts, 0, arms[i].arm);
+			mbs[i] = r.d.v[S_ZSWPOUT] * page_size / (double)MB;
+			secs[i][round] = r.secs;
+			if (f)
+				fprintf(f, "%s round %d: %lld thps %.1f MB %.2f ms %.0f MB/s, "
+					"pieces %llu left %llu run %llu taken_back %llu, "
+					"sleeps %ld\n",
+					arms[i].arm, round, r.thps, mbs[i], r.secs * 1e3,
+					mbs[i] / r.secs, ps->pieces, skel->bss->piece_left, ps->run,
+					ps->taken_back, r.sleeps);
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(arms); i++) {
+		if (arms[i].execs > nr_cpus - 1)
+			continue;
+		qsort(secs[i], rounds, sizeof(secs[i][0]), cmp_secs);
+		fprintf(f ?: stderr, "%s: %d rounds of %.0f MB, median %.2f ms %.0f MB/s, "
+			"range %.2f-%.2f ms\n", arms[i].arm, rounds, mbs[i],
+			secs[i][rounds / 2] * 1e3, mbs[i] / secs[i][rounds / 2],
+			secs[i][0] * 1e3, secs[i][rounds - 1] * 1e3);
+	}
+out:
+	piece_busy = false;
+	if (f)
+		fclose(f);
 }
 
 /* Code that the kernel unwinds, by bpf_throw() and where its stack runs out. */
@@ -4519,6 +4623,8 @@ void serial_test_reclaim_ext(void)
 		test_cost();
 	if (test__start_subtest("batch_cost"))
 		test_batch_cost();
+	if (test__start_subtest("pieces_cost"))
+		test_pieces_cost();
 	if (test__start_subtest("gather_lost"))
 		test_gather_lost();
 	if (test__start_subtest("gather_plain"))
