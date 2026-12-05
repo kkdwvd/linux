@@ -1895,7 +1895,6 @@ static void nvme_xrp_run(struct bpf_xrp_req *req, void *frame, const void *block
 	req->block = block;
 	req->state = XRP_REQ_RUNS;
 	bpf_coro_run(frame);
-	req->block = NULL;
 }
 
 /*
@@ -1908,6 +1907,8 @@ static void nvme_xrp_take_back(struct bpf_xrp_req *req, void *frame)
 	/* A frame that is not doomed has the reference on req->prog, which bpf_coro_destroy() puts. */
 	if (!req->doomed)
 		req->prog = NULL;
+	/* A destroy function has no block, see bpf_xrp_data(). */
+	req->block = NULL;
 	bpf_coro_destroy(frame);
 	/* The verifier lets no destroy function return with the invocation. */
 	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
@@ -2524,7 +2525,6 @@ static noinline bool nvme_xrp_resubmit_frame(struct nvme_queue *nvmeq, struct re
  */
 static noinline bool nvme_xrp_taken(struct bpf_xrp_req *req, struct nvme_ns *ns)
 {
-	req->block = NULL;
 	return nvme_xrp_go_on(req, ns, false);
 }
 
