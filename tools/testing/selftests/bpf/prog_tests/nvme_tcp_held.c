@@ -1313,22 +1313,8 @@ static void subtest_attach(void)
 	bpf_link__destroy(other);
 }
 
-/* Load @prog bound to arrive(), whose coroutine frames it calls. */
-static int load_bound(struct bpf_program *prog)
-{
-	int err;
-
-	err = bpf_program__set_coro_prog_fd(prog, bpf_program__fd(skel->progs.arrive));
-	return err ?: bpf_program__load(prog);
-}
-
 void test_nvme_tcp_held(void)
 {
-	/* The programs that take continuations out. The body of the executor is one. */
-	static const char * const bound_names[] = {
-		"resume_held", "destroy_held", "drop_held", "hold_in_hand", "create_executor",
-	};
-	struct bpf_program *bound[ARRAY_SIZE(bound_names)];
 	bool executor = false;
 	int err, i;
 
@@ -1374,20 +1360,9 @@ void test_nvme_tcp_held(void)
 		goto out;
 	skel->struct_ops.held_ops->ctrl = ctrl;
 	skel->struct_ops.held_ops_again->ctrl = ctrl;
-	/* The programs that call the frames of arrive() are bound to it, and loaded after it. */
-	for (i = 0; i < ARRAY_SIZE(bound); i++) {
-		bound[i] = bpf_object__find_program_by_name(skel->obj, bound_names[i]);
-		if (!ASSERT_OK_PTR(bound[i], bound_names[i]) ||
-		    !ASSERT_OK(bpf_program__set_load_strategy(bound[i],
-							      BPF_PROG_LOAD_STRATEGY_MANUAL),
-			       "set_load_strategy"))
-			goto out;
-	}
+	/* libbpf loads the programs that name arrive() with __coro_prog() bound to it. */
 	if (!ASSERT_OK(nvme_tcp_held__load(skel), "load"))
 		goto out;
-	for (i = 0; i < ARRAY_SIZE(bound); i++)
-		if (!ASSERT_OK(load_bound(bound[i]), bound_names[i]))
-			goto out;
 	skel->bss->ctrl = ctrl;
 	skel->bss->qid = QID;
 	/* The I/O of the test alone. What the kernel or a tool reads of the disk passes. */
