@@ -813,6 +813,18 @@ The tracepoint.
   cause. So a lease that ran out can be counted for every path in one
   place.
 
+Reads.
+  A subsystem can read three things of an instance and wrap them in kfuncs
+  of its own. ``bpf_coro_instance_pending()`` is the number of invocations
+  that wait. ``bpf_coro_instance_age()`` is the time for which the oldest of
+  them has waited, or 0 if none waits. It is for a queue with a lease:
+  programs that bound a wait below the lease take continuations out while
+  the age is above their bound. ``bpf_coro_instance_stalled()`` tells an
+  instance that is stalled from one that is empty. Each answer is a
+  snapshot. The number and the stall are read without a lock. The age takes
+  the lock of the instance, because the links at the heads of the levels
+  are not safe to read without it.
+
 All functions except ``bpf_coro_instance_close()`` and
 ``bpf_coro_queue_synchronize()`` can be called from process context, from
 softirq context and with interrupts off: the lock of an instance is a raw

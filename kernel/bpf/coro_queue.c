@@ -235,7 +235,7 @@ static enum hrtimer_restart coro_queue_lease(struct hrtimer *timer)
 	}
 	/* The programs did not serve in time. The next invocation would wait as long. */
 	if (back)
-		inst->stalled = true;
+		WRITE_ONCE(inst->stalled, true);
 	if (next == U64_MAX)
 		inst->armed = false;
 	else
@@ -361,7 +361,7 @@ void bpf_coro_instance_open(struct bpf_coro_instance *inst)
 
 	raw_spin_lock_irqsave(&inst->lock, flags);
 	inst->closed = false;
-	inst->stalled = false;
+	WRITE_ONCE(inst->stalled, false);
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_open);
@@ -698,7 +698,7 @@ static int coro_queue_server_end(struct notifier_block *nb, unsigned long action
 					back = true;
 				}
 			}
-			inst->stalled = true;
+			WRITE_ONCE(inst->stalled, true);
 			/*
 			 * Under the lock: a close that comes next flushes the work, and the
 			 * subsystem may free the instance when the close has returned.
@@ -756,7 +756,7 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 	if (WARN_ON_ONCE(!aux))
 		return NULL;
 	raw_spin_lock_irqsave(&inst->lock, flags);
-	inst->stalled = false;
+	WRITE_ONCE(inst->stalled, false);
 	/* The server asks again nearly always. Only a kernel thread can be a BPF kthread. */
 	if (unlikely(inst->server != current) && (current->flags & PF_KTHREAD))
 		coro_instance_serve(inst);
@@ -950,6 +950,53 @@ bool bpf_coro_queue_take_back(struct bpf_coro_instance *inst, struct bpf_coro_li
 	return pending;
 }
 EXPORT_SYMBOL_GPL(bpf_coro_queue_take_back);
+
+/**
+ * bpf_coro_instance_age - how long the oldest pending invocation of an instance has waited
+ * @inst: an instance of a queue with a lease
+ *
+ * For a subsystem whose programs bound a wait below the lease: it wraps this in a kfunc, and
+ * an executor that finds the age above its bound takes continuations out until it is not.
+ *
+ * Returns the time in ns since the invocation that waits longest in @inst was suspended, at
+ * whatever level it waits and whichever program may resume it. The time is 1 at least, so 0
+ * says that nothing is pending.
+ *
+ * The keeper has the time of a suspension from the lease, so the queue has one. It warns
+ * once and returns 0 for a queue whose invocations may wait forever.
+ *
+ * Any context in which a raw spinlock can be taken. The call takes the lock of the instance:
+ * the links at the heads of the levels are not safe to read without it. The answer is a
+ * snapshot. An invocation that comes later is younger than every one that waits, so the age
+ * of the oldest one grows with the clock, and drops only when a program takes that one out
+ * or the keeper takes it back. A reader that races with that sees the age of an invocation
+ * that has just left.
+ */
+u64 bpf_coro_instance_age(struct bpf_coro_instance *inst)
+{
+	struct bpf_coro_queue *q = inst->queue;
+	struct bpf_coro_link *link;
+	unsigned long flags;
+	u64 due = U64_MAX;
+	u32 level;
+
+	if (WARN_ON_ONCE(q->lease_ns == BPF_COMPUTE_KEEP_INF))
+		return 0;
+	if (!bpf_coro_instance_pending(inst))
+		return 0;
+	raw_spin_lock_irqsave(&inst->lock, flags);
+	for (level = 0; level < q->nr_levels; level++) {
+		link = list_first_entry_or_null(&inst->pending[level], struct bpf_coro_link, node);
+		if (link)
+			due = min(due, link->due);
+	}
+	raw_spin_unlock_irqrestore(&inst->lock, flags);
+	if (due == U64_MAX)
+		return 0;
+	/* The invocation was suspended one lease before it is due. */
+	return max_t(s64, ktime_get_ns() + q->lease_ns - due, 1);
+}
+EXPORT_SYMBOL_GPL(bpf_coro_instance_age);
 
 /**
  * bpf_coro_queue_fold - make a request part of the pending invocation of its object
