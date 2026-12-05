@@ -98,8 +98,8 @@ struct bpf_coro_link {
  *	destroy function, the keeper has run it. The link is idle again, and the object
  *	belongs to the subsystem. The call comes from the work of the instance, on @wq, with
  *	no lock held, for every cause. It is in a read section of RCU, so it does not sleep,
- *	see bpf_coro_queue_synchronize(). It must not close the instance or free it:
- *	bpf_coro_instance_close() waits for the call.
+ *	see bpf_coro_queue_synchronize(). It must not shut, close or free the instance:
+ *	bpf_coro_instance_shut() waits for the call.
  * @wq: the workqueue that the keeper takes invocations back on. NULL means system_dfl_wq.
  *	A subsystem whose drop path frees memory for reclaim names a WQ_MEM_RECLAIM
  *	workqueue. A queue whose context has BPF_COMPUTE_CTX_TASK needs a workqueue of
@@ -143,20 +143,20 @@ struct bpf_coro_queue {
  * @back: the links that the work gives back to the subsystem
  * @nr: the number of invocations that wait
  * @out: the links that are not pending and not idle: a program holds a handle to them, or
- *	the keeper is giving them back. bpf_coro_instance_close() waits until there is none.
+ *	the keeper is giving them back. bpf_coro_instance_shut() waits until there is none.
  * @closed: the instance takes no invocation
  * @stalled: a lease ran out, or the thread that served the instance ended. The instance takes
  *	no invocation until a program asks it for a continuation again.
  * @armed: @timer is running
  * @handed: a program took a continuation out since the last close. The kfunc that takes
  *	the invocation from the program may still run when the instance has stopped counting
- *	it, and the next close waits for it.
+ *	it, and the next shut asks for the wait for it.
  * @server: the BPF kthread that serves the instance: the one whose body asked it for a
  *	continuation last. NULL if none did since the last close. A value that is no task if
  *	that thread has ended. The pointer is compared with current and never followed.
  * @timer: runs out when the first lease does
  * @work: gives the links on @back back to the subsystem
- * @closer: the task that waits in bpf_coro_instance_close()
+ * @closer: the task that waits in bpf_coro_instance_shut()
  *
  * The fields are private to the keeper. Read @nr with bpf_coro_instance_pending() and
  * @stalled with bpf_coro_instance_stalled().
@@ -184,6 +184,7 @@ struct bpf_coro_instance {
 int bpf_coro_queue_init(struct bpf_coro_queue *q);
 void bpf_coro_instance_init(struct bpf_coro_instance *inst, struct bpf_coro_queue *q);
 void bpf_coro_instance_open(struct bpf_coro_instance *inst);
+bool bpf_coro_instance_shut(struct bpf_coro_instance *inst);
 void bpf_coro_instance_close(struct bpf_coro_instance *inst);
 void bpf_coro_queue_synchronize(const struct bpf_coro_queue *q);
 

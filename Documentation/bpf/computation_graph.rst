@@ -836,7 +836,8 @@ The subsystem writes this much for a queue:
 - One callback, ``drop`` of the queue, ends an object by the drop path that
   the graph gives the queue.
 - ``bpf_coro_instance_close()`` when an instance goes away, and for every
-  instance when the programs are detached.
+  instance when the programs are detached. A subsystem with many instances
+  takes the two steps of the close itself, see "Closing many instances".
 
 The keeper enforces the following.
 
@@ -949,13 +950,30 @@ Letting go.
   the exception: the program that calls it may sleep, and runs in a read
   section of RCU Tasks Trace. ``bpf_coro_queue_synchronize()`` waits for
   these sections, so no such code runs when it returns.
-  ``bpf_coro_instance_close()`` calls it, unless no program has taken a
-  continuation out of the instance since the last close. A subsystem that
-  frees one object while its instance stays lets no invocation of the object
-  start any more, waits until ``bpf_coro_link_idle()`` is true, and calls it
-  then. For a queue that sleeps the wait is for every program that may sleep,
-  so no program waits that way, and no code that holds a lock that such a
-  program needs.
+  ``bpf_coro_instance_close()`` calls it if its instance needs the wait, see
+  "Closing many instances" below. A subsystem that frees one object while its
+  instance stays lets no invocation of the object start any more, waits until
+  ``bpf_coro_link_idle()`` is true, and calls it then. For a queue that
+  sleeps the wait is for every program that may sleep, so no program waits
+  that way, and no code that holds a lock that such a program needs.
+
+Closing many instances.
+  ``bpf_coro_instance_close()`` is two steps. ``bpf_coro_instance_shut()``
+  takes back what is pending in the instance and waits for the continuations
+  that programs hold and for the callbacks, as described above, but for no
+  grace period. It returns whether a grace period has to pass before the
+  subsystem frees the instance or what the kfuncs of its path use, and
+  ``bpf_coro_queue_synchronize()`` is the wait for it. A close waits for each
+  instance. A subsystem that closes many instances at once, like a device
+  with an instance for each of its NAPIs, shuts each of them and waits once
+  behind the last shut: one wait covers every instance of the queue that was
+  shut before it. The grace period protects two readers. A kfunc that took an
+  invocation of the instance from a program goes on with the object, and with
+  what the subsystem keeps for the instance. And a BPF kthread whose body
+  ends looks at the instances that have a server, to find its own. So a shut
+  asks for the wait if a program has taken a continuation out of the instance
+  since the last close, or if a BPF kthread has served it since then. An
+  instance of which neither is true can be freed at once.
 
 The server.
   An instance remembers the BPF kthread whose body asked it for a
@@ -1038,10 +1056,10 @@ The order of an enqueue and a look.
   order. Code that pairs one of them with a waker needs a full barrier
   behind its own store and one behind the enqueue.
 
-All functions except ``bpf_coro_instance_close()`` and
-``bpf_coro_queue_synchronize()`` can be called from process context, from
-softirq context and with interrupts off: the lock of an instance is a raw
-spinlock.
+All functions except ``bpf_coro_instance_shut()``,
+``bpf_coro_instance_close()`` and ``bpf_coro_queue_synchronize()`` can be
+called from process context, from softirq context and with interrupts off:
+the lock of an instance is a raw spinlock.
 
 The keeper does not keep an ordered queue, a custom queue, a queue with
 ``BPF_COMPUTE_WAIT`` or a queue that only the kernel resumes. A path whose
