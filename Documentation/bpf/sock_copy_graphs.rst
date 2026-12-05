@@ -199,17 +199,28 @@ kfunc                                      Kind      Nodes           Notes
 A program queue that syscall programs resume. The keeper of the kernel keeps
 it, see "The keeper of a queue" in Documentation/bpf/computation_graph.rst. It
 has ``SOCK_COPY_QUEUES`` instances, 64, and a program names one by its index.
-Which thread serves an instance is state of the extension. The queue has no
+The extension chooses the thread that serves an instance. The queue has no
 context: a continuation runs wherever its thread calls it.
 
 - Capacity ``SOCK_COPY_QUEUE_CAP``, 16, for each instance.
 - Full: decline. ``bpf_sock_copy_enqueue()`` returns false, and the sender
-  copies the piece. It also declines while the extension is going away, and
-  for an index that is out of range.
+  copies the piece. It also declines while the extension is going away, for
+  an index that is out of range, and after the end of the thread that served
+  the instance, see below.
 - Drop: complete. The kernel copies a piece that it takes back. The sender
   does so at the join, for a piece that waited for the keep of ``batch``. The
-  keeper does so when the extension is detached with pieces pending. The frame
-  holds nothing but its piece, so no code of the program runs for it.
+  keeper does so when the extension is detached with pieces pending, and when
+  the thread that served the instance ends. The frame holds nothing but its
+  piece, so no code of the program runs for it.
+- Server: the BPF kthread whose body last found the instance empty, see "The
+  keeper of a queue". A thread that asks until nothing is left before it
+  parks is the server of its instance. When that body ends, the keeper gives
+  back the pieces that are pending in the instance at once, and the instance
+  declines until a program asks it for a continuation again. The sender copies
+  what is declined, so a server that is gone costs a send no wait. The pieces
+  that a thread leaves behind that never found the instance empty wait for the
+  join of their senders. An extension that ends a thread writes nothing for
+  this.
 
 The lease of ``batch`` runs from the join, as for every borrowed resource. A
 piece that waits while its sender still copies costs the sender nothing.
