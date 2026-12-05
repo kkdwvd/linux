@@ -193,6 +193,9 @@
 /* Whether programs may use more than 512 bytes of stack on this kernel and JIT */
 #define __load_if_large_stack()		__test_tag("stack_mode=large")
 #define __load_if_no_large_stack()	__test_tag("stack_mode=small")
+/* Whether the kernel is built with CONFIG_PREEMPT_RT */
+#define __load_if_preempt_rt()		__test_tag("preempt_mode=rt")
+#define __load_if_no_preempt_rt()	__test_tag("preempt_mode=no_rt")
 #define __stderr(msg)		__test_tag("test_expect_stderr=" msg)
 #define __stderr_unpriv(msg)	__test_tag("test_expect_stderr_unpriv=" msg)
 #define __stdout(msg)		__test_tag("test_expect_stdout=" msg)
