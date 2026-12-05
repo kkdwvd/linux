@@ -14,7 +14,8 @@
  * extension goes away. Nobody pushes for a take whose subflow leaves its connection, and the
  * subflow does not leave while a thread has its take. A take that a thread ended pushes
  * nothing once its subflow has left. A plain TCP connection cannot ask. A task without
- * CAP_NET_ADMIN loads no program of the extension.
+ * CAP_NET_ADMIN loads no program of the extension. Once every program is freed, a send of
+ * the connection asks for no take.
  *
  * The programs of progs/mptcp_take_fail.c leave the graph of the take, and the verifier does
  * not load them.
@@ -179,7 +180,7 @@ static bool recv_check(int fd, size_t len)
 static bool transfer(struct take_test *t, size_t total, size_t write, struct bpf_link **link)
 {
 	struct sender s = { .fd = t->client, .buf = t->buf, .len = total, .write = write };
-	__u64 suspended = t->skel->bss->suspended;
+	__u64 suspended = link ? t->skel->bss->suspended : 0;
 	pthread_t thread;
 	bool ok;
 	int i;
@@ -738,6 +739,44 @@ static void test_detach(struct take_test *t, struct bpf_link **link)
 	ASSERT_EQ(bss->entered, entered, "entered");
 }
 
+/* How long the programs of the object may take to be freed, in nanoseconds. */
+#define UNLOAD_NS 10000000000ULL
+
+/*
+ * The connection asked for takes, and the programs go away: the extension, the sockops
+ * program, the threads. While they are loaded and nothing is attached, a send asks for a
+ * take of each subflow and pushes for it here, which is counted. Once no program of the path
+ * is loaded, a send pushes as that of a connection that never asked, and counts nothing. A
+ * program is freed in a work item, after a grace period, so the transfer is repeated until
+ * one counts no push.
+ */
+static void test_unloaded(struct take_test *t, struct bpf_link **link, struct bpf_link **sockops)
+{
+	long here = mib("TakeHere");
+	__u64 start;
+
+	bpf_link__destroy(*link);
+	bpf_link__destroy(*sockops);
+	*link = *sockops = NULL;
+	transfer(t, TOTAL, WRITE, NULL);
+	ASSERT_GT(mib("TakeHere"), here, "pushed_here_while_loaded");
+
+	run_prog(t->skel->progs.stop_worker, 0);
+	run_prog(t->skel->progs.stop_worker, 1);
+	mptcp_take__destroy(t->skel);
+	t->skel = NULL;
+	start = now_ns();
+	do {
+		here = mib("TakeHere");
+		if (!transfer(t, TOTAL, WRITE, NULL))
+			return;
+		if (mib("TakeHere") == here)
+			return;
+		usleep(1000);
+	} while (now_ns() - start < UNLOAD_NS);
+	ASSERT_EQ(mib("TakeHere"), here, "no_take_with_no_program");
+}
+
 static char cap_log[16 * 1024];
 
 /*
@@ -907,6 +946,10 @@ void serial_test_mptcp_take(void)
 		test_server(&t);
 	if (test__start_subtest("detach"))
 		test_detach(&t, &link);
+	if (test__start_subtest("unloaded")) {
+		test_unloaded(&t, &link, &sockops);
+		skel = NULL;
+	}
 out:
 	if (t.client >= 0)
 		close(t.client);
