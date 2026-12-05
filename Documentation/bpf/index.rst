@@ -21,6 +21,7 @@ that goes into great technical depth about the BPF Architecture.
    helpers
    kfuncs
    computation_graph
+   xrp_graph
    reclaim_graph
    receive_graphs
    tcp_push_graph

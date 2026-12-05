@@ -23,6 +23,10 @@ nvme-core-$(CONFIG_NVME_HOST_AUTH)	+= auth.o
 nvme-y					+= pci.o
 nvme-$(CONFIG_DMA_SHARED_BUFFER)	+= pci-dmabuf.o
 
+# The build checks the computation graph of XRP chains on the host.
+computation-graphs			:= xrp_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
+
 nvme-fabrics-y				+= fabrics.o
 
 nvme-rdma-y				+= rdma.o
