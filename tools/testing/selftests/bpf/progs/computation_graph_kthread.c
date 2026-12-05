@@ -202,10 +202,11 @@ static int serve_fast(__u64 arg)
 }
 
 /*
- * Create and start the thread of a queue. The test binds this program to the member start():
- * the body of the thread is code of this program, and it takes the frames of start() out.
+ * Create and start the thread of a queue. The program is bound to the member start(): the
+ * body of the thread is code of this program, and it takes the frames of start() out.
  */
 SEC("syscall")
+__coro_prog(job_start)
 int start_executor(struct exec_args *args)
 {
 	struct thread_slot *slot;
