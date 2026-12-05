@@ -55,6 +55,14 @@ enum bpf_reclaim_outcome {
  *	PF_MEMALLOC set and with page faults disabled. The member may be sleepable, and
  *	must be to call bpf_reclaim_write(). Folios of the staged batch are locked while
  *	it runs, so it should sleep in bpf_reclaim_write() only.
+ * @scan: the kernel has made a request to reclaim from a memcg that is over memory.high,
+ *	see reclaim_ext_request(). The request is at the
+ *	node "requested" of the path "reclaim_scan". The code gives it to a worker with
+ *	bpf_reclaim_scan_enqueue(), runs it with bpf_reclaim_scan_run(), or ends it with
+ *	bpf_reclaim_scan_done(), which hands it back: the task reclaims as without a
+ *	policy. It runs in the task that charged, on its way back to user space. The member
+ *	may be sleepable, and must be to run the scan. Optional: without it every such
+ *	request is handed back.
  * @flags: BPF_RECLAIM_OPS_F_INDIRECT, or 0
  * @batch: the size of a staged batch that no folio has sized with bpf_reclaim_gather(), up
  *	to BPF_RECLAIM_GATHER_MAX. 0 is the kernel's default, which is one folio. This is
@@ -65,6 +73,7 @@ enum bpf_reclaim_outcome {
  */
 struct bpf_reclaim_ops {
 	void (*folio)(struct folio *folio, u32 why);
+	void (*scan)(struct bpf_reclaim_scan *scan);
 	u32 flags;
 	u32 batch;
 };
@@ -74,6 +83,8 @@ struct bpf_reclaim_ops {
 
 /* The largest coroutine frame that a folio hosts, see bpf_coro_frame_alloc_folio(). */
 #define BPF_RECLAIM_FRAME_ROOM		192
+/* And the largest one that a request to scan hosts, see bpf_coro_frame_alloc_scan(). */
+#define BPF_RECLAIM_SCAN_FRAME_ROOM	64
 /* The most folios that a staged batch waits for, see bpf_reclaim_gather(). */
 #define BPF_RECLAIM_GATHER_MAX		1024
 /* The keys of the queue "exec", see bpf_reclaim_enqueue(): 0 to BPF_RECLAIM_KEYS - 1. */
@@ -133,6 +144,12 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_TAKEN_BACK,
 	/* Folios that the keeper gave back to their scan: they had waited for 20 ms. */
 	BPF_RECLAIM_STAT_EXPIRED,
+	/* Requests that the kernel made at memory.high and that scan() took. */
+	BPF_RECLAIM_STAT_REQUESTS,
+	/* Requests that became part of one that waited for their memcg. */
+	BPF_RECLAIM_STAT_REQUESTS_FOLDED,
+	/* Requests that were handed back: by scan(), by a worker, at the detach. */
+	BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -142,7 +159,8 @@ enum bpf_reclaim_stat {
 /**
  * struct bpf_reclaim_scan - a request to reclaim from a memcg
  * @memcg: the memcg, which the request holds
- * @nr_to_reclaim: the pages to reclaim
+ * @nr_to_reclaim: the pages to reclaim. A request that waits in the queue "scan" gets the
+ *	pages of the next requests for its memcg added.
  * @nr_reclaimed: the pages that the scans of the request reclaimed
  * @swappiness: the swappiness of the scan, as for bpf_proactive_reclaim(). -1 is that of
  *	the memcg.
@@ -316,6 +334,7 @@ struct folio *reclaim_ext_join(struct reclaim_ext_call *call, enum reclaim_ext_v
 void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
 void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k);
 void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
+bool reclaim_ext_request(struct mem_cgroup *memcg, unsigned long nr_pages);
 
 /* Does stage (c) have a folio that waited for the flush with a frame? */
 static inline bool reclaim_ext_gathered(const struct reclaim_ext_call *call,
