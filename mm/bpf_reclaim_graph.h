@@ -8,7 +8,8 @@
  * that can serve many folios, and the folio stays locked in the staged batch until then.
  * Stage (b) is that flush, after which the batch is unlocked. Stage (c) locks each folio
  * again, writes it with pageout() and frees it. A batch is one folio by default, see
- * DEFAULT_STAGED_FOLIOS in mm/vmscan.c.
+ * DEFAULT_STAGED_FOLIOS in mm/vmscan.c. An extension gives another default as @batch of its
+ * bpf_reclaim_ops, which also holds for the folios that it is not asked about.
  *
  * The kernel enters bpf_reclaim_ops.folio() in stage (a), right after the unmap, for a
  * folio that it would write in stage (c): anonymous, in the swap cache, not mapped any
@@ -25,8 +26,9 @@
  *	- bpf_reclaim_gather() suspends the frame of the folio into the queue "gather",
  *	  which is the staged batch. The folio waits locked for stage (b), the one flush
  *	  of the batch, and the kernel resumes the frame in stage (c) at "ready". The
- *	  kfunc says how many folios the batch may have. It declines if the folio has no
- *	  flush to wait for.
+ *	  kfunc says how many folios the batch may have: it sets the size of a batch that
+ *	  the folio opens, and can only lower the size of one that it joins. It declines
+ *	  if the folio has no flush to wait for.
  *	- bpf_reclaim_finish() gives the folio to the kernel's own path. It joins the
  *	  staged batch, and stage (c) writes and frees it after the flush of the batch.
  *	- bpf_reclaim_keep() puts the folio back on the LRU. The kernel flushes first.
