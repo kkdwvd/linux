@@ -213,8 +213,10 @@ not depend on who runs the work of its nvme-tcp queue.
 An instance is stalled when a lease ran out in it, and when the thread that
 served it ended. The server of an instance is the BPF kthread that last found
 it empty: its body asked for a continuation, and the instance had none. A
-thread that only took requests out is not the server, and what it leaves
-waits for the lease. So a thread asks until it finds nothing before it parks.
+thread that bound the nvme-tcp queue to itself is the server from that bind
+on, see ``bpf_nvme_tcp_bind()``. Another thread that only took requests out is
+not the server, and what it leaves waits for the lease. So a thread binds its
+queues itself, or it asks until it finds nothing before it parks.
 When the body of the server is over, the kernel takes back at once what waits
 in the instance. It is over when it returned, and when the kernel unwound it.
 A stalled instance takes no request: every hold is declined, and the requests
@@ -329,6 +331,16 @@ part in the path, and its load needs ``CAP_SYS_ADMIN``.
   declines every hold, and a declined hold kicks nobody, so nothing would make
   the thread ask. A thread that takes no request out lets a lease run out, and
   the queue is stalled again.
+
+  A BPF kthread that binds the queue to itself, in its body, is also the
+  server of the queue ``held`` from then on: when its body ends, the kernel
+  takes back at once what waits there. A thread that takes out as many
+  requests as ``bpf_nvme_tcp_held()`` counts never finds the queue empty, so
+  this bind is how it becomes the server. A bind by another task, as by the
+  loader, names nobody: only a body knows that it has not ended yet. The
+  server is forgotten when the queue stops and when the extension is detached,
+  so an extension that is attached after the bind has no server until a thread
+  finds the queue empty.
 
 ``int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)``
   Gives the work back to ``io_work`` and queues it, for what the queue was
@@ -452,7 +464,9 @@ the park returns at once.
 
 The thread is created by a syscall program that is bound to ``arrive()``, and
 another syscall program binds the queue to it with ``bpf_nvme_tcp_bind()``.
-The park has a timeout, because a hold wakes nobody.
+The thread can also bind the queue itself, with its own task, which makes it
+the server of the queue ``held`` at once. The park has a timeout, because a
+hold wakes nobody.
 
 4. What the verifier holds a program to
 =======================================
