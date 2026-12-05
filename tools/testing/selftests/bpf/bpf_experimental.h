@@ -376,6 +376,19 @@ extern int bpf_tcp_tx_poll(__u32 queue, __u32 budget) __weak __ksym;
 extern int bpf_tcp_tx_set_mode(__u32 queue, __u32 mode) __weak __ksym;
 extern int bpf_tcp_tx_sock_bind(struct bpf_sock_ops_kern *skops, __s32 queue) __weak __ksym;
 
+/* The split copy of a socket's send, see net/core/sock_copy_graph.h */
+struct sock_copy;
+struct sock_copy_piece;
+struct bpf_sock_copy_cont;
+extern int bpf_sock_copy_sock_bind(struct bpf_sock_ops_kern *skops, __s32 first, __u32 nr) __weak __ksym;
+extern void bpf_sock_copy_cut(struct sock_copy *copy, __u32 nr) __weak __ksym;
+extern void bpf_sock_copy_finish(struct sock_copy *copy) __weak __ksym;
+extern void *bpf_coro_frame_alloc_sock_copy_piece(__u64 size, struct sock_copy_piece *piece) __weak __ksym;
+extern bool bpf_sock_copy_enqueue(void *frame, __u32 queue) __weak __ksym;
+extern struct bpf_sock_copy_cont *bpf_sock_copy_dequeue(__u32 queue) __weak __ksym;
+extern void bpf_sock_copy_drop(struct bpf_sock_copy_cont *cont) __weak __ksym;
+extern void bpf_sock_copy_piece_run(struct sock_copy_piece *piece) __weak __ksym;
+
 struct bpf_iter_kmem_cache;
 extern int bpf_iter_kmem_cache_new(struct bpf_iter_kmem_cache *it) __weak __ksym;
 extern struct kmem_cache *bpf_iter_kmem_cache_next(struct bpf_iter_kmem_cache *it) __weak __ksym;

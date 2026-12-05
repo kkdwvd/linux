@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Copyright (c) 2026 Meta Platforms, Inc. and affiliates. */
+
+/*
+ * The split copy of a socket's send, see net/core/sock_copy.c and progs/sock_copy.c.
+ *
+ * A loopback MPTCP connection asks for the split copy of its sends. An extension cuts the
+ * copy of each send into pieces and offers them to two queues, which two BPF threads serve.
+ * The test checks what arrives, byte by byte, and who copied it: for every fan-out, for
+ * pieces that the extension leaves to the sender, that a queue declines, that a thread
+ * drops, that a thread ends with the destroy function and that nobody takes, and for a send
+ * that faults halfway. A plain TCP connection cannot ask.
+ *
+ * One extension is attached at a time, so the test is serial.
+ */
+#include <pthread.h>
+#include <sys/mman.h>
+#include <test_progs.h>
+#include "cgroup_helpers.h"
+#include "network_helpers.h"
+#include "sock_copy.skel.h"
+
+#ifndef IPPROTO_MPTCP
+#define IPPROTO_MPTCP 262
+#endif
+
+#define CG_NAME "/sock_copy"
+#define Q0 3
+#define Q1 4
+#define WRITE (1 << 20)
+#define TOTAL (8 << 20)
+/* As the kernel has it in net/sock_copy.h. */
+#define SOCK_COPY_MAX 7
+
+/* Mirrors struct copy_args in progs/sock_copy.c. */
+struct copy_args {
+	__u32 worker;
+};
+
+struct copy_test {
+	struct sock_copy *skel;
+	int listen_fd;
+	int client;
+	int server;
+	unsigned char *buf;
+};
+
+static int run_prog(struct bpf_program *prog, __u32 worker)
+{
+	struct copy_args args = { .worker = worker };
+	LIBBPF_OPTS(bpf_test_run_opts, opts,
+		.ctx_in = &args,
+		.ctx_size_in = sizeof(args),
+	);
+	int err;
+
+	err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+	if (!ASSERT_OK(err, bpf_program__name(prog)))
+		return err;
+	return (int)opts.retval;
+}
+
+/* The counter @name of MPTCP in this network namespace, or -1. */
+static long mptcp_mib(const char *name)
+{
+	static char names[8192], vals[8192];
+	char *n, *v, *sn, *sv;
+	long ret = -1;
+	FILE *f;
+
+	f = fopen("/proc/net/netstat", "r");
+	if (!f)
+		return -1;
+	while (fgets(names, sizeof(names), f) && fgets(vals, sizeof(vals), f)) {
+		if (strncmp(names, "MPTcpExt:", 9))
+			continue;
+		n = strtok_r(names, " \n", &sn);
+		v = strtok_r(vals, " \n", &sv);
+		while (n && v) {
+			if (!strcmp(n, name)) {
+				ret = atol(v);
+				break;
+			}
+			n = strtok_r(NULL, " \n", &sn);
+			v = strtok_r(NULL, " \n", &sv);
+		}
+		break;
+	}
+	fclose(f);
+	return ret;
+}
+
+static unsigned char pattern(size_t i)
+{
+	return (i * 31 + (i >> 12)) & 0xff;
+}
+
+struct sender {
+	int fd;
+	const unsigned char *buf;
+	size_t len;
+	ssize_t sent;	/* what the sends returned, summed, or the first error */
+};
+
+/* Send @len bytes in writes of WRITE. Stop at the first short write. */
+static void *send_all(void *arg)
+{
+	struct sender *s = arg;
+	size_t off = 0;
+
+	while (off < s->len) {
+		size_t n = s->len - off < WRITE ? s->len - off : WRITE;
+		ssize_t ret = send(s->fd, s->buf + off, n, 0);
+
+		if (ret < 0) {
+			s->sent = off ? (ssize_t)off : -errno;
+			return NULL;
+		}
+		off += ret;
+		if ((size_t)ret < n)
+			break;
+	}
+	s->sent = off;
+	return NULL;
+}
+
+/* Receive @len bytes and check them against the pattern. */
+static bool recv_check(int fd, size_t len)
+{
+	static unsigned char buf[WRITE];
+	size_t off = 0;
+
+	while (off < len) {
+		size_t want = len - off < sizeof(buf) ? len - off : sizeof(buf);
+		ssize_t got = recv(fd, buf, want, 0), i;
+
+		if (!ASSERT_GT(got, 0, "recv"))
+			return false;
+		for (i = 0; i < got; i++)
+			if (buf[i] != pattern(off + i)) {
+				ASSERT_EQ(buf[i], pattern(off + i), "data");
+				return false;
+			}
+		off += got;
+	}
+	return true;
+}
+
+#define TAIL 100
+
+/*
+ * Send @len bytes in one write. If some went, send TAIL bytes from where that write stopped.
+ * Then shut the connection down for writes. MPTCP does not push what a send that fails
+ * partway has queued, where TCP pushes it. Without the second send the data of the first one
+ * would wait for the next push of the connection, and the shutdown is none.
+ */
+static void *send_once(void *arg)
+{
+	struct sender *s = arg;
+
+	s->sent = send(s->fd, s->buf, s->len, 0);
+	if (s->sent < 0)
+		s->sent = -errno;
+	else if (send(s->fd, s->buf + s->sent, TAIL, 0) != TAIL)
+		s->sent = -EIO;
+	shutdown(s->fd, SHUT_WR);
+	return NULL;
+}
+
+/* Receive up to the end of the stream. Returns how much, or -1 on bad data. */
+static ssize_t recv_until_eof(int fd)
+{
+	static unsigned char buf[WRITE];
+	size_t off = 0;
+
+	for (;;) {
+		ssize_t got = recv(fd, buf, sizeof(buf), 0), i;
+
+		if (got == 0)
+			return off;
+		if (!ASSERT_GT(got, 0, "recv"))
+			return -1;
+		for (i = 0; i < got; i++)
+			if (buf[i] != pattern(off + i)) {
+				ASSERT_EQ(buf[i], pattern(off + i), "data");
+				return -1;
+			}
+		off += got;
+	}
+}
+
+/*
+ * On a new connection from @listen_fd, send the 2 MB at @buf in one write. Only the first MB
+ * is mapped. Returns what the write returned, after checking that it and the tail arrived,
+ * and nothing else. A new thread sends, so that the frags that the data is copied to start
+ * where they start for every connection: at the start of the page_frag of the thread.
+ */
+static ssize_t send_faulting(int listen_fd, const unsigned char *buf)
+{
+	struct sender s = { .buf = buf, .len = 2 * WRITE };
+	int server = -1;
+	pthread_t thread;
+	ssize_t got;
+
+	s.fd = connect_to_fd(listen_fd, 0);
+	if (!ASSERT_GE(s.fd, 0, "connect"))
+		return -1;
+	server = accept(listen_fd, NULL, NULL);
+	if (!ASSERT_GE(server, 0, "accept"))
+		goto out;
+	if (!ASSERT_OK(pthread_create(&thread, NULL, send_once, &s), "pthread_create"))
+		goto out;
+	got = recv_until_eof(server);
+	pthread_join(thread, NULL);
+	ASSERT_GT(s.sent, 0, "sent_before_fault");
+	ASSERT_LE(s.sent, WRITE, "sent_at_most_mapped");
+	ASSERT_EQ(got, s.sent + TAIL, "received_what_was_sent");
+out:
+	if (server >= 0)
+		close(server);
+	close(s.fd);
+	return s.sent;
+}
+
+/* Send TOTAL bytes over the connection of @t and check them. Returns true if all arrived. */
+static bool transfer(struct copy_test *t)
+{
+	struct sender s = { .fd = t->client, .buf = t->buf, .len = TOTAL };
+	pthread_t thread;
+	bool ok;
+
+	if (!ASSERT_OK(pthread_create(&thread, NULL, send_all, &s), "pthread_create"))
+		return false;
+	ok = ASSERT_TRUE(recv_check(t->server, TOTAL), "recv_check");
+	pthread_join(thread, NULL);
+	return ASSERT_EQ(s.sent, TOTAL, "sent") && ok;
+}
+
+/* No extension is attached: the sender copies all bytes, through the pages that it pins. */
+static void test_none(struct copy_test *t)
+{
+	long runs = mptcp_mib("CopyRuns");
+
+	transfer(t);
+	ASSERT_GT(mptcp_mib("CopyRuns"), runs, "runs");
+	ASSERT_EQ(t->skel->bss->offered, 0, "offered");
+	ASSERT_EQ(t->skel->bss->piece_bytes, 0, "piece_bytes");
+}
+
+/*
+ * The extension has no run(): the kernel cuts as many pieces as the label says, which is
+ * two, and both threads copy pieces beside the sender.
+ */
+static void test_label(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+
+	transfer(t);
+	ASSERT_GT(bss->pieces[0], 0, "pieces_q0");
+	ASSERT_GT(bss->pieces[1], 0, "pieces_q1");
+	ASSERT_EQ(bss->cut_runs, 0, "cut_runs");
+	ASSERT_EQ(bss->declined, 0, "declined");
+}
+
+/* run() chooses the fan-out. The bytes are the same for every one. */
+static void test_fan_out(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 offered, cut_runs, bytes;
+	int fan;
+
+	for (fan = 0; fan <= SOCK_COPY_MAX; fan++) {
+		offered = bss->offered;
+		cut_runs = bss->cut_runs;
+		bytes = bss->piece_bytes;
+		t->skel->data->fan = fan;
+		if (!transfer(t))
+			break;
+		ASSERT_GT(bss->cut_runs, cut_runs, "cut_runs");
+		if (!fan) {
+			ASSERT_EQ(bss->offered, offered, "offered");
+			continue;
+		}
+		ASSERT_GT(bss->offered, offered, "offered");
+		/* The sender has one piece of fan + 1, and the last piece may be short. */
+		ASSERT_LE(bss->piece_bytes - bytes, (__u64)TOTAL * fan / (fan + 1), "piece_bytes");
+		ASSERT_GT(bss->piece_bytes - bytes, 0, "piece_bytes");
+	}
+	/* The label of the socket, as run() read it. A negative fan-out follows it. */
+	ASSERT_EQ(bss->label_first, Q0, "label_first");
+	ASSERT_EQ(bss->label_nr, 2, "label_nr");
+	t->skel->data->fan = -1;
+	ASSERT_EQ(bss->declined, 0, "declined");
+}
+
+/* run() ends the run without a cut: the sender copies all bytes. */
+static void test_finish(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 offered = bss->offered, plain = bss->plain_runs, bytes = bss->piece_bytes;
+
+	bss->no_cut = true;
+	transfer(t);
+	bss->no_cut = false;
+	ASSERT_GT(bss->plain_runs, plain, "plain_runs");
+	ASSERT_EQ(bss->offered, offered, "offered");
+	ASSERT_EQ(bss->piece_bytes, bytes, "piece_bytes");
+}
+
+/* piece() ends each piece at the node "cut": the sender copies it at the join. */
+static void test_leave(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 offered = bss->offered, left = bss->left;
+
+	bss->leave = true;
+	transfer(t);
+	bss->leave = false;
+	ASSERT_GT(bss->left, left, "left");
+	ASSERT_EQ(bss->offered, offered, "offered");
+}
+
+/* The queue declines each piece, and piece() goes on with it: the sender copies it. */
+static void test_decline(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 offered = bss->offered, declined = bss->declined;
+
+	bss->bad_queue = true;
+	transfer(t);
+	bss->bad_queue = false;
+	ASSERT_GT(bss->declined, declined, "declined");
+	ASSERT_EQ(bss->offered, offered, "offered");
+}
+
+/* The threads drop the continuations that they take out: the drop copies the piece. */
+static void test_drop(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 dropped = bss->dropped, pieces[2] = { bss->pieces[0], bss->pieces[1] };
+
+	bss->drop_it = true;
+	transfer(t);
+	bss->drop_it = false;
+	ASSERT_GT(bss->dropped, dropped, "dropped");
+	ASSERT_EQ(bss->pieces[0], pieces[0], "pieces_q0");
+	ASSERT_EQ(bss->pieces[1], pieces[1], "pieces_q1");
+}
+
+/*
+ * The threads call the destroy function of each continuation in place of its resume
+ * function. It has the piece at "handed" as well, so the thread copies the piece.
+ */
+static void test_destroy(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 destroyed = bss->destroyed, pieces = bss->pieces[0] + bss->pieces[1];
+
+	bss->destroy_it = true;
+	transfer(t);
+	bss->destroy_it = false;
+	ASSERT_GT(bss->destroyed, destroyed, "destroyed");
+	ASSERT_EQ(bss->destroyed, bss->destroy_calls, "destroy_calls");
+	ASSERT_EQ(bss->destroyed - destroyed, bss->pieces[0] + bss->pieces[1] - pieces,
+		  "destroyed_by_threads");
+}
+
+/*
+ * The threads do not look at their queues. The sender takes each piece back when it has
+ * waited for the keep of the batch at the join, and copies it.
+ */
+static void test_take_back(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	__u64 offered = bss->offered, pieces[2] = { bss->pieces[0], bss->pieces[1] };
+	long taken = mptcp_mib("CopyTaken");
+
+	bss->idle = true;
+	transfer(t);
+	bss->idle = false;
+	ASSERT_GT(bss->offered, offered, "offered");
+	ASSERT_EQ(bss->pieces[0], pieces[0], "pieces_q0");
+	ASSERT_EQ(bss->pieces[1], pieces[1], "pieces_q1");
+	ASSERT_EQ(mptcp_mib("CopyTaken") - taken, bss->offered - offered, "taken");
+}
+
+/*
+ * A send whose second half is not mapped returns what it copied before the fault, as the
+ * send without the split does. The pages of the first half are pinned and copied in pieces.
+ * Those of the second half cannot be pinned. The sender copies the rest itself and faults
+ * where the send without the split faults: in the frag that crosses into the second half.
+ * The same send on a connection that does not ask returns the same.
+ */
+static void test_fault(struct copy_test *t)
+{
+	struct sock_copy__bss *bss = t->skel->bss;
+	unsigned char *half;
+	ssize_t sent_native;
+	__u64 offered;
+
+	half = mmap(NULL, 2 * WRITE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (!ASSERT_NEQ(half, MAP_FAILED, "mmap_half"))
+		return;
+	memcpy(half, t->buf, WRITE);
+	if (!ASSERT_OK(munmap(half + WRITE, WRITE), "munmap_second_half")) {
+		munmap(half, 2 * WRITE);
+		return;
+	}
+	t->skel->data->first = -1;
+	sent_native = send_faulting(t->listen_fd, half);
+	t->skel->data->first = Q0;
+	offered = bss->offered;
+	ASSERT_EQ(send_faulting(t->listen_fd, half), sent_native, "sent_as_without_split");
+	ASSERT_GT(bss->offered, offered, "pieces_before_fault");
+	munmap(half, WRITE);
+}
+
+static struct bpf_link *attach(struct bpf_map *map)
+{
+	struct bpf_link *link = bpf_map__attach_struct_ops(map);
+
+	ASSERT_OK_PTR(link, "attach");
+	return link;
+}
+
+void serial_test_sock_copy(void)
+{
+	struct network_helper_opts mptcp_opts = { .proto = IPPROTO_MPTCP };
+	struct copy_test t = { .listen_fd = -1, .client = -1, .server = -1, .buf = MAP_FAILED };
+	struct bpf_link *sockops = NULL, *link = NULL;
+	struct bpf_program *exec;
+	struct sock_copy *skel;
+	int cg_fd, i;
+
+	cg_fd = test__join_cgroup(CG_NAME);
+	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
+		return;
+	skel = sock_copy__open();
+	if (!ASSERT_OK_PTR(skel, "open"))
+		goto out;
+	t.skel = skel;
+	/*
+	 * The body of a worker calls the frames of piece(), so the program that creates the
+	 * workers is bound to piece(), and loaded after it.
+	 */
+	exec = skel->progs.create_worker;
+	if (!ASSERT_OK(bpf_program__set_load_strategy(exec, BPF_PROG_LOAD_STRATEGY_MANUAL),
+		       "set_load_strategy"))
+		goto out;
+	if (!ASSERT_OK(sock_copy__load(skel), "load"))
+		goto out;
+	if (!ASSERT_OK(bpf_program__set_coro_prog_fd(exec, bpf_program__fd(skel->progs.copy_piece)),
+		       "set_coro_prog_fd") ||
+	    !ASSERT_OK(bpf_program__load(exec), "load create_worker"))
+		goto out;
+
+	skel->bss->queues[0] = Q0;
+	skel->bss->queues[1] = Q1;
+	for (i = 0; i < 2; i++)
+		if (!ASSERT_OK(run_prog(skel->progs.create_worker, i), "create_worker"))
+			goto out;
+
+	skel->data->first = Q0;
+	skel->bss->nr = 2;
+	sockops = bpf_program__attach_cgroup(skel->progs.split_sock, cg_fd);
+	if (!ASSERT_OK_PTR(sockops, "attach_sockops"))
+		goto out;
+
+	/* A plain TCP connection is refused at both ends. */
+	t.listen_fd = start_server(AF_INET, SOCK_STREAM, "127.0.0.1", 0, 0);
+	if (!ASSERT_GE(t.listen_fd, 0, "start_server"))
+		goto out;
+	t.client = connect_to_fd(t.listen_fd, 0);
+	t.server = accept(t.listen_fd, NULL, NULL);
+	ASSERT_GE(t.server, 0, "accept");
+	ASSERT_EQ(skel->bss->unsupported, 2, "tcp_unsupported");
+	ASSERT_EQ(skel->bss->assigned, 0, "tcp_not_assigned");
+	close(t.client);
+	close(t.server);
+	close(t.listen_fd);
+	t.client = t.server = -1;
+
+	t.listen_fd = start_server_str(AF_INET, SOCK_STREAM, "127.0.0.1", 0, &mptcp_opts);
+	if (t.listen_fd < 0 && errno == EPROTONOSUPPORT) {
+		test__skip();
+		goto out;
+	}
+	if (!ASSERT_GE(t.listen_fd, 0, "start_mptcp_server"))
+		goto out;
+	t.client = connect_to_fd(t.listen_fd, 0);
+	if (!ASSERT_GE(t.client, 0, "connect"))
+		goto out;
+	t.server = accept(t.listen_fd, NULL, NULL);
+	if (!ASSERT_GE(t.server, 0, "accept"))
+		goto out;
+	/* The first subflow of each end. */
+	ASSERT_EQ(skel->bss->assigned, 2, "mptcp_assigned");
+	ASSERT_OK(skel->bss->assign_ret, "assign_ret");
+
+	t.buf = mmap(NULL, TOTAL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (!ASSERT_NEQ(t.buf, MAP_FAILED, "mmap"))
+		goto out;
+	for (i = 0; i < TOTAL; i++)
+		t.buf[i] = pattern(i);
+
+	if (test__start_subtest("none"))
+		test_none(&t);
+
+	link = attach(skel->maps.copy_ops_label);
+	if (!link)
+		goto out;
+	if (test__start_subtest("label"))
+		test_label(&t);
+	bpf_link__destroy(link);
+
+	link = attach(skel->maps.copy_ops);
+	if (!link)
+		goto out;
+	if (test__start_subtest("fan_out"))
+		test_fan_out(&t);
+	if (test__start_subtest("finish"))
+		test_finish(&t);
+	if (test__start_subtest("leave"))
+		test_leave(&t);
+	if (test__start_subtest("decline"))
+		test_decline(&t);
+	if (test__start_subtest("drop"))
+		test_drop(&t);
+	if (test__start_subtest("destroy"))
+		test_destroy(&t);
+	if (test__start_subtest("take_back"))
+		test_take_back(&t);
+	if (test__start_subtest("fault"))
+		test_fault(&t);
+out:
+	if (t.buf != MAP_FAILED)
+		munmap(t.buf, TOTAL);
+	if (t.client >= 0)
+		close(t.client);
+	if (t.server >= 0)
+		close(t.server);
+	if (t.listen_fd >= 0)
+		close(t.listen_fd);
+	bpf_link__destroy(link);
+	bpf_link__destroy(sockops);
+	if (skel && skel->progs.stop_worker && bpf_program__fd(skel->progs.stop_worker) >= 0) {
+		run_prog(skel->progs.stop_worker, 0);
+		run_prog(skel->progs.stop_worker, 1);
+	}
+	sock_copy__destroy(skel);
+	close(cg_fd);
+}
