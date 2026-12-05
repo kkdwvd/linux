@@ -32,7 +32,9 @@
 #include <linux/bpf_coro_queue.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
+#include <linux/sched/task.h>
 #include <linux/static_call.h>
+#include <linux/xarray.h>
 #include "tcp_graph.h"
 #endif
 
@@ -235,13 +237,40 @@ static int nvme_tcp_try_send(struct nvme_tcp_queue *queue);
 #ifdef NVME_TCP_BPF
 /* A struct_ops is entered with each request, see "The struct_ops of a controller". */
 static DEFINE_STATIC_KEY_FALSE(nvme_tcp_ext_key);
-/* Programs had requests of the driver since the module loaded, see nvme_tcp_bpf_stop_queue(). */
+/*
+ * Programs had requests or the work of a queue since the module loaded, see
+ * nvme_tcp_bpf_stop_queue().
+ */
 static DEFINE_STATIC_KEY_FALSE(nvme_tcp_bpf_key);
 static bool nvme_tcp_ext_arrive(struct nvme_tcp_request *req, bool last);
 static void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue);
 static void nvme_tcp_ext_start_queue(struct nvme_tcp_queue *queue);
 static bool nvme_tcp_ext_timeout(struct request *rq);
+/* The work of some queue runs on a BPF thread, see "The work of a queue on a BPF thread". */
+static DEFINE_STATIC_KEY_FALSE(nvme_tcp_exec_key);
+static void nvme_tcp_exec_kick(struct work_struct *work);
+static void nvme_tcp_exec_stop(struct nvme_tcp_queue *queue);
+static void nvme_tcp_exec_free_ctrl(struct nvme_tcp_ctrl *ctrl);
 #endif
+
+/*
+ * Have the work of the queue run: by io_work on io_cpu, or by the BPF thread that the queue is
+ * bound to, which is woken instead. While no queue is bound, this is queue_work_on() behind a
+ * jump label. nvme_tcp_exec_kick() queues io_work itself for a queue that is not bound. So the
+ * call is the last thing on its path, and a tail call where queue_work_on() is one. It takes
+ * what queue_work_on() takes last, so no other value is kept for it. The code around the call
+ * stays as it was compiled while nothing is bound.
+ */
+static __always_inline void nvme_tcp_kick(struct nvme_tcp_queue *queue)
+{
+#ifdef NVME_TCP_BPF
+	if (static_branch_unlikely(&nvme_tcp_exec_key)) {
+		nvme_tcp_exec_kick(&queue->io_work);
+		return;
+	}
+#endif
+	queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+}
 
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 /* lockdep can detect a circular dependency of the form
@@ -470,7 +499,7 @@ static inline bool nvme_tcp_queue_more(struct nvme_tcp_queue *queue)
 		nvme_tcp_queue_has_pending(queue);
 }
 
-static inline void nvme_tcp_queue_request(struct nvme_tcp_request *req,
+static __always_inline void nvme_tcp_queue_request(struct nvme_tcp_request *req,
 		bool last)
 {
 	struct nvme_tcp_queue *queue = req->queue;
@@ -496,7 +525,7 @@ static inline void nvme_tcp_queue_request(struct nvme_tcp_request *req,
 	}
 
 	if (last && nvme_tcp_queue_has_pending(queue))
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+		nvme_tcp_kick(queue);
 }
 
 static void nvme_tcp_process_req_list(struct nvme_tcp_queue *queue)
@@ -1196,7 +1225,7 @@ static void nvme_tcp_data_ready(struct sock *sk)
 	queue = sk->sk_user_data;
 	if (likely(queue && queue->rd_enabled) &&
 	    !test_bit(NVME_TCP_Q_POLLING, &queue->flags))
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+		nvme_tcp_kick(queue);
 	read_unlock_bh(&sk->sk_callback_lock);
 }
 
@@ -1211,7 +1240,7 @@ static void nvme_tcp_write_space(struct sock *sk)
 		/* Ensure pending TLS partial records are retried */
 		if (nvme_tcp_queue_tls(queue))
 			queue->write_space(sk);
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+		nvme_tcp_kick(queue);
 	}
 	read_unlock_bh(&sk->sk_callback_lock);
 }
@@ -1577,7 +1606,7 @@ static void nvme_tcp_io_work(struct work_struct *w)
 
 	} while (!time_after(jiffies, deadline)); /* quota is exhausted */
 
-	queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+	nvme_tcp_kick(queue);
 }
 
 static void nvme_tcp_free_async_req(struct nvme_tcp_ctrl *ctrl)
@@ -1614,6 +1643,11 @@ static void nvme_tcp_free_queue(struct nvme_ctrl *nctrl, int qid)
 	if (!test_and_clear_bit(NVME_TCP_Q_ALLOCATED, &queue->flags))
 		return;
 
+#ifdef NVME_TCP_BPF
+	/* The binding to a BPF thread ends before the socket goes. */
+	if (static_branch_unlikely(&nvme_tcp_exec_key))
+		nvme_tcp_exec_stop(queue);
+#endif
 	page_frag_cache_drain(&queue->pf_cache);
 
 	/**
@@ -3004,6 +3038,10 @@ static void nvme_tcp_free_ctrl(struct nvme_ctrl *nctrl)
 	nvmf_free_options(nctrl->opts);
 free_ctrl:
 	put_net(ctrl->net);
+#ifdef NVME_TCP_BPF
+	if (static_branch_unlikely(&nvme_tcp_exec_key))
+		nvme_tcp_exec_free_ctrl(ctrl);
+#endif
 	for (i = 0; i < ctrl->nr_allocated_queues; i++)
 		nvme_tcp_exit_queue(ctrl, i);
 	kfree(ctrl->queues);
@@ -3204,7 +3242,7 @@ static void nvme_tcp_commit_rqs(struct blk_mq_hw_ctx *hctx)
 	struct nvme_tcp_queue *queue = hctx->driver_data;
 
 	if (!llist_empty(&queue->req_list))
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+		nvme_tcp_kick(queue);
 }
 
 static blk_status_t nvme_tcp_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -3488,6 +3526,445 @@ static struct nvmf_transport_ops nvme_tcp_transport = {
 
 #ifdef NVME_TCP_BPF
 /*
+ * The work of a queue on a BPF thread.
+ *
+ * A program can run the send and receive work of an I/O queue on one of its BPF kernel
+ * threads, in place of io_work on io_cpu. A syscall program binds the queue to the thread with
+ * bpf_nvme_tcp_bind(). From then on, every place that would queue io_work marks the queue
+ * owed and wakes the thread, see nvme_tcp_kick(). The thread runs the work one turn at a time
+ * with bpf_nvme_tcp_round(), between the turns of its other queues and in the order that it
+ * chooses. A turn is one pass of the loop of io_work: a send if nobody else is sending, and a
+ * receive, which a budget may cut short. The task that dispatches a request still sends in
+ * line where it would have, see nvme_tcp_queue_request().
+ *
+ * A turn is work of the kernel. No code of an extension runs in it, and it takes no request
+ * from a program, so the kfuncs here are not edges of the graph in tcp_graph.h.
+ *
+ * The queue goes back to io_work when it is unbound and when it is freed. The binding ends
+ * before the socket of the queue goes. A queue that stops takes no new turn, and the stop
+ * waits for a turn that is under way, see nvme_tcp_bpf_stop_queue(). While the thread exits,
+ * a kick queues io_work. A turn and the end of the binding exclude each other through the
+ * mutex of the binding. io_work that was queued before the binding, or by an R2T, runs beside
+ * a turn as it runs beside a poll of a poll queue: it sends under send_mutex and receives
+ * under the lock of the socket.
+ */
+enum {
+	NVME_TCP_EXEC_OWED,		/* a kick came since the last turn began */
+};
+
+/* What bpf_nvme_tcp_round() returns for a turn that ran. */
+enum bpf_nvme_tcp_round {
+	BPF_NVME_TCP_TURN	= 1,	/* and left nothing */
+	BPF_NVME_TCP_MORE	= 2,	/* and left work: the queue stays owed */
+};
+
+struct nvme_tcp_exec {
+	struct nvme_tcp_queue	*queue;		/* NULL once unbound, under @lock */
+	struct task_struct	*task;		/* the thread, a reference is held */
+	unsigned long		flags;
+	unsigned long		id;		/* in nvme_tcp_exec_ids */
+	struct mutex		lock;		/* a turn, against the end of the binding */
+	refcount_t		ref;		/* the binding, and each turn */
+	struct rcu_head		rcu;
+};
+
+/* The bindings by queue, for the kick, and by controller and queue number. */
+static DEFINE_XARRAY(nvme_tcp_execs);
+static DEFINE_XARRAY(nvme_tcp_exec_ids);
+static DEFINE_MUTEX(nvme_tcp_exec_mutex);	/* binds and unbinds */
+
+static unsigned long nvme_tcp_exec_id(u32 ctrl, u32 qid)
+{
+	return (unsigned long)ctrl << 16 | (qid & 0xffff);
+}
+
+static void nvme_tcp_exec_free(struct rcu_head *rcu)
+{
+	struct nvme_tcp_exec *exec = container_of(rcu, struct nvme_tcp_exec, rcu);
+
+	put_task_struct(exec->task);
+	kfree(exec);
+}
+
+static void nvme_tcp_exec_put(struct nvme_tcp_exec *exec)
+{
+	if (refcount_dec_and_test(&exec->ref))
+		call_rcu(&exec->rcu, nvme_tcp_exec_free);
+}
+
+static noinline void nvme_tcp_exec_kick(struct work_struct *work)
+{
+	struct nvme_tcp_queue *queue = container_of(work, struct nvme_tcp_queue, io_work);
+	struct nvme_tcp_exec *exec;
+	bool bound = false;
+
+	rcu_read_lock();
+	exec = xa_load(&nvme_tcp_execs, (unsigned long)queue);
+	if (exec && !(READ_ONCE(exec->task->flags) & PF_EXITING)) {
+		/*
+		 * The thread itself makes the queue owed, in a turn or in a continuation that
+		 * sends a request. It looks at its queues again before it parks, see
+		 * bpf_nvme_tcp_bind(), and a wake of itself would only end its next park at once.
+		 * An interrupt on top of the thread wakes it: the thread may be about to park.
+		 */
+		if (!test_and_set_bit(NVME_TCP_EXEC_OWED, &exec->flags) &&
+		    !(in_task() && current == exec->task))
+			bpf_task_wake_direct(exec->task);
+		bound = true;
+	}
+	rcu_read_unlock();
+	if (!bound)
+		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+}
+
+/* End the binding. With nvme_tcp_exec_mutex held, and @exec in neither array any more. */
+static void nvme_tcp_exec_end(struct nvme_tcp_exec *exec)
+{
+	mutex_lock(&exec->lock);
+	exec->queue = NULL;
+	mutex_unlock(&exec->lock);
+	static_branch_dec(&nvme_tcp_exec_key);
+	nvme_tcp_exec_put(exec);
+}
+
+static noinline void nvme_tcp_exec_stop(struct nvme_tcp_queue *queue)
+{
+	struct nvme_tcp_exec *exec;
+
+	mutex_lock(&nvme_tcp_exec_mutex);
+	exec = xa_erase(&nvme_tcp_execs, (unsigned long)queue);
+	if (exec) {
+		xa_erase(&nvme_tcp_exec_ids, exec->id);
+		nvme_tcp_exec_end(exec);
+	}
+	mutex_unlock(&nvme_tcp_exec_mutex);
+}
+
+/* The controller goes: no binding may outlive its queues. */
+static noinline void nvme_tcp_exec_free_ctrl(struct nvme_tcp_ctrl *ctrl)
+{
+	unsigned int i;
+
+	for (i = 1; i < ctrl->nr_allocated_queues; i++)
+		nvme_tcp_exec_stop(&ctrl->queues[i]);
+}
+
+/*
+ * Wait for a turn of @queue that is under way. The queue is not live, so none begins after
+ * this: bpf_nvme_tcp_round() looks under the mutex of the binding.
+ */
+static void nvme_tcp_exec_wait(struct nvme_tcp_queue *queue)
+{
+	struct nvme_tcp_exec *exec;
+
+	rcu_read_lock();
+	exec = xa_load(&nvme_tcp_execs, (unsigned long)queue);
+	if (exec && !refcount_inc_not_zero(&exec->ref))
+		exec = NULL;
+	rcu_read_unlock();
+	if (!exec)
+		return;
+	mutex_lock(&exec->lock);
+	mutex_unlock(&exec->lock);
+	nvme_tcp_exec_put(exec);
+}
+
+static int nvme_tcp_recv_skb_budget(read_descriptor_t *desc, struct sk_buff *skb,
+				    unsigned int offset, size_t len)
+{
+	int ret;
+
+	if (!desc->count)
+		return 0;
+	ret = nvme_tcp_recv_skb(desc, skb, offset, min_t(size_t, len, desc->count));
+	if (ret > 0)
+		desc->count -= min_t(size_t, ret, desc->count);
+	return ret;
+}
+
+/* nvme_tcp_try_recv() of at most @budget bytes, for a queue without TLS. */
+static int nvme_tcp_try_recv_budget(struct nvme_tcp_queue *queue, u32 budget)
+{
+	struct socket *sock = queue->sock;
+	struct sock *sk = sock->sk;
+	read_descriptor_t rd_desc;
+	int consumed;
+
+	rd_desc.arg.data = queue;
+	rd_desc.count = budget;
+	lock_sock(sk);
+	queue->nr_cqe = 0;
+	consumed = sock->ops->read_sock(sk, &rd_desc, nvme_tcp_recv_skb_budget);
+	if (unlikely(consumed < 0 && consumed != -EAGAIN && queue->rd_enabled)) {
+		dev_err(queue->ctrl->ctrl.device, "queue %d: receive failed: %d\n",
+			nvme_tcp_queue_id(queue), consumed);
+		queue->rd_enabled = false;
+		nvme_tcp_error_recovery(&queue->ctrl->ctrl);
+	}
+	release_sock(sk);
+	return consumed == -EAGAIN ? 0 : consumed;
+}
+
+/* One pass of the loop of nvme_tcp_io_work(). Returns above 0 if there is more to do. */
+static int nvme_tcp_exec_turn(struct nvme_tcp_queue *queue, u32 budget)
+{
+	bool pending = false, sent = false;
+	int result;
+
+	if (mutex_trylock(&queue->send_mutex)) {
+		sent = true;
+		result = nvme_tcp_try_send(queue);
+		mutex_unlock(&queue->send_mutex);
+		if (result > 0)
+			pending = true;
+		else if (unlikely(result < 0))
+			return result;
+	}
+
+	result = budget ? nvme_tcp_try_recv_budget(queue, budget) : nvme_tcp_try_recv(queue);
+	if (result > 0)
+		pending = true;
+	else if (unlikely(result < 0))
+		return result;
+
+	if (sent && nvme_tcp_queue_has_pending(queue) &&
+	    sk_stream_is_writeable(queue->sock->sk))
+		pending = true;
+
+	return pending && queue->rd_enabled;
+}
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_nvme_tcp_bind - Have a thread run the work of an nvme-tcp queue
+ * @ctrl: the instance of the controller, the N of /dev/nvmeN
+ * @qid: an I/O queue of the controller, 1 to the number of I/O queues
+ * @task: the thread: a BPF kernel thread of the program, which parks in bpf_task_park()
+ *
+ * From now on, where the driver would queue the io_work of the queue, it marks the queue owed
+ * and wakes @task. @task runs the work with bpf_nvme_tcp_round(). The task that dispatches a
+ * request still sends in line where it would. The binding ends with bpf_nvme_tcp_unbind() and
+ * when the queue is freed. While @task exits, the driver queues io_work as before. A queue
+ * with TLS cannot be bound.
+ *
+ * The driver does not wake @task for what @task itself makes owed: a turn of it, or a
+ * continuation that it resumed and that sent a request. So @task parks only after a pass over
+ * its queues in which bpf_nvme_tcp_round() ran no turn. The kernel does not check what @task
+ * is, and a task that runs no turns leaves the work of the queue undone until the binding
+ * ends.
+ *
+ * Return: 0. -ENOENT if there is no such queue or it is not live. -EBUSY if the queue is
+ * bound already. -EOPNOTSUPP for a queue with TLS. -ENOMEM.
+ */
+__bpf_kfunc int bpf_nvme_tcp_bind(u32 ctrl, u32 qid, struct task_struct *task)
+{
+	struct nvme_tcp_queue *queue = NULL;
+	struct nvme_tcp_ctrl *tctrl;
+	struct nvme_tcp_exec *exec;
+	int ret;
+
+	exec = kzalloc(sizeof(*exec), GFP_KERNEL);
+	if (!exec)
+		return -ENOMEM;
+	mutex_init(&exec->lock);
+	refcount_set(&exec->ref, 1);
+	exec->task = get_task_struct(task);
+	exec->id = nvme_tcp_exec_id(ctrl, qid);
+
+	mutex_lock(&nvme_tcp_ctrl_mutex);
+	list_for_each_entry(tctrl, &nvme_tcp_ctrl_list, list) {
+		if (tctrl->ctrl.instance == ctrl && qid >= 1 && qid < tctrl->ctrl.queue_count &&
+		    qid < tctrl->nr_allocated_queues) {
+			queue = &tctrl->queues[qid];
+			break;
+		}
+	}
+	ret = -ENOENT;
+	if (!queue)
+		goto unlock;
+	ret = -EOPNOTSUPP;
+	if (nvme_tcp_queue_tls(queue))
+		goto unlock;
+	exec->queue = queue;
+
+	mutex_lock(&nvme_tcp_exec_mutex);
+	/*
+	 * The keys are on before the binding can be found: a queue that is stopped or freed from
+	 * here on looks for the binding, see nvme_tcp_bpf_stop_queue() and nvme_tcp_free_queue().
+	 */
+	static_branch_enable(&nvme_tcp_bpf_key);
+	static_branch_inc(&nvme_tcp_exec_key);
+	ret = xa_insert(&nvme_tcp_exec_ids, exec->id, exec, GFP_KERNEL);
+	if (!ret) {
+		ret = xa_insert(&nvme_tcp_execs, (unsigned long)queue, exec, GFP_KERNEL);
+		if (ret)
+			xa_erase(&nvme_tcp_exec_ids, exec->id);
+	}
+	/*
+	 * After the insertion: a queue that stops clears LIVE before it looks for its binding. So
+	 * the queue finds this one, or this test sees the queue stopped.
+	 */
+	if (!ret && !test_bit(NVME_TCP_Q_LIVE, &queue->flags)) {
+		xa_erase(&nvme_tcp_execs, (unsigned long)queue);
+		xa_erase(&nvme_tcp_exec_ids, exec->id);
+		ret = -ENOENT;
+	}
+	if (ret)
+		static_branch_dec(&nvme_tcp_exec_key);
+	mutex_unlock(&nvme_tcp_exec_mutex);
+unlock:
+	mutex_unlock(&nvme_tcp_ctrl_mutex);
+	if (ret) {
+		/* A kick may have found the binding in between, so it is freed after RCU. */
+		nvme_tcp_exec_put(exec);
+		return ret;
+	}
+	/* What io_work had before the binding, and anything since, is one turn away. */
+	set_bit(NVME_TCP_EXEC_OWED, &exec->flags);
+	bpf_task_wake_direct(task);
+	return 0;
+}
+
+/**
+ * bpf_nvme_tcp_unbind - Give the work of an nvme-tcp queue back to io_work
+ * @ctrl: the instance of the controller
+ * @qid: the queue
+ *
+ * Work that was owed is queued on io_work. A turn that is under way ends first.
+ *
+ * Return: 0, or -ENOENT if the queue is not bound.
+ */
+__bpf_kfunc int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)
+{
+	struct nvme_tcp_exec *exec;
+	struct nvme_tcp_queue *queue;
+
+	mutex_lock(&nvme_tcp_exec_mutex);
+	exec = xa_erase(&nvme_tcp_exec_ids, nvme_tcp_exec_id(ctrl, qid));
+	if (!exec) {
+		mutex_unlock(&nvme_tcp_exec_mutex);
+		return -ENOENT;
+	}
+	queue = exec->queue;
+	xa_erase(&nvme_tcp_execs, (unsigned long)queue);
+	/* A kick that found the binding marks the queue owed before this returns. */
+	synchronize_rcu();
+	/*
+	 * A queue that has stopped keeps its binding until it is freed, and its io_work must not
+	 * run again: the stop cancelled it, under queue_lock.
+	 */
+	mutex_lock(&queue->queue_lock);
+	if (test_bit(NVME_TCP_EXEC_OWED, &exec->flags) &&
+	    test_bit(NVME_TCP_Q_LIVE, &queue->flags))
+		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+	mutex_unlock(&queue->queue_lock);
+	nvme_tcp_exec_end(exec);
+	mutex_unlock(&nvme_tcp_exec_mutex);
+	return 0;
+}
+
+/**
+ * bpf_nvme_tcp_round - Run one turn of the work of a bound nvme-tcp queue, if it is owed
+ * @ctrl: the instance of the controller
+ * @qid: the queue
+ * @budget: the most bytes that the turn receives, or 0 for all that the socket has
+ *
+ * For the thread that the queue is bound to, between the turns of its other queues. A turn
+ * that leaves work leaves the queue owed, for the thread to come back to: it sent, it
+ * received, or it stopped at its budget.
+ *
+ * Return: 0 if nothing was owed. BPF_NVME_TCP_TURN if a turn ran and left nothing.
+ * BPF_NVME_TCP_MORE if it left work. -ENOENT if the queue is not bound. -ENODEV if it is
+ * stopping. Otherwise the error that the turn met.
+ */
+__bpf_kfunc int bpf_nvme_tcp_round(u32 ctrl, u32 qid, u32 budget)
+{
+	struct nvme_tcp_queue *queue;
+	struct nvme_tcp_exec *exec;
+	int ret;
+
+	rcu_read_lock();
+	exec = xa_load(&nvme_tcp_exec_ids, nvme_tcp_exec_id(ctrl, qid));
+	if (exec && !refcount_inc_not_zero(&exec->ref))
+		exec = NULL;
+	rcu_read_unlock();
+	if (!exec)
+		return -ENOENT;
+	if (!test_and_clear_bit(NVME_TCP_EXEC_OWED, &exec->flags)) {
+		nvme_tcp_exec_put(exec);
+		return 0;
+	}
+	mutex_lock(&exec->lock);
+	queue = exec->queue;
+	if (!queue || !test_bit(NVME_TCP_Q_LIVE, &queue->flags)) {
+		ret = -ENODEV;
+	} else {
+		ret = nvme_tcp_exec_turn(queue, budget);
+		if (ret > 0) {
+			set_bit(NVME_TCP_EXEC_OWED, &exec->flags);
+			ret = BPF_NVME_TCP_MORE;
+		} else if (!ret) {
+			ret = BPF_NVME_TCP_TURN;
+		}
+	}
+	mutex_unlock(&exec->lock);
+	nvme_tcp_exec_put(exec);
+	return ret;
+}
+
+/**
+ * bpf_nvme_tcp_owed - Whether a bound nvme-tcp queue has work owed
+ * @ctrl: the instance of the controller
+ * @qid: the queue
+ *
+ * Return: 1 if a kick came since its last turn began, 0 if not, -ENOENT if the queue is not
+ * bound.
+ */
+__bpf_kfunc int bpf_nvme_tcp_owed(u32 ctrl, u32 qid)
+{
+	struct nvme_tcp_exec *exec;
+	int ret = -ENOENT;
+
+	rcu_read_lock();
+	exec = xa_load(&nvme_tcp_exec_ids, nvme_tcp_exec_id(ctrl, qid));
+	if (exec)
+		ret = test_bit(NVME_TCP_EXEC_OWED, &exec->flags);
+	rcu_read_unlock();
+	return ret;
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(nvme_tcp_exec_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_nvme_tcp_bind, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_nvme_tcp_unbind, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_nvme_tcp_round, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_nvme_tcp_owed)
+BTF_KFUNCS_END(nvme_tcp_exec_kfunc_ids)
+
+/* The work of a queue runs with the credentials of the kernel: the loader must be the admin. */
+static int nvme_tcp_exec_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
+{
+	if (!btf_id_set8_contains(&nvme_tcp_exec_kfunc_ids, kfunc_id))
+		return 0;
+	return capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
+}
+
+static const struct btf_kfunc_id_set nvme_tcp_exec_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_tcp_exec_kfunc_ids,
+	.filter = nvme_tcp_exec_kfunc_filter,
+};
+
+/* Syscall programs create BPF kernel threads, and the body of a thread is code of one. */
+static void __init nvme_tcp_exec_init(void)
+{
+	if (register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_tcp_exec_kfunc_set))
+		pr_warn("no BPF threads for queues: the kfuncs did not register\n");
+}
+
+/*
  * The struct_ops of a controller.
  *
  * A struct_ops program can decide what happens to the requests of the I/O queues of one
@@ -3638,7 +4115,7 @@ static noinline bool nvme_tcp_ext_arrive(struct nvme_tcp_request *req, bool last
 	local_bh_enable();
 	/* The requests of the batch in front of a held one wait for the kick of the last one. */
 	if (held && last && nvme_tcp_queue_has_pending(queue))
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+		nvme_tcp_kick(queue);
 	return held;
 }
 
@@ -3658,7 +4135,7 @@ static void nvme_tcp_ext_queue(struct nvme_tcp_request *req)
 
 	llist_add(&req->lentry, &queue->req_list);
 	if (test_bit(NVME_TCP_Q_LIVE, &queue->flags))
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+		nvme_tcp_kick(queue);
 }
 
 /*
@@ -3723,9 +4200,14 @@ static struct bpf_coro_instance *nvme_tcp_held_of(u32 ctrl, u32 qid)
  * A closed instance takes no request, and bpf_nvme_tcp_hold() declines for a queue that is not
  * live, so nothing of the queue waits or is in the hands of a program after this.
  *
- * This runs for every queue that stops once an extension was attached, also when none is
- * attached now. A detach has waited for the same things then, under the mutex, but the work
- * that its requests queued may have come after the cancellation by the driver.
+ * A BPF thread that the queue is bound to may be in a turn of the queue. The turn sends and
+ * completes requests, and it queues the work of the queue for an R2T. So the stop waits for
+ * the turn first.
+ *
+ * This runs for every queue that stops once an extension was attached or a queue was bound,
+ * also when nothing is attached or bound now. A detach or an unbind has waited for the same
+ * things then, but the work that was queued in between may have come after the cancellation
+ * by the driver.
  */
 static noinline void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue)
 {
@@ -3734,6 +4216,7 @@ static noinline void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue)
 
 	if (!qid)
 		return;
+	nvme_tcp_exec_wait(queue);
 	mutex_lock(&nvme_tcp_ext_mutex);
 	ext = nvme_tcp_ext_locked();
 	if (ext && ext->ctrl == queue->ctrl) {
@@ -4127,6 +4610,10 @@ static void __exit nvme_tcp_ext_exit(void)
 	bpf_computation_graph_unregister(&nvme_tcp_rq_graph);
 }
 #else
+static inline void nvme_tcp_exec_init(void)
+{
+}
+
 static inline void nvme_tcp_ext_init(void)
 {
 }
@@ -4163,6 +4650,7 @@ static int __init nvme_tcp_init_module(void)
 		nvme_tcp_cpu_queues[cpu] = 0;
 
 	nvme_tcp_ext_init();
+	nvme_tcp_exec_init();
 	nvmf_register_transport(&nvme_tcp_transport);
 	return 0;
 }

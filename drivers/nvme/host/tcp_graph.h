@@ -35,6 +35,10 @@
  * sends the request. A continuation is code of a syscall program that runs with
  * bottom halves off. It has the request at "started" again: it sends it, or holds it again.
  *
+ * The work of the queue sends a request that is on the list of the queue. That is io_work, or
+ * a turn of the BPF thread that the queue is bound to, see bpf_nvme_tcp_bind() in tcp.c. The
+ * kfuncs of the turn take no request from a program, so they are not edges of this graph.
+ *
  * A held request keeps its tag, and its timeout runs. So a request waits in the queue for
  * NVME_TCP_HELD_NS at most. The kernel takes it back then, and the queue declines until a
  * program serves it again. The kernel also takes a request back when the queue stops, when
