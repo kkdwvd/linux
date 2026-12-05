@@ -65,3 +65,18 @@ int cap_none(void *ctx)
 {
 	return call_cap_global(1);
 }
+
+/* It calls a kfunc that takes no job and that the graph lists, and nothing else of the path. */
+SEC("syscall")
+int cap_flushes(void *ctx)
+{
+	bpf_testmod_job_flush();
+	return 0;
+}
+
+/* It calls a kfunc of the module that the graph does not have, so it takes no part. */
+SEC("syscall")
+int cap_counts(void *ctx)
+{
+	return bpf_testmod_job_pending();
+}
