@@ -41,6 +41,12 @@ edge: the graph lists it. The attachment has no check of its own. See
 ``take()`` is required. With no extension the sender pushes, as a send of a
 connection that does not ask.
 
+The graph names a static key, see "Static key" in
+Documentation/bpf/computation_graph.rst. While the key is off, no program that
+takes part in the path is loaded: no member, no program whose threads serve a
+queue, no sockops program that asks. A send of a connection that asked before
+starts no take then, and the close of a subflow looks for none.
+
 1. The path ``mptcp_take``
 ==========================
 

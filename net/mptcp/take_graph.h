@@ -18,6 +18,13 @@
 #define MPTCP_TAKE_KEEP_NS	1000000000ULL
 
 /*
+ * The key of the path. It is on while a program that takes part in the path is loaded. No
+ * subflow has a take while it is off, and no send leaves its push to takes, see
+ * mptcp_take_cancel() and mptcp_takes().
+ */
+DEFINE_BPF_COMPUTE_KEY(mptcp_take);
+
+/*
  * The path "mptcp_take": one take of a subflow. A take is the push of the share of the
  * subflow: the data of its connection that the scheduler gave it.
  *
@@ -124,6 +131,7 @@ static struct bpf_computation_graph mptcp_take_graph = {
 	BPF_COMPUTE_EDGES(mptcp_take_edges),
 	BPF_COMPUTE_ENTRIES(mptcp_take_entries),
 	BPF_COMPUTE_KFUNCS(mptcp_take_kfuncs),
+	BPF_COMPUTE_KEY(mptcp_take),
 };
 
 /* For the check of the build. */

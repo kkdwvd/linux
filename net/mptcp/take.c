@@ -73,6 +73,12 @@
  * lives and stops asking costs it one lease and no more, and so does a thread that ends and
  * never found the instance empty. The path has no code for the end of a thread.
  *
+ * No program. A connection keeps what it asked for when the programs are gone. The graph
+ * names a static key, which is on while a program that takes part in the path is loaded: the
+ * member, a program whose threads serve a queue, a sockops program that asks. While the key
+ * is off, a send of a connection that asked pushes as any other send, see mptcp_takes(), and
+ * the close of a subflow does not look for a take, see mptcp_take_cancel().
+ *
  * The life of a subflow. A take holds a reference to the socket of its subflow. The context
  * of the subflow has the link and the frame of the take, and the push reads the connection.
  * So a subflow that leaves its connection ends its take first, see mptcp_take_cancel(). It
@@ -184,7 +190,7 @@ bool mptcp_take_enter(struct mptcp_subflow_context *subflow)
 }
 
 /**
- * mptcp_take_cancel() - end the take of a subflow that leaves its connection
+ * __mptcp_take_cancel() - end the take of a subflow that leaves its connection
  * @subflow: the subflow
  *
  * A subflow has no take when it leaves: its context is freed, and the connection may be.
@@ -201,9 +207,11 @@ bool mptcp_take_enter(struct mptcp_subflow_context *subflow)
  * No take starts for the subflow from here on: the caller owns the connection, and it is
  * not a send that leaves its push to takes.
  *
+ * mptcp_take_cancel() calls this while a program of the path is loaded.
+ *
  * Context: process context, the connection owned. May sleep.
  */
-void mptcp_take_cancel(struct mptcp_subflow_context *subflow)
+void __mptcp_take_cancel(struct mptcp_subflow_context *subflow)
 {
 	while (!bpf_coro_link_idle(&subflow->take_link)) {
 		if (bpf_coro_queue_take_back(&subflow->take_link)) {
