@@ -205,6 +205,17 @@ network context: ``bpf_napi_poll_run()`` sets one up.
   that no program took out in that time. The queue is stalled then, and
   declines until a program asks it again with ``bpf_napi_dequeue()``, or the
   NAPI is bound again.
+- The server: the BPF kthread whose body last found the queue of the NAPI
+  empty, with a ``bpf_napi_dequeue()`` that returned ``NULL``. The bind of a
+  NAPI names no server. When that body ends, the kernel takes back a poll
+  that waits there at once, and the queue is stalled as after a lease. The
+  thread need not be the one that the NAPI is bound to. A thread that asks
+  only when a count says that a poll waits is not the server: an executor
+  owes one ask that finds nothing before it parks. The end of the thread
+  that a NAPI is bound to unbinds its NAPIs, so a poll that waits comes back
+  at once then, with the cause ``BPF_CORO_QUEUE_CLOSE``, also where that
+  thread was never the server. See "The server" in
+  Documentation/bpf/computation_graph.rst.
 
 The queue declines where no thread takes the poll:
 
@@ -305,7 +316,8 @@ no poll at all: a poll waits in the queue, see 1.5.
   from the thread: at a bind and an unbind, when the lease of the queue
   ``thread`` runs out, where a detach takes back a poll that waits in the
   queue, and when the kernel takes the scheduling of a NAPI from
-  a thread that does not poll it.
+  a thread that does not poll it. It also does when the thread that served
+  the queue ends with a poll waiting there.
 
 1.7 Example
 -----------

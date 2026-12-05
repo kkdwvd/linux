@@ -268,16 +268,26 @@ late_initcall(bpf_napi_kfunc_init);
  * - Taking back. The drop path is the kernel's own poll in softirq, see
  *   napi_ext_hand_back(). The keeper takes a poll back that waited for
  *   NAPI_SCHED_KEEP_SECS: no thread served it, and the queue declines until one asks
- *   again. An unbind closes the queue, takes back what waits, and waits for a continuation
- *   that a thread has in hand, up to the return of the kfunc that ends it: no thread is in
- *   the driver's poll under bpf_napi_poll_run() when the unbind returns. The keeper sees to
- *   that, see bpf_coro_instance_close(). A detach takes back what waits. A thread hands a
- *   poll back with bpf_napi_drop(), and its continuation does with bpf_napi_poll_native().
- *   bpf_napi_poll() takes nothing back: a poll that waits is for the program that takes it
- *   out of the queue, so the code of the extension runs for every poll that it suspended.
+ *   again. It does the same at once where the server of the queue ends, see "The server"
+ *   below and in kernel/bpf/coro_queue.c. The server need not be the thread that the
+ *   NAPI is bound to. An unbind closes the queue, takes back what waits, and waits for a
+ *   continuation that a thread has in hand, up to the return of the kfunc that ends it: no
+ *   thread is in the driver's poll under bpf_napi_poll_run() when the unbind returns. The
+ *   keeper sees to that, see bpf_coro_instance_close(). A detach takes back what waits. A
+ *   thread hands a poll back with bpf_napi_drop(), and its continuation does with
+ *   bpf_napi_poll_native(). bpf_napi_poll() takes nothing back: a poll that waits is for the
+ *   program that takes it out of the queue, so the code of the extension runs for every poll
+ *   that it suspended.
  * - A thread does not sleep with a continuation in hand, and the verifier sees to that. So
  *   a poll that a thread took out waits for as long as that thread runs before it calls
  *   or drops the continuation.
+ * - The server. The server of the queue is the BPF kthread whose body last found it empty:
+ *   its bpf_napi_dequeue() returned NULL. The bind of a NAPI names no server. So a thread
+ *   that asks only when a count says that a poll waits is not the server, and an executor
+ *   owes one ask that finds nothing before it parks. The end of the thread that a NAPI is
+ *   bound to unbinds its NAPIs, see napi_bpf_release_task(): a poll that waits comes back
+ *   at once then, with the cause BPF_CORO_QUEUE_CLOSE, also where that thread was never
+ *   the server.
  * - The claim. bpf_napi_poll_run() in a thread holds NAPI_STATE_BPF_POLLING for the length
  *   of the driver's poll, as bpf_napi_poll() does. A poll that the driver schedules from
  *   inside and that the kernel marks for the thread is not polled before this thread is
@@ -485,9 +495,10 @@ static void napi_ext_hand_back(struct napi_struct *napi)
 
 /*
  * The keeper took back a poll that waited in the queue "thread": no thread served it within
- * the lease, or an unbind closed the queue. This is the work of the instance, in a kernel
- * thread, so softirq polls the NAPI before this returns. The keeper calls in a read section
- * of RCU, and nothing here sleeps.
+ * the lease, the thread that served the queue ended, or an unbind closed the queue. Only the
+ * lease is worth a warning: a thread that lives has stopped asking. This is the work of the
+ * instance, in a kernel thread, so softirq polls the NAPI before this returns. The keeper
+ * calls in a read section of RCU, and nothing here sleeps.
  */
 static void napi_ext_thread_drop(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				 enum bpf_coro_queue_cause cause)
@@ -780,7 +791,9 @@ __bpf_kfunc bool bpf_napi_enqueue_thread(void *frame__coro_offer)
  * Returns the continuation of the poll if one waits and the program may resume it: the
  * program was bound to the program of the frame when it was loaded. The caller calls the
  * continuation or drops it with bpf_napi_drop(), and does not sleep before that. Returns
- * NULL if no such poll waits. A call ends a stall of the queue: it takes polls again.
+ * NULL if no such poll waits. A call ends a stall of the queue: it takes polls again. A call
+ * that returns NULL in the body of a BPF kthread makes that thread the server of the queue,
+ * see "The server" above.
  */
 __bpf_kfunc struct bpf_napi_cont *bpf_napi_dequeue(u32 napi_id, struct bpf_prog_aux *aux)
 {
