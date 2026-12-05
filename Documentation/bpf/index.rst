@@ -22,6 +22,7 @@ that goes into great technical depth about the BPF Architecture.
    kfuncs
    computation_graph
    xrp_graph
+   nvme_tcp_graph
    reclaim_graph
    receive_graphs
    tcp_push_graph
