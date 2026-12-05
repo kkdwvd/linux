@@ -1,0 +1,442 @@
+.. SPDX-License-Identifier: GPL-2.0
+
+===================================================
+Computation graph of a request at an nvme-tcp queue
+===================================================
+
+nvme-tcp sends the requests of an I/O queue in the order in which the block
+layer dispatches them. ``nvme_tcp_queue_rq()`` sets the command up, starts the
+request and puts it on the list of its queue. The task that dispatches sends
+in line if it can. Otherwise the work of the queue sends, ``io_work`` on the
+CPU of the queue.
+
+An extension can decide when a request goes. It holds a request at its queue,
+so that the requests behind it pass, and a thread of the extension lets the
+request go later. The requests of a tenant that wants throughput can wait
+this way while those of a tenant that wants low latency go out.
+
+The request at its queue is a path that BPF programs steer, ``nvme_tcp_rq``.
+It is a computation graph, see Documentation/bpf/computation_graph.rst.
+``drivers/nvme/host/tcp_graph.h`` has the graph, and the build checks it.
+``drivers/nvme/host/tcp.c`` has the kfuncs, under "The struct_ops of a
+controller", and ``block/blk-mq-bpf.c`` has the frame that a request lends.
+This document says what a program may do with a request.
+
+A program gets the path as a struct_ops of the module ``nvme_tcp``,
+``bpf_nvme_tcp_ops``. It is attached to one controller.
+
+::
+
+        struct bpf_nvme_tcp_ops {
+                void (*arrive)(struct request *rq);
+                u32 ctrl;
+                u32 flags;
+        };
+
+``arrive()`` is required. ``ctrl`` is the instance of the controller, the N of
+``/dev/nvmeN``, and ``flags`` is 0. One extension is attached at a time: a
+second attachment fails with ``-EBUSY``, and one to a controller that is not
+there with ``-ENODEV``. The extension holds the controller while it is
+attached. With no extension the driver queues every request as before.
+
+The types and the kfuncs of the path are in the BTF of the module, so the
+module is loaded before the object of the extension.
+
+1. The path ``nvme_tcp_rq``
+===========================
+
+An invocation is one request of an I/O queue of the controller. It starts
+where ``nvme_tcp_queue_rq()`` would put the request on the list of its queue,
+and ends when the kernel has the request again, to send it. The invocation
+object is the ``struct request``. It holds the resource ``tag`` from the
+start: the tag of the request, and its block timeout, which runs. The keep
+time of ``tag`` is ``NVME_TCP_HELD_NS``, 1 s.
+
+1.1 The entry
+-------------
+
+The kernel calls ``arrive()`` with the request at the node ``started``. The
+command is set up, the request has its tag, and its timeout runs. The member
+runs in the task that dispatches the request, with bottom halves off, and it
+does not sleep. A sleepable program is refused as the member.
+
+Every command of an I/O queue comes here: reads and writes, flushes, discards
+and passthrough commands. The commands of the admin queue do not. A program
+reads the fields of the request, as ``rq->__sector``, ``rq->cmd_flags`` and
+``rq->tag``.
+
+1.2 Nodes
+---------
+
+=========== ================================== ===============================
+Node        Where the request is               What a program may do
+=========== ================================== ===============================
+``started`` The command is set up, and the     ``bpf_coro_frame_alloc_rq()``
+            timeout runs. This is the start    in the entry,
+            node, and the node at which a      ``bpf_nvme_tcp_hold()``,
+            continuation has the request       ``bpf_nvme_tcp_send()``
+            again.
+=========== ================================== ===============================
+
+1.3 Edges
+---------
+
+========================== ================ ============== ==================
+kfunc                      Kind             Nodes          Context
+========================== ================ ============== ==================
+``bpf_nvme_tcp_send()``    end              ``started``    bottom halves off
+``bpf_nvme_tcp_hold()``    suspend, may     ``started`` to bottom halves off
+                           decline          ``started``
+``bpf_nvme_tcp_dequeue()`` dequeue                         bottom halves off
+``bpf_nvme_tcp_drop()``    drop
+========================== ================ ============== ==================
+
+``void *bpf_coro_frame_alloc_rq(u64 size__k, struct request *rq__coro_host)``
+  No edge of the graph: the block layer has the kfunc, for the entry of any
+  driver that enters a program with a request. It returns the coroutine frame
+  of the request. The request is the host of the frame and lends
+  ``BLK_MQ_RQ_FRAME`` bytes, 64: the fields of ``struct request`` that only an
+  elevator uses. A program whose frame is larger fails to load, and no other
+  memory stands in. A request lends its frame once.
+
+  The kfunc returns NULL for a request that is not a plain read or write of a
+  queue without an elevator: a flush, a write with FUA or one in a flush
+  sequence, a request with an elevator, a discard or a write of zeroes, a
+  polled request, a passthrough or reserved one, and a request of a zoned
+  queue. Such a request has no frame, so it cannot wait, and the program
+  sends it. The kfunc is there on 64-bit architectures only.
+
+``void bpf_nvme_tcp_send(struct request *rq)``
+  Ends the invocation. The kernel queues the request as it would have without
+  the program. In ``arrive()`` the task that dispatches the request does so
+  when the program returns, and it sends in line where the native code does.
+  In a function of the frame the request joins the list of its queue, and the
+  work of the queue sends it: ``io_work``, or a turn of the thread that the
+  queue is bound to, see below.
+
+``bool bpf_nvme_tcp_hold(void *frame__coro_offer, u32 level)``
+  Suspends the request into the queue ``held`` of its nvme-tcp queue, at
+  ``level``. The frame is the one that the request lends. Its first slot has
+  the resume function and its second slot the destroy function, and it holds
+  nothing besides the request. The entry calls the kfunc, and so does a
+  resume function: a request can wait once more, behind the others of its
+  level.
+
+  The kfunc returns true if the queue has the request. The program has neither
+  the request nor the frame then: a thread may resume, send and complete the
+  request before the kfunc returns. It returns false if it declines, and the
+  program goes on in line with the request and the frame. It declines for a
+  queue that is not live, for a queue that holds ``NVME_TCP_HELD_MAX``
+  requests, for a level that the queue does not have, for a queue whose lease
+  ran out and that no program has served since, and for an extension that is
+  being detached.
+
+  The kfunc wakes nobody. The program wakes the thread that serves the queue,
+  with ``bpf_task_wake()``, or the thread looks by itself.
+
+``struct bpf_nvme_tcp_cont *bpf_nvme_tcp_dequeue(u32 ctrl, u32 qid)``
+  Takes a continuation out of the queue ``held`` of the I/O queue ``qid`` of
+  the controller ``ctrl``. Returns the handle of the first request whose frame
+  the calling program may resume, or NULL. There is none either if no
+  extension is attached to that controller, or if it has no such I/O queue.
+  The caller is code of a syscall program, as a test run or the body of a BPF
+  kthread is, and it is bound to the program of ``arrive()`` at load, see
+  ``coro_prog_fd``. A program that is bound to nothing gets NULL.
+
+  The caller has bottom halves off, in a region of ``bpf_local_bh_disable()``.
+  It calls the resume function or the destroy function of the handle in that
+  region, or it drops the handle, in the region or after it. It cannot sleep
+  with the handle, and it cannot return with it.
+
+``void bpf_nvme_tcp_drop(struct bpf_nvme_tcp_cont *cont)``
+  Gives a continuation back without calling it. The kernel sends the request,
+  as if the continuation had called ``bpf_nvme_tcp_send()``. No code of the
+  frame runs.
+
+``int bpf_nvme_tcp_held(u32 ctrl, u32 qid)``
+  No edge either. Returns how many requests wait in the queue ``held`` of that
+  I/O queue, as a snapshot. A request whose continuation a program took out
+  does not count. Returns ``-ENOENT`` if no extension is attached to the
+  controller, or if it has no such I/O queue.
+
+1.4 The queue ``held``
+----------------------
+
+A program queue that syscall programs resume with bottom halves off. The
+keeper of the kernel keeps it, see "The keeper of a queue" in
+Documentation/bpf/computation_graph.rst. The attachment has one instance for
+each I/O queue of the controller. A hold finds the instance by the queue of
+its request, and ``bpf_nvme_tcp_dequeue()`` names it by ``ctrl`` and ``qid``.
+Which thread serves an instance is state of the extension. An instance does
+not depend on who runs the work of its nvme-tcp queue.
+
+- Capacity ``NVME_TCP_HELD_MAX``, 256, for each instance.
+- Full: decline. The program still has the request, and sends it.
+- Levels: ``NVME_TCP_HELD_LEVELS``, 4. Level 0 leaves first, and the requests
+  of one level leave in the order of their holds. A request that is not held
+  passes the held ones.
+- Drop: complete. The kernel sends a request that it takes back, and one that
+  a program drops, as if the program had sent it. The frame holds nothing but
+  its request, so no code of the program runs for it.
+- Lease: ``NVME_TCP_HELD_NS``, 1 s from the hold. The kernel takes back a
+  request that still waits then. The instance takes no request after that,
+  until a program asks it for one again with ``bpf_nvme_tcp_dequeue()``. A
+  dequeue that finds nothing counts. So an extension holds requests only at a
+  queue that one of its threads serves.
+
+``enum bpf_nvme_tcp_held`` has the bounds for the code of an extension, which
+reads them with ``bpf_core_enum_value()``: ``BPF_NVME_TCP_HELD_LEVELS``,
+``BPF_NVME_TCP_HELD_MAX`` and ``BPF_NVME_TCP_HELD_MS``, the lease in
+milliseconds.
+
+The kernel takes a request back when:
+
+- Its lease runs out. A freeze of the request queue waits no longer than the
+  lease for a held request.
+- Its queue stops, for error recovery, a reset or a deletion of the
+  controller. The requests are cancelled with the others of the queue then.
+- The request times out. A held request was never sent, so the kernel sends
+  it, and the request has its time again. The timer of the block layer rounds
+  up by a second or more, so the lease of a request that waits alone comes
+  before its timeout.
+- The extension is detached.
+
+The kernel does not take back a request whose continuation a program took
+out. The keeper counts it until the program has called or dropped the
+continuation, and a queue that stops and a detach wait for the program. The
+program does not sleep with the continuation, so that wait is short. A
+continuation that is called after the stop or the detach began finds a queue
+that declines a hold, and sends its request.
+
+1.5 The functions of a frame
+----------------------------
+
+The first slot of the frame has the resume function and the second slot the
+destroy function, as in the frame that a compiler makes for a coroutine. A
+program that took the continuation out calls one of the two.
+
+Both are verified as code of a syscall program, with the request at
+``started`` and bottom halves off. The hold goes from ``started`` to
+``started``, and the frame is in its host in a queue that programs resume, so
+the kernel never runs the destroy function: it sends a request that it takes
+back without the program. The destroy function is therefore verified once, at
+the node of the continuation.
+
+- The resume function sends the request, or holds it again.
+- The destroy function sends the request. It cannot hold it: "the destroy
+  function of a parked coro_frame cannot suspend a coro_frame". One that
+  returns without the send is refused as well: "Unreleased reference".
+- One function may be in both slots. It is held to the rule of the destroy
+  function then: accepted if it sends, refused if it holds again.
+- Neither function sleeps, takes a continuation out of a queue, enables the
+  bottom halves that its caller disabled, or has an ``unwind_exit``, which
+  would unwind the program that calls it.
+
+1.6 A thread that is unwound
+----------------------------
+
+The kernel may cancel the body of a thread while it has a continuation in its
+hands: the body throws, or it faults. The landing pad of the body leaves the
+region with bottom halves off and drops the continuation. The kernel sends
+the request, and no code of the frame runs. The thread ends, and
+``bpf_kthread_stop()`` returns what the body threw.
+
+A program with a ``bpf_throw()`` that may hold a continuation there loads
+only if the landing pad can find the handle, in a register that a call keeps
+or on the stack.
+
+The request is on the list of its queue then. If the queue is bound to the
+thread, it is owed a turn that this thread no longer runs. The request goes
+out at the next kick of the queue, which queues ``io_work`` once the thread
+exits, or at the unbind. So a loader unbinds the queues of a thread that was
+unwound, and binds them to a new one.
+
+2. The work of a queue on a thread
+==================================
+
+The thread that resumes the held requests of a queue can also run the send
+and receive work of that queue, in place of ``io_work``. It decides then when
+the queue sends and receives, between its other queues. This is no path of
+its own: a turn is work of the kernel, no code of an extension runs in it,
+and it takes no request from a program. The kfuncs are for syscall programs,
+and loading a program that calls one needs ``CAP_SYS_ADMIN``.
+
+``int bpf_nvme_tcp_bind(u32 ctrl, u32 qid, struct task_struct *task)``
+  Binds the queue to ``task``. From then on, where the driver would queue
+  ``io_work``, it marks the queue owed and wakes ``task``. The task that
+  dispatches a request still sends in line where it would have. The kfunc may
+  sleep. Returns 0, ``-ENOENT`` if there is no such queue or it is not live,
+  ``-EBUSY`` if the queue is bound already, ``-EOPNOTSUPP`` for a queue with
+  TLS, or ``-ENOMEM``.
+
+``int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)``
+  Gives the work back to ``io_work`` and queues it, for what the queue was
+  owed. A turn that is under way ends first. Returns 0, or ``-ENOENT`` if the
+  queue is not bound. The binding also ends when the queue is freed: at a
+  reset, a reconnect and a deletion of the controller. While the thread exits,
+  a kick queues ``io_work``.
+
+``int bpf_nvme_tcp_round(u32 ctrl, u32 qid, u32 budget)``
+  Runs one turn of the queue if the queue is owed: a send if nobody else is
+  sending, and a receive of ``budget`` bytes at most, or of all that the
+  socket has if ``budget`` is 0. The kfunc may sleep, so the thread calls it
+  outside its region with bottom halves off. Returns 0 if nothing was owed,
+  ``BPF_NVME_TCP_TURN`` if a turn ran and left nothing, and
+  ``BPF_NVME_TCP_MORE`` if it left work, and the queue stays owed. Returns
+  ``-ENOENT`` if the queue is not bound, ``-ENODEV`` if it is stopping, and
+  otherwise the error that the turn met. ``enum bpf_nvme_tcp_round`` is in the
+  BTF of the module.
+
+``int bpf_nvme_tcp_owed(u32 ctrl, u32 qid)``
+  Returns 1 if a kick came since the last turn of the queue began, 0 if not,
+  and ``-ENOENT`` if the queue is not bound.
+
+A request that a function of a frame sends, and one that a program drops, is
+only put on the list of its queue. The turn that follows sends it. So a
+thread runs the turn of a queue after it resumed requests of that queue.
+
+2.1 When the thread parks
+-------------------------
+
+A kick marks the queue owed. It wakes the thread if the queue was not owed
+before, with one exception: the kernel does not wake a thread for a kick that
+the thread gives itself, outside of an interrupt. A wake of itself would only
+end its next park at once. These are the kicks of a thread's own:
+
+- a turn that it runs, which kicks for what came to the socket meanwhile;
+- a resume function or a destroy function that it calls and that sends the
+  request;
+- a continuation that it drops.
+
+The queue is owed after such a kick, and the kick left no wake pending. A
+kick from elsewhere that comes later finds the queue owed and wakes nobody
+either. So the rule for a thread is:
+
+  The thread parks only when none of its queues is owed.
+  ``bpf_nvme_tcp_round()`` or ``bpf_nvme_tcp_owed()`` returned 0 for each of
+  them, after the last turn that the thread ran and the last continuation
+  that it called or dropped.
+
+A pass over the queues in which no round ran a turn is not enough if the
+thread called or dropped a continuation after the round of a queue. A thread
+that parks there sleeps on the requests that it released until its park times
+out.
+
+A look that finds nothing owed loses no work. The next kick comes from an
+interrupt on top of the thread or from another task, and finds the queue not
+owed, so it wakes the thread. The wake is pending when the thread parks, and
+the park returns at once.
+
+3. Example
+==========
+
+::
+
+        static void resume_fn(void *frame)      /* at "started", in a thread */
+        {
+                u64 *f = frame;
+
+                bpf_nvme_tcp_send((struct request *)f[2]);
+        }
+
+        SEC("struct_ops/arrive")
+        void BPF_PROG(arrive, struct request *rq)
+        {
+                u64 *f;
+
+                if (!waits(rq)) {
+                        bpf_nvme_tcp_send(rq);
+                        return;
+                }
+                f = bpf_coro_frame_alloc_rq(64, rq);
+                if (!f) {
+                        bpf_nvme_tcp_send(rq);  /* no frame: it goes now */
+                        return;
+                }
+                f[0] = (u64)resume_fn;
+                f[1] = (u64)resume_fn;          /* to destroy is to send too */
+                f[2] = (u64)rq;
+                if (!bpf_nvme_tcp_hold(f, level_of(rq)))
+                        bpf_nvme_tcp_send(rq);  /* declined: it goes now */
+        }
+
+        /* What a compiler emits for a coroutine handle: the first slot. */
+        #define resume(cont) ((void (*)(void *))((void **)(cont))[0])(cont)
+
+        static int thread_fn(u64 arg)           /* the body of a BPF kthread */
+        {
+                struct bpf_nvme_tcp_cont *cont;
+                int i;
+
+                while (!bpf_kthread_should_stop()) {
+                        while (bpf_nvme_tcp_round(ctrl, qid, 0) > 0)
+                                ;
+                        if (may_release()) {
+                                bpf_local_bh_disable();
+                                for (i = 0; i < BATCH; i++) {
+                                        cont = bpf_nvme_tcp_dequeue(ctrl, qid);
+                                        if (!cont)
+                                                break;
+                                        resume(cont);
+                                }
+                                bpf_local_bh_enable();
+                        }
+                        /* What was released made the queue owed. */
+                        if (bpf_nvme_tcp_owed(ctrl, qid) == 1)
+                                continue;
+                        bpf_task_park(timeout, 0);
+                }
+                return 0;
+        }
+
+The thread is created by a syscall program that is bound to ``arrive()``, and
+another syscall program binds the queue to it with ``bpf_nvme_tcp_bind()``.
+The park has a timeout, because a hold wakes nobody.
+
+4. What the verifier holds a program to
+=======================================
+
+The kfuncs of the path are registered for struct_ops programs, which the entry
+is, and for syscall programs, which a function of a frame is verified as and a
+thread that takes a continuation out is. They have no filter. The graph tells
+the programs apart:
+
+- ``arrive()`` sends the request or holds it on every path. After a hold that
+  the queue took, the program has no request and no frame.
+- ``arrive()`` is not sleepable, and calls nothing that may sleep.
+- The frame of a request is in the request, in 64 bytes, and holds no
+  reference besides it. A request lends one frame.
+- Every frame has a destroy function in its second slot.
+- A function of a frame ends the request or, for the resume function, holds
+  it again, see "The functions of a frame".
+- Only syscall programs take a continuation out of ``held``. ``arrive()`` and
+  the functions of a frame cannot.
+- A program asks for a continuation with bottom halves off, and calls it with
+  bottom halves off.
+- A program calls or drops every continuation that it took out, and does not
+  sleep in between. A turn of the queue sleeps.
+
+``tools/testing/selftests/bpf/progs/verifier_nvme_tcp.c`` has a program for
+each of these, and ``prog_tests/verifier_nvme_tcp.c`` the message of the
+verifier. ``progs/nvme_tcp_held.c`` and ``progs/nvme_tcp_exec.c`` use the path
+and the turns by hand.
+
+As on every path, no program of this one makes a tail call.
+
+5. Limits
+=========
+
+- One extension is attached at a time, to one controller.
+- A frame has 64 bytes, and only a plain read or write of a queue without an
+  elevator has one. Every other request goes when it arrives.
+- The bounds of ``held`` are fixed: 256 requests for each I/O queue, 4 levels
+  and a lease of 1 s. A shorter bound is a timer of the extension.
+- ``bpf_nvme_tcp_held()`` does not tell a queue that takes no request after a
+  lease ran out from one that is empty.
+- No code of the extension runs for a request that the kernel takes back or
+  that a program drops. A count that the extension keeps where it sends
+  misses these.
+- A queue with TLS cannot be bound to a thread, and a request of it can be
+  held all the same: ``io_work`` sends it.
+- A request of a thread that was unwound waits for the next kick of its
+  queue or for the unbind, see "A thread that is unwound".
