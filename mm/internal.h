@@ -1251,6 +1251,9 @@ enum folio_write {
 
 enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
 		struct folio *folio, struct list_head *folio_list);
+bool reclaim_folio_write_begin(struct folio *folio, enum folio_write *written);
+enum folio_write reclaim_folio_write_end(struct swap_io_ctx *ctx,
+		struct folio *folio, bool stored);
 
 enum ttu_flags;
 struct tlbflush_unmap_batch;
