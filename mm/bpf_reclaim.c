@@ -293,8 +293,7 @@ static void *reclaim_ext_slot_frame(struct reclaim_ext_slot *slot)
 /* The slot of a frame, or NULL for a frame that no folio hosts. */
 static struct reclaim_ext_slot *reclaim_ext_frame_slot(void *frame)
 {
-	struct reclaim_ext_slot *slot = frame - BPF_CORO_FRAME_HDR -
-					offsetof(struct reclaim_ext_slot, frame);
+	struct reclaim_ext_slot *slot = bpf_coro_frame_host(frame, struct reclaim_ext_slot, frame);
 	struct bpf_coro_reserve *slots = reclaim_ext_slots;
 
 	return slots && bpf_coro_reserve_owns(slots, slot) ? slot : NULL;
@@ -1535,8 +1534,8 @@ __bpf_kfunc struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(u32 key,
  */
 __bpf_kfunc void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont)
 {
-	struct reclaim_ext_request *req = (void *)cont - BPF_CORO_FRAME_HDR -
-					  offsetof(struct reclaim_ext_request, frame);
+	struct reclaim_ext_request *req = bpf_coro_frame_host(cont, struct reclaim_ext_request,
+							      frame);
 
 	/*
 	 * A kfunc runs inside a program and cannot destroy a frame, so the work of the keeper
@@ -1754,6 +1753,7 @@ out:
 /* Take the extension off. The caller holds reclaim_ext_mutex. */
 static void reclaim_ext_detach(void)
 {
+	bool wait = false;
 	int key;
 
 	rcu_assign_pointer(reclaim_ext_ops, NULL);
@@ -1766,17 +1766,24 @@ static void reclaim_ext_detach(void)
 	 */
 	wait_var_event(&reclaim_ext_calls_open, !atomic_read(&reclaim_ext_calls_open));
 	/*
-	 * Every call has its folios back, so the queues are empty and stay so. The close lets
+	 * Every call has its folios back, so the queues are empty and stay so. The shut lets
 	 * the timer and the work of each instance come to rest before the slots go.
 	 */
 	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
-		bpf_coro_instance_close(&reclaim_ext_execs[key]);
+		wait |= bpf_coro_instance_shut(&reclaim_ext_execs[key]);
 	/*
-	 * The requests that wait are handed back. The close waits for the requests that
+	 * The requests that wait are handed back. The shut waits for the requests that
 	 * workers have in their hands, whose scans go the kernel's way from here on.
 	 */
 	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
-		bpf_coro_instance_close(&reclaim_ext_scans[key]);
+		wait |= bpf_coro_instance_shut(&reclaim_ext_scans[key]);
+	/*
+	 * One grace period for the instances that ask for it, and not one for each: for a
+	 * kfunc that ended a folio or a request and still runs, and for a BPF kthread that
+	 * served a key and ends. Both queues sleep, so the wait of one is that of the other.
+	 */
+	if (wait)
+		bpf_coro_queue_synchronize(&reclaim_ext_scan);
 	static_branch_dec(&reclaim_ext_key);
 	WRITE_ONCE(reclaim_ext_batch, 0);
 	if (static_key_enabled(&reclaim_ext_sleeps_key))
