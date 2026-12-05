@@ -8,9 +8,9 @@
  *
  * The servers call the frames of the member schedule() of an extension, so they are in the
  * object of that extension: progs/napi_ext.c and progs/napi_ext_null.c include this file.
- * The two programs that take a poll out are not loaded with their object. The test binds
- * them to the program of schedule() once that one is loaded, and loads them then. See
- * prog_tests/napi_ext.c.
+ * The two programs that take a poll out name the program of schedule() with __coro_prog(),
+ * and libbpf binds them to it where it loads the object. The file that includes this one
+ * says which program that is, in NAPI_EXT_SERVES. See prog_tests/napi_ext.c.
  */
 #ifndef __NAPI_EXT_THREAD_H
 #define __NAPI_EXT_THREAD_H
@@ -24,6 +24,9 @@ extern void bpf_napi_drop(struct bpf_napi_cont *cont) __ksym;
 
 /* Longer than a test waits, so that a lost wake fails the test. */
 #define SERVER_PARK_NS	(10ULL * 1000 * 1000 * 1000)
+
+/* __coro_prog() makes a string of its argument as it is written. This one expands it first. */
+#define __serves(prog)	__coro_prog(prog)
 
 /* What a compiler emits for a coroutine handle: the functions are in the frame. */
 #define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
@@ -195,8 +198,9 @@ static struct task_struct *take(void)
 	return bpf_kptr_xchg(&slot->task, NULL);
 }
 
-/* Create the thread and start it. Loaded by the test, behind the program of schedule(). */
-SEC("?syscall")
+/* Create the thread and start it. Its body calls the frames of the program of schedule(). */
+SEC("syscall")
+__serves(NAPI_EXT_SERVES)
 int create_server(struct napi_args *args)
 {
 	struct task_struct *task;
@@ -273,9 +277,9 @@ int unbind_server(struct napi_args *args)
 
 /*
  * The task of the test serves the queue of args->napi_id once. Returns whether a poll waited.
- * Loaded by the test, behind the program of schedule().
  */
-SEC("?syscall")
+SEC("syscall")
+__serves(NAPI_EXT_SERVES)
 int serve_once(struct napi_args *args)
 {
 	return serve_one(args->napi_id);

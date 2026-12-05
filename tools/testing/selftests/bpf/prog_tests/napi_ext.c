@@ -195,37 +195,13 @@ struct servers {
 static struct servers thr;
 
 /*
- * The programs that take a poll out call the frames of schedule(), so they are bound to
- * that program. It has to be loaded for that. Before the object is loaded: they are not
- * loaded with it.
+ * Load the extension under test. The programs that take a poll out call the frames of
+ * schedule(), and name that program in their source: libbpf loads it first and binds them.
  */
-static bool servers_manual(const struct servers *t)
-{
-	return ASSERT_OK(bpf_program__set_load_strategy(t->create_server,
-							BPF_PROG_LOAD_STRATEGY_MANUAL),
-			 "create_server, by hand") &&
-	       ASSERT_OK(bpf_program__set_load_strategy(t->serve_once,
-							BPF_PROG_LOAD_STRATEGY_MANUAL),
-			 "serve_once, by hand");
-}
-
-/* The object is loaded: bind them to the program of schedule(), and load them. */
-static bool servers_load(const struct servers *t, const struct bpf_program *schedule)
-{
-	int fd = bpf_program__fd(schedule);
-
-	return ASSERT_OK(bpf_program__set_coro_prog_fd(t->create_server, fd), "bind create_server") &&
-	       ASSERT_OK(bpf_program__load(t->create_server), "load create_server") &&
-	       ASSERT_OK(bpf_program__set_coro_prog_fd(t->serve_once, fd), "bind serve_once") &&
-	       ASSERT_OK(bpf_program__load(t->serve_once), "load serve_once");
-}
-
-/* Load the extension under test, and its servers behind it. */
 static bool ext_load(const char *what)
 {
 	thr = (struct servers)SERVERS(ext);
-	return servers_manual(&thr) && ASSERT_OK(napi_ext__load(ext), what) &&
-	       servers_load(&thr, ext->progs.schedule);
+	return ASSERT_OK(napi_ext__load(ext), what);
 }
 
 /* Start the thread of @t, and bind the NAPI to it. */
@@ -767,12 +743,10 @@ static struct bpf_link *attach_null(struct napi_ext_null **nullp, int ifindex, _
 				    int which, int where)
 {
 	struct napi_ext_null *null = napi_ext_null__open();
-	struct servers servers;
 	struct bpf_link *l;
 
 	if (!ASSERT_OK_PTR(null, "napi_ext_null__open"))
 		return NULL;
-	servers = (struct servers)SERVERS(null);
 	null->struct_ops.napi_null->ifindex = ifindex;
 	null->struct_ops.napi_null->flags = flags;
 	null->struct_ops.napi_entry->ifindex = ifindex;
@@ -781,9 +755,7 @@ static struct bpf_link *attach_null(struct napi_ext_null **nullp, int ifindex, _
 	null->struct_ops.napi_at->flags = flags;
 	null->struct_ops.napi_thread->ifindex = ifindex;
 	null->struct_ops.napi_thread->flags = flags;
-	if ((which == NULL_THREAD && !servers_manual(&servers)) ||
-	    !ASSERT_OK(napi_ext_null__load(null), "napi_ext_null__load") ||
-	    (which == NULL_THREAD && !servers_load(&servers, null->progs.schedule_thread))) {
+	if (!ASSERT_OK(napi_ext_null__load(null), "napi_ext_null__load")) {
 		napi_ext_null__destroy(null);
 		return NULL;
 	}
