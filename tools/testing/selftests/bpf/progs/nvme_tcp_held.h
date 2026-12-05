@@ -26,6 +26,8 @@ enum {
 	EXEC_RESUME,		/* turns, and it resumes what is held; it never parks */
 	EXEC_RESUME_PARK,	/* the same, and it parks for a short time with nothing to do */
 	EXEC_THROW,		/* turns, and it throws with a continuation in its hands */
+	EXEC_OWED,		/* turns, then it takes what is held; it parks if nothing is owed */
+	EXEC_LATE,		/* the same, but it parks without a look at the queue */
 };
 
 /* What a program does with a continuation that it took out of the queue */
@@ -36,6 +38,8 @@ enum {
 };
 
 #define NR_ORDER	256
+/* How long the executor parks with EXEC_LATE */
+#define LATE_PARK_MS	200
 
 /* The context of the syscall programs */
 struct held_args {
