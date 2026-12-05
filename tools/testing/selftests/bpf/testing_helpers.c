@@ -6,6 +6,7 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/utsname.h>
 #include <alloca.h>
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
@@ -585,6 +586,14 @@ bool is_large_stack_supported(void)
 		return false;
 	}
 	return supported;
+}
+
+/* Whether the kernel is built with CONFIG_PREEMPT_RT, which its version string says */
+bool is_preempt_rt(void)
+{
+	struct utsname uts;
+
+	return !uname(&uts) && strstr(uts.version, "PREEMPT_RT");
 }
 
 int stack_mprotect(void)

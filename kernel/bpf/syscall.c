@@ -3,6 +3,7 @@
  */
 #include <crypto/sha2.h>
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
 #include <linux/bpf-cgroup.h>
 #include <linux/bpf_trace.h>
 #include <linux/bpf_lirc.h>
@@ -1386,6 +1387,19 @@ static int map_check_btf(struct bpf_map *map, struct bpf_token *token,
 	if (ret < 0)
 		goto free_map_tab;
 
+	/*
+	 * The program whose parked coroutine frames a map holds destroys them when it goes, see
+	 * bpf_coro_prog_release(), and finds them all: a kptr field lives as long as the memory
+	 * of its value does, which is up to the allocator where the map is not preallocated.
+	 */
+	ret = bpf_record_holds_parked(map->record);
+	if (ret < 0)
+		goto free_map_tab;
+	if (ret && (!map->ops->map_free_parked || (map->map_flags & BPF_F_NO_PREALLOC))) {
+		ret = -EOPNOTSUPP;
+		goto free_map_tab;
+	}
+
 	if (map->ops->map_check_btf) {
 		ret = map->ops->map_check_btf(map, btf, key_type, value_type);
 		if (ret < 0)
@@ -2527,6 +2541,12 @@ static void bpf_prog_put_deferred(struct work_struct *work)
 	 * Stop them first; this waits for each of them to exit.
 	 */
 	bpf_prog_free_kthreads(aux);
+	/*
+	 * While all of the program is there for the destroy functions of its frames, and when
+	 * no thread of it parks one any more.
+	 */
+	if (aux->coro_parks)
+		bpf_coro_prog_release(prog);
 	perf_event_bpf_event(prog, PERF_BPF_EVENT_PROG_UNLOAD, 0);
 	bpf_audit_prog(prog, BPF_AUDIT_UNLOAD);
 	bpf_prog_free_id(prog);
@@ -2538,8 +2558,13 @@ static void __bpf_prog_put(struct bpf_prog *prog)
 	struct bpf_prog_aux *aux = prog->aux;
 
 	if (atomic64_dec_and_test(&aux->refcnt)) {
-		/* Stopping the prog's threads blocks, which the direct path may not. */
-		if (in_hardirq() || irqs_disabled() || !list_empty(&aux->kthreads)) {
+		bpf_coro_frames_stop(prog);
+		/*
+		 * Stopping the prog's threads blocks, which the direct path may not, and
+		 * bpf_coro_prog_release() sleeps.
+		 */
+		if (in_hardirq() || irqs_disabled() || !list_empty(&aux->kthreads) ||
+		    aux->coro_parks) {
 			INIT_WORK(&aux->work, bpf_prog_put_deferred);
 			schedule_work(&aux->work);
 		} else {
@@ -2962,8 +2987,57 @@ int __init __used bpf_multi_func(void) { return 0; }
 
 BTF_ID_LIST_GLOBAL_SINGLE(bpf_multi_func_btf_id, func, bpf_multi_func)
 
+/*
+ * Bind @prog to the programs whose coroutine frames it calls. It holds each of them until it
+ * is freed itself, see bpf_prog_free(), also when its load fails. attr->coro_prog_fd names one
+ * program, and attr->coro_prog_fds names up to BPF_CORO_PROGS_MAX: one form or the other.
+ */
+static int bpf_prog_bind_coro_progs(struct bpf_prog *prog, const union bpf_attr *attr,
+				    bpfptr_t uattr)
+{
+	u32 fds[BPF_CORO_PROGS_MAX], cnt = attr->coro_prog_cnt, i, j;
+	struct bpf_prog_aux *aux = prog->aux;
+	struct bpf_prog *coro_prog;
+
+	if (attr->coro_prog_fd) {
+		if (cnt || attr->coro_prog_fds)
+			return -EINVAL;
+		fds[0] = attr->coro_prog_fd;
+		cnt = 1;
+	} else if (cnt) {
+		if (!attr->coro_prog_fds)
+			return -EINVAL;
+		if (cnt > BPF_CORO_PROGS_MAX)
+			return -E2BIG;
+		if (copy_from_bpfptr(fds, make_bpfptr(attr->coro_prog_fds, uattr.is_kernel),
+				     cnt * sizeof(fds[0])))
+			return -EFAULT;
+	} else {
+		return attr->coro_prog_fds ? -EINVAL : 0;
+	}
+
+	aux->coro_progs = kmalloc_array(cnt, sizeof(*aux->coro_progs), GFP_USER);
+	if (!aux->coro_progs)
+		return -ENOMEM;
+	for (i = 0; i < cnt; i++) {
+		coro_prog = bpf_prog_get(fds[i]);
+		if (IS_ERR(coro_prog))
+			return PTR_ERR(coro_prog);
+		aux->coro_progs[aux->coro_prog_cnt++] = coro_prog;
+		/* The frames are those of the programs that park them. */
+		if (coro_prog->aux->coro_prog_cnt)
+			return -EINVAL;
+		/* Each program is named once. */
+		for (j = 0; j < i; j++) {
+			if (aux->coro_progs[j] == coro_prog)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 /* last field in 'union bpf_attr' used by this command */
-#define BPF_PROG_LOAD_LAST_FIELD keyring_id
+#define BPF_PROG_LOAD_LAST_FIELD coro_prog_fds
 
 static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_attr *attr_log)
 {
@@ -3123,6 +3197,10 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_at
 	prog->aux->user = get_current_user();
 	prog->len = attr->insn_cnt;
 
+	err = bpf_prog_bind_coro_progs(prog, attr, uattr);
+	if (err)
+		goto free_prog;
+
 	err = bpf_prog_stream_init(prog, GFP_USER | BPF_GFP_MAYFAIL);
 	if (err)
 		goto free_prog;
@@ -3227,6 +3305,8 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_at
 	return err;
 
 free_used_maps:
+	/* It never ran: the maps that it took are free at once, see claim_coro_maps(). */
+	bpf_coro_prog_disown(prog);
 	/* In case we have subprogs, we need to wait for a grace
 	 * period before we can tear down JIT memory since symbols
 	 * are already exposed under kallsyms.

@@ -14,7 +14,7 @@ static struct bpf_insn *fill(struct bpf_insn *insn, int cnt, int reg)
 }
 
 /*
- * Syscall prog that loops until may_goto expires. Its target is 'off' insns
+ * Tc prog that loops until may_goto expires. Its target is 'off' insns
  * away:
  *
  *	r6 = r7 = 0, but not a constant for the verifier
@@ -92,6 +92,12 @@ static void test_far(int off, bool subprog)
 
 void test_may_goto_far(void)
 {
+	/* Without a JIT may_goto counts trips and jumps to its target: the prog is not unwound. */
+	if (!is_jit_enabled()) {
+		test__skip();
+		return;
+	}
+
 	if (test__start_subtest("32762"))
 		test_far(32762, false);
 	if (test__start_subtest("32767"))
