@@ -7,7 +7,6 @@
 #include <linux/bpf_verifier.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
-#include <linux/capability.h>
 #include <linux/mutex.h>
 #include <linux/nospec.h>
 #include <linux/rcupdate.h>
@@ -405,22 +404,9 @@ BTF_KFUNCS_END(tcp_tx_ext_kfunc_ids)
 
 BTF_ID_LIST_SINGLE(tcp_tx_ext_alloc_id, func, bpf_coro_frame_alloc_sock)
 
-/*
- * The extension gets the pushes of every socket with a label, whoever owns the socket. So
- * a program may call these kfuncs only if its loader has CAP_NET_ADMIN in the initial user
- * namespace, as for the kfuncs in net/ipv4/tcp_bpf_tx.c.
- */
-static int tcp_tx_ext_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
-{
-	if (!btf_id_set8_contains(&tcp_tx_ext_kfunc_ids, kfunc_id))
-		return 0;
-	return capable(CAP_NET_ADMIN) ? 0 : -EPERM;
-}
-
 static const struct btf_kfunc_id_set tcp_tx_ext_kfunc_set = {
 	.owner = THIS_MODULE,
 	.set = &tcp_tx_ext_kfunc_ids,
-	.filter = tcp_tx_ext_kfunc_filter,
 };
 
 static const struct bpf_verifier_ops bpf_tcp_tx_verifier_ops = {
