@@ -483,8 +483,11 @@ __bpf_kfunc int bpf_testmod_item_closed(void)
 }
 
 /*
- * Take the item with @id back by its object, as an opener does at its join. Returns 1 if the
- * item waited on a shelf: the module has ended it. Returns 0 if it did not wait there.
+ * Take the item with @id back by its object, as an opener does at its join. The module names
+ * no queue: the keeper finds the item where it waits. Returns 1 if the item waited: the
+ * module has ended it. Returns 0 if it did not: a program has it, or it has ended.
+ *
+ * Only for an item whose frame is in the item, see bpf_coro_queue_take_back().
  */
 __bpf_kfunc int bpf_testmod_item_take_back(u32 id)
 {
@@ -496,8 +499,7 @@ __bpf_kfunc int bpf_testmod_item_take_back(u32 id)
 	/* An item is not freed before it is out of the table. */
 	raw_spin_lock_irqsave(&bpf_testmod_item_lock, flags);
 	item = bpf_testmod_item_queued[id];
-	if (item && !bpf_coro_queue_take_back(bpf_testmod_item_inst(ITEM_Q_SHELF, item),
-					      &item->host.link))
+	if (item && !bpf_coro_queue_take_back(&item->host.link))
 		item = NULL;
 	raw_spin_unlock_irqrestore(&bpf_testmod_item_lock, flags);
 	if (!item)
