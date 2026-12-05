@@ -52,6 +52,13 @@ struct {
 	__type(value, struct lock_elem);
 } locks SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+	__uint(max_entries, 1);
+	__uint(key_size, sizeof(__u32));
+	__uint(value_size, sizeof(__u32));
+} jmp SEC(".maps");
+
 void *arena_ptr;
 /* The verifier doesn't know what is in there */
 unsigned long zero;
@@ -1745,6 +1752,86 @@ int cont_faults_in_region(void *ctx)
 	coro_call(coro);
 	bpf_local_bh_enable();
 	return 7;
+}
+
+/*
+ * The target of a tail call is another program. It was verified with the context of its own
+ * entry and runs in place of its caller: it does not see the region that the caller is in,
+ * and the caller does not see what the target does. So a program with a region makes no tail
+ * call, wherever the two are, and no program array takes it, see prog_tests/local_bh.c.
+ */
+#define NO_TAIL_CALL \
+	"tail_calls are not allowed in a program of a computation graph: it has a region with bottom halves off"
+
+/* In the region the call is refused where it is, as it is with preemption off */
+SEC("syscall")
+__description("bh: a tail call in the region")
+__failure __msg("tail_call cannot be used inside bpf_local_bh_disable-ed region")
+int tail_call_in_region(void *ctx)
+{
+	bpf_local_bh_disable();
+	bpf_tail_call(ctx, &jmp, 0);
+	bpf_local_bh_enable();
+	return 0;
+}
+
+SEC("syscall")
+__description("bh: a tail call behind the region")
+__failure __msg(NO_TAIL_CALL)
+int tail_call_behind_region(void *ctx)
+{
+	bpf_local_bh_disable();
+	bpf_local_bh_enable();
+	bpf_tail_call(ctx, &jmp, 0);
+	return 0;
+}
+
+static __noinline int static_tail_calls(void *ctx)
+{
+	bpf_tail_call(ctx, &jmp, 0);
+	return 0;
+}
+
+SEC("syscall")
+__description("bh: a static function with a tail call is called in the region")
+__failure __msg("tail_call cannot be used inside bpf_local_bh_disable-ed region")
+int static_tail_call_in_region(void *ctx)
+{
+	int x;
+
+	bpf_local_bh_disable();
+	x = static_tail_calls(ctx);
+	bpf_local_bh_enable();
+	return x;
+}
+
+__noinline int global_tail_calls(void *ctx __arg_ctx)
+{
+	bpf_tail_call(ctx, &jmp, 0);
+	return 0;
+}
+
+/* The function is verified alone, and its caller knows nothing of the target: it may sleep */
+SEC("syscall")
+__description("bh: a global function with a tail call is called in the region")
+__failure __msg(NO_TAIL_CALL)
+int global_tail_call_in_region(void *ctx)
+{
+	int x;
+
+	bpf_local_bh_disable();
+	x = global_tail_calls(ctx);
+	bpf_local_bh_enable();
+	return x;
+}
+
+/* A program that has no region makes a tail call as before */
+SEC("syscall")
+__description("bh: a tail call in a program without a region")
+__success
+int tail_call_without_region(void *ctx)
+{
+	return global_tail_calls(ctx);
 }
 
 #else
