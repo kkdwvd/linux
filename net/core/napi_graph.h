@@ -25,18 +25,28 @@
  * - bpf_coro_frame_alloc_napi() gives the frame of the poll, in the NAPI.
  * - bpf_napi_enqueue_softirq() suspends the poll into the queue "softirq". Softirq of this
  *   CPU resumes the continuation at "due".
+ * - bpf_napi_enqueue_thread() suspends the poll into the queue "thread" of the NAPI. A
+ *   thread resumes the continuation at "due". The kfunc declines where no thread takes
+ *   the poll, and the program goes on with the NAPI and the frame.
  * - bpf_napi_poll_at() ends the invocation and names a queue: softirq of this CPU, or the
  *   BPF kthread that the NAPI is bound to. The kernel polls natively at that queue. This
  *   is the end "natively at queue q", for a program that has nothing to do where the NAPI
  *   is polled. It needs no frame and no continuation.
  * - bpf_napi_poll_native() ends the invocation with the kernel's own choice of queue.
  *
- * "due": softirq got to the NAPI, with bottom halves off and a network context.
+ * "due": softirq or a thread got to the NAPI, with bottom halves off.
  * - bpf_napi_poll_run() calls the driver's poll. This ends the invocation: the driver may
  *   complete the NAPI, and the next schedule is a new invocation.
- * - bpf_napi_poll_native() hands the poll back: the kernel calls the driver's poll.
+ * - bpf_napi_poll_native() hands the poll back: the kernel calls the driver's poll, in
+ *   softirq.
  *
  * bpf_napi_poll_native() is the end that a landing pad calls. It needs no context.
+ *
+ * The queue "thread" is served by programs. The body of a BPF kthread, or any syscall
+ * program that is bound to the program of schedule(), disables bottom halves, takes the
+ * pending poll of a NAPI out with bpf_napi_dequeue(), and calls the continuation. Or it
+ * drops the continuation with bpf_napi_drop(), and softirq polls natively. The thread that
+ * the NAPI is bound to is woken for each poll, and any thread of the program may serve.
  *
  * A thread polls the NAPIs that are pending natively at it with bpf_napi_poll(), which is
  * no edge: it takes no invocation and resumes no code of a program.
@@ -45,7 +55,7 @@
 /* nodes */
 enum {
 	NAPI_OWED,	/* schedule() gets the NAPI here */
-	NAPI_DUE,	/* resumed by softirq */
+	NAPI_DUE,	/* resumed by softirq, or by a thread */
 };
 
 /* resources */
@@ -56,12 +66,14 @@ enum {
 /* queues */
 enum {
 	NAPI_Q_SOFTIRQ,
+	NAPI_Q_THREAD,
 };
 
 /*
  * How long a NAPI may stay scheduled with nobody polling it, in seconds. Its interrupt is
- * masked meanwhile. The kernel takes a NAPI back from a thread that does not poll it for
- * this long, see NAPI_BPF_STALL in net/core/dev.c.
+ * masked meanwhile. The kernel takes a poll back that waits in the queue "thread" for this
+ * long: the lease of the queue. A poll that is pending natively at a thread has the same
+ * time, see NAPI_BPF_STALL in net/core/dev.c.
  */
 #define NAPI_SCHED_KEEP_SECS	1
 
@@ -86,11 +98,22 @@ static const struct bpf_compute_queue napi_queues[] = {
 	/* softnet_data::poll_list of the CPU that the entry runs on */
 	[NAPI_Q_SOFTIRQ] = BPF_COMPUTE_KERNEL_QUEUE("softirq", BPF_COMPUTE_CTX_ATOMIC,
 						    NAPI_Q_POLICY),
+	/*
+	 * napi_struct::bpf_thread. A syscall program resumes with bottom halves off. It has
+	 * no network context: bpf_napi_poll_run() sets one up around the driver's poll.
+	 */
+	[NAPI_Q_THREAD] = BPF_COMPUTE_PROG_QUEUE("thread", BPF_COMPUTE_CTX_BH_OFF,
+						 BPF_PROG_TYPE_SYSCALL, "bpf_napi_cont",
+						 NAPI_Q_POLICY),
 };
 
 static const struct bpf_compute_edge napi_edges[] = {
 	BPF_COMPUTE_OP("bpf_coro_frame_alloc_napi", NAPI_OWED, NAPI_OWED),
 	BPF_COMPUTE_ENQ("bpf_napi_enqueue_softirq", NAPI_OWED, NAPI_DUE, NAPI_Q_SOFTIRQ),
+	BPF_COMPUTE_ENQ("bpf_napi_enqueue_thread", NAPI_OWED, NAPI_DUE, NAPI_Q_THREAD,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_napi_dequeue", NAPI_Q_THREAD, .ctx = BPF_COMPUTE_CTX_BH_OFF),
+	BPF_COMPUTE_DROP("bpf_napi_drop", NAPI_Q_THREAD),
 	BPF_COMPUTE_END("bpf_napi_poll_run", NAPI_DUE, .ctx = BPF_COMPUTE_CTX_BH_OFF),
 	BPF_COMPUTE_END("bpf_napi_poll_at", NAPI_OWED),
 	BPF_COMPUTE_END("bpf_napi_poll_native", BPF_COMPUTE_ANY),

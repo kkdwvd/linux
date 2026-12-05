@@ -29,6 +29,7 @@ extern int netdev_flow_limit_table_len;
 
 struct napi_struct *
 netdev_napi_by_id_lock(struct net *net, unsigned int napi_id);
+struct napi_struct *napi_by_id(unsigned int napi_id);
 struct net_device *dev_get_by_napi_id(unsigned int napi_id);
 
 struct net_device *netdev_put_lock(struct net_device *dev, struct net *net,
@@ -395,8 +396,19 @@ void napi_bpf_unbind_locked(struct napi_struct *napi);
 struct napi_struct *napi_bpf_by_id_lock(unsigned int napi_id);
 int napi_bpf_poll(unsigned int napi_id, u64 flags);
 bool napi_bpf_schedule(struct napi_struct *napi);
+bool napi_bpf_thread_takes(const struct napi_struct *napi);
+void napi_bpf_wake(const struct napi_struct *napi);
+void napi_bpf_claim_owned(struct napi_struct *napi);
+int napi_bpf_poll_owned(struct napi_struct *napi);
+void napi_bpf_leave_work(struct napi_struct *napi, int work);
 void napi_schedule_local(struct napi_struct *napi);
 void napi_schedule_native(struct napi_struct *napi);
+
+/* The kernel took @napi, or a poll of it, from its thread: no turn of the thread has a result. */
+static inline void napi_bpf_forget_work(struct napi_struct *napi)
+{
+	atomic64_set(&napi->bpf_thread_work, 0);
+}
 #else
 static inline void napi_bpf_unbind_locked(struct napi_struct *napi)
 {
@@ -455,6 +467,9 @@ DECLARE_STATIC_KEY_FALSE(napi_poll_hook_key);
 int napi_ext_enter(struct napi_struct *napi, u32 reason);
 int napi_ext_poll(struct napi_struct *napi);
 void napi_ext_add(struct napi_struct *napi);
+void napi_ext_bind(struct napi_struct *napi);
+void napi_ext_unbind(struct napi_struct *napi);
+bool napi_ext_take_back(struct napi_struct *napi);
 
 /* Is an extension attached, to some device? */
 static inline bool napi_ext_attached(void)
@@ -479,6 +494,12 @@ static inline bool napi_ext_has_poll(const struct napi_struct *napi)
 {
 	return static_branch_unlikely(&napi_ext_key) && napi->bpf_poll_gen;
 }
+
+/* Does a poll of @napi wait in the queue "thread" with a frame? A snapshot. */
+static inline bool napi_ext_waits(const struct napi_struct *napi)
+{
+	return bpf_coro_instance_pending(&napi->bpf_thread);
+}
 #else
 static inline int napi_ext_enter(struct napi_struct *napi, u32 reason)
 {
@@ -500,6 +521,24 @@ static inline void napi_ext_add(struct napi_struct *napi)
 }
 
 static inline bool napi_ext_has_poll(const struct napi_struct *napi)
+{
+	return false;
+}
+
+static inline void napi_ext_bind(struct napi_struct *napi)
+{
+}
+
+static inline void napi_ext_unbind(struct napi_struct *napi)
+{
+}
+
+static inline bool napi_ext_take_back(struct napi_struct *napi)
+{
+	return false;
+}
+
+static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
 	return false;
 }

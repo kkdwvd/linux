@@ -3,6 +3,7 @@
 
 #include <linux/bpf.h>
 #include <linux/bpf_coro.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/bpf_verifier.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
@@ -110,6 +111,25 @@ __bpf_kfunc int bpf_napi_unbind(u32 napi_id)
  * Any program may poll any bound NAPI: a poll is service, and two callers
  * exclude each other. The call is a rescheduling point.
  *
+ * A thread can also serve its NAPI through an extension: it takes the pending
+ * poll out with bpf_napi_dequeue() and calls the continuation, which polls
+ * with bpf_napi_poll_run(). The thread's next call of this kfunc for the NAPI
+ * then polls nothing, with either value of @flags, and returns the result of
+ * that poll: the work, ORed with BPF_NAPI_POLL_MORE if the NAPI is scheduled
+ * for its thread by now, with a frame of the extension or without. So a
+ * thread that calls this kfunc behind each turn learns the work of every poll
+ * that it runs.
+ * - The result is of one driver's poll, never a sum. If the thread serves the
+ *   NAPI again before it calls, the later turn replaces the result: with its
+ *   own, or with none if it handed the poll back to the kernel, by
+ *   bpf_napi_poll_native() in the continuation or by bpf_napi_drop().
+ * - Only the thread that the NAPI is bound to has a result. A turn of
+ *   another task leaves none and changes none.
+ * - A bind and an unbind of the NAPI forget the result, and so does the
+ *   kernel where it takes a poll of the NAPI back from the thread.
+ *
+ * With no result the call polls as described above.
+ *
  * Return: the number of packets processed, at most BPF_NAPI_POLL_WORK_MASK,
  * ORed with BPF_NAPI_POLL_MORE if the NAPI is still scheduled for its thread.
  * -EAGAIN if the NAPI is not scheduled for its thread, -EBUSY if another
@@ -188,6 +208,9 @@ late_initcall(bpf_napi_kfunc_init);
  *	...						softirq gets to the NAPI
  *	bpf_napi_poll_run(napi);			the driver's poll, and the end
  *
+ * With bpf_napi_enqueue_thread() in place of bpf_napi_enqueue_softirq() the poll waits for
+ * a thread, in the queue "thread".
+ *
  * A program that only chooses the place needs no frame. bpf_napi_poll_at() ends the
  * invocation and names the queue, and the kernel polls natively there.
  *
@@ -214,12 +237,56 @@ late_initcall(bpf_napi_kfunc_init);
  *   invocation without the program: it forgets the mark and calls the driver. It does so
  *   after a detach, and for a continuation that hands the poll back.
  *
- * The thread of a NAPI. A poll can be pending natively at the BPF kthread that the NAPI is
- * bound to: bpf_napi_poll_at() with BPF_NAPI_THREAD. The thread runs it with
- * bpf_napi_poll(). That kfunc is no edge of the graph. It takes no invocation and resumes
- * no code of a program. A poll of a thread that uses its budget enters schedule() with
- * BPF_NAPI_REPOLL, like a poll of softirq. A busy poll of a thread holds the NAPI itself
- * and enters nothing, like busy polling by a socket.
+ * The queue "thread". bpf_napi_enqueue_thread() suspends the poll for the BPF kthread that
+ * the NAPI is bound to, and wakes that thread. The frame stays in the NAPI. Programs serve
+ * this queue: a thread takes the poll out with bpf_napi_dequeue() and calls the
+ * continuation, both inside a region with bottom halves off, see bpf_local_bh_disable().
+ * The continuation calls bpf_napi_poll_run(), which is one round of service as a NAPI
+ * thread of the kernel does it: the network context and the work of softirq around the
+ * driver's poll.
+ * - The keeper. The kernel side of the queue is the keeper of <linux/bpf_coro_queue.h>,
+ *   with one instance for each NAPI, napi_struct::bpf_thread. The NAPI has no mark while
+ *   its poll waits there: the instance says that it does. The instance is open while the
+ *   NAPI is bound.
+ * - Capacity and fold. As for softirq: NAPI_STATE_SCHED lets one poll be pending for a
+ *   NAPI, and a schedule in between sets NAPI_STATE_MISSED.
+ * - Declining. The kfunc returns false where no thread takes the poll: the NAPI is not
+ *   bound, the kernel took the scheduling from the thread, the NAPI is scheduled from
+ *   inside its poll function, or the queue is stalled. The program goes on with the NAPI.
+ *   A schedule from inside the poll function is for whoever is in that poll: softirq of
+ *   this CPU, or natively the thread that polls, see napi_bpf_schedule().
+ * - Keeping the program. The keeper holds the program of a frame that waits. A thread
+ *   takes out only the frames of the programs that it was bound to when it was loaded.
+ * - Taking back. The drop path is the kernel's own poll in softirq, see
+ *   napi_ext_hand_back(). The keeper takes a poll back that waited for
+ *   NAPI_SCHED_KEEP_SECS: no thread served it, and the queue declines until one asks
+ *   again. An unbind closes the queue, takes back what waits, and waits for a continuation
+ *   that a thread has in hand, up to the return of the kfunc that ends it: no thread is in
+ *   the driver's poll under bpf_napi_poll_run() when the unbind returns. The keeper sees to
+ *   that, see bpf_coro_instance_close(). A detach and bpf_napi_poll() take back what
+ *   waits. A thread hands a poll back with bpf_napi_drop(), and its continuation does with
+ *   bpf_napi_poll_native().
+ * - A thread does not sleep with a continuation in hand, and the verifier sees to that. So
+ *   a poll that a thread took out waits for as long as that thread runs before it calls
+ *   or drops the continuation.
+ * - The claim. bpf_napi_poll_run() in a thread holds NAPI_STATE_BPF_POLLING for the length
+ *   of the driver's poll, as bpf_napi_poll() does. A poll that the driver schedules from
+ *   inside and that the kernel marks for the thread is not polled before this thread is
+ *   out of the driver, see napi_bpf_poll_owned().
+ * - The result. bpf_napi_poll_run() returns the work to the continuation. The thread that
+ *   the NAPI is bound to gets it as well: its next bpf_napi_poll() of the NAPI returns the
+ *   result of that poll and polls nothing, see napi_bpf_leave_work(). So a thread reads
+ *   the work of a poll in one way, whether it ran the poll natively or through the
+ *   extension.
+ *
+ * The thread of a NAPI, natively. A poll can also be pending natively at the BPF kthread
+ * that the NAPI is bound to: bpf_napi_poll_at() with BPF_NAPI_THREAD. The thread runs it
+ * with bpf_napi_poll(). That kfunc is no edge of the graph. It takes no invocation and
+ * resumes no code of a program. A poll that waits there has no frame, so the keeper does
+ * not have it: NAPI_STATE_SCHED_THREADED marks the NAPI, and the watchdog of net/core/dev.c
+ * takes it back, see napi_bpf_watchdog(). A poll of a thread that uses its budget enters
+ * schedule() with BPF_NAPI_REPOLL, like a poll of softirq. A busy poll of a thread holds
+ * the NAPI itself and enters nothing, like busy polling by a socket.
  *
  * What stays as it is on the receive path:
  * - A repoll that stays with softirq stays on the list of the round that polled it, under
@@ -301,10 +368,13 @@ static void rx_ext_detach(void);
  */
 struct napi_ext_cpu {
 	/*
-	 * The NAPI whose pending poll the kernel resumed here, until something runs the poll.
-	 * bpf_napi_poll_native() is an end from every node, and it hands the poll back at
-	 * the node "due". The kfunc does not get the node, so it asks this.
+	 * The NAPI of the entry that runs here, and the NAPI whose pending poll softirq
+	 * resumed here, until something runs the poll. bpf_napi_poll_native() is an end from
+	 * every node, and bpf_napi_poll_run() is the end behind two queues. The kfuncs do
+	 * not get the node, so they ask these. A NAPI that is neither is at "due" in the
+	 * continuation or the destroy function that a thread called.
 	 */
+	struct napi_struct *owed;
 	struct napi_struct *due;
 	int work;	/* what the driver's poll did under bpf_napi_poll_run(), -1 for no poll */
 	u8 reason;	/* why schedule() was called */
@@ -343,7 +413,7 @@ int napi_ext_enter(struct napi_struct *napi, u32 reason)
 	if (unlikely(!ops) || !napi_ext_on(napi))
 		return 0;
 	saved = *cur;
-	*cur = (struct napi_ext_cpu){ .work = -1, .reason = reason };
+	*cur = (struct napi_ext_cpu){ .owed = napi, .work = -1, .reason = reason };
 	if (static_branch_likely(&napi_ext_direct_key)) {
 		/* The context of a struct_ops program is the arguments of its member. */
 		u64 args[] = { (unsigned long)napi, reason };
@@ -389,12 +459,89 @@ int napi_ext_poll(struct napi_struct *napi)
 }
 
 /*
+ * The drop path of the queue "thread": the kernel's own poll, in softirq of this CPU. The
+ * caller has taken the poll out of the queue, so it owns NAPI_STATE_SCHED. Nothing marks a
+ * frame of this queue, so softirq calls the driver, and the frame is forgotten.
+ */
+static void napi_ext_hand_back(struct napi_struct *napi)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	napi_schedule_local(napi);
+	local_irq_restore(flags);
+}
+
+/*
+ * The keeper took back a poll that waited in the queue "thread": no thread served it within
+ * the lease, or an unbind closed the queue. This is the work of the instance, in a kernel
+ * thread, so softirq polls the NAPI before this returns. The keeper calls in a read section
+ * of RCU, and nothing here sleeps.
+ */
+static void napi_ext_thread_drop(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
+				 enum bpf_coro_queue_cause cause)
+{
+	struct napi_struct *napi = container_of(link, struct napi_struct, bpf_thread_link);
+
+	if (cause == BPF_CORO_QUEUE_LEASE && net_ratelimit())
+		netdev_warn(napi->dev, "NAPI %u not served by a BPF thread, back to softirq\n",
+			    napi->napi_id);
+	napi_bpf_forget_work(napi);
+	local_bh_disable();
+	napi_ext_hand_back(napi);
+	local_bh_enable();
+}
+
+/* The queue "thread" for the keeper, see <linux/bpf_coro_queue.h> */
+static struct bpf_coro_queue napi_thread_queue = {
+	.graph = &napi_graph,
+	.queue = NAPI_Q_THREAD,
+	.drop = napi_ext_thread_drop,
+};
+
+/*
+ * A NAPI is bound to a BPF kthread, or bound again, with the lock of its device. Its queue
+ * "thread" takes polls from here on. A queue that stalled is served again.
+ */
+void napi_ext_bind(struct napi_struct *napi)
+{
+	bpf_coro_instance_open(&napi->bpf_thread);
+}
+
+/*
+ * A NAPI loses its thread, with the lock of its device. The keeper hands a poll that waits
+ * to softirq, and this waits for it, and for a continuation that a thread has in hand. That
+ * thread does not sleep before it calls or drops the continuation. The wait lasts until the
+ * kfunc that ends the invocation has returned, so no thread is in the driver's poll under
+ * bpf_napi_poll_run() after this.
+ */
+void napi_ext_unbind(struct napi_struct *napi)
+{
+	bpf_coro_instance_close(&napi->bpf_thread);
+}
+
+/*
+ * Take back the poll of @napi if it waits in the queue "thread". Returns true if it did:
+ * the caller owns NAPI_STATE_SCHED, and the frame is forgotten.
+ */
+bool napi_ext_take_back(struct napi_struct *napi)
+{
+	if (!napi_ext_waits(napi) ||
+	    !bpf_coro_queue_take_back(&napi->bpf_thread_link))
+		return false;
+	napi_bpf_forget_work(napi);
+	return true;
+}
+
+/*
  * A NAPI appears, with the lock of its device. It has the extension if the device has it.
  * Its memory may have been a NAPI before, and the old contents say nothing.
  */
 void napi_ext_add(struct napi_struct *napi)
 {
 	napi->bpf_poll_gen = 0;
+	memset(&napi->bpf_thread_link, 0, sizeof(napi->bpf_thread_link));
+	bpf_coro_instance_init(&napi->bpf_thread, &napi_thread_queue);
 	if (napi->dev == READ_ONCE(napi_ext_dev))
 		set_bit(NAPI_STATE_EXT, &napi->state);
 	else
@@ -451,6 +598,13 @@ static void napi_ext_place(struct napi_ext_cpu *cur, struct napi_struct *napi, u
 	local_irq_restore(flags);
 }
 
+/*
+ * The continuation of a poll that a program took out of the queue "thread". It has no
+ * content: the pointer is the frame, in the NAPI.
+ */
+struct bpf_napi_cont {
+};
+
 __bpf_kfunc_start_defs();
 
 /**
@@ -489,6 +643,110 @@ __bpf_kfunc void bpf_napi_enqueue_softirq(void *frame__coro_defer)
 }
 
 /**
+ * bpf_napi_enqueue_thread - suspend the poll of a NAPI for a thread, if one takes it
+ * @frame__coro_offer: the frame of the poll, from bpf_coro_frame_alloc_napi(), with the
+ *	invocation in one of its slots and a destroy function in the second slot
+ *
+ * The edge from "owed" to "due". Returns true if the poll waits for a thread: the kernel
+ * keeps the frame in the NAPI and wakes the thread that the NAPI is bound to. A thread takes
+ * the poll out with bpf_napi_dequeue() and calls the continuation, or the kernel takes the
+ * poll back and softirq polls natively.
+ *
+ * Returns false if no thread takes the poll: the NAPI is bound to none, the kernel has taken
+ * the scheduling from the thread, the NAPI is scheduled from inside its poll function, the
+ * queue is stalled because no thread served it in time, or the program is going away. The
+ * program goes on with the NAPI and the frame.
+ *
+ * A program that holds the continuation can call the destroy function in its place. That
+ * function finds the invocation at "due", as the continuation does, and ends it with
+ * bpf_napi_poll_run() or bpf_napi_poll_native(). The kernel never calls it: the frame is in
+ * the NAPI, and the kernel takes a poll back without the program.
+ */
+__bpf_kfunc bool bpf_napi_enqueue_thread(void *frame__coro_offer)
+{
+	struct napi_struct *napi = bpf_coro_frame_host(frame__coro_offer, struct napi_struct,
+						       bpf_poll_frame);
+	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu);
+	bool marked;
+
+	if (!napi_bpf_thread_takes(napi))
+		return false;
+	/*
+	 * A thread that polled the NAPI natively has it marked as its own until its poll is
+	 * over. The poll that waits in the queue has no mark, and the mark goes first: a
+	 * thread may take the poll out at once.
+	 */
+	marked = cur->reason == BPF_NAPI_REPOLL &&
+		 test_and_clear_bit(NAPI_STATE_SCHED_THREADED, &napi->state);
+	if (bpf_coro_queue_enqueue_hosted(&napi->bpf_thread, &napi->bpf_thread_link,
+					  frame__coro_offer, 0,
+					  bpf_coro_frame_prog(frame__coro_offer))) {
+		if (marked)
+			set_bit(NAPI_STATE_SCHED_THREADED, &napi->state);
+		return false;
+	}
+	/*
+	 * Order the poll in the queue before the load of the thread. A bind stores the thread
+	 * and then asks the queue, so either this wakes the new thread or the bind does.
+	 */
+	smp_mb();
+	napi_bpf_wake(napi);
+	return true;
+}
+
+/**
+ * bpf_napi_dequeue - take the pending poll of a NAPI out of its queue "thread"
+ * @napi_id: the ID of the NAPI
+ * @aux: the program
+ *
+ * For the body of a BPF kthread, and for every syscall program, with bottom halves off.
+ * Returns the continuation of the poll if one waits and the program may resume it: the
+ * program was bound to the program of the frame when it was loaded. The caller calls the
+ * continuation or drops it with bpf_napi_drop(), and does not sleep before that. Returns
+ * NULL if no such poll waits. A call ends a stall of the queue: it takes polls again.
+ */
+__bpf_kfunc struct bpf_napi_cont *bpf_napi_dequeue(u32 napi_id, struct bpf_prog_aux *aux)
+{
+	struct bpf_coro_link *link = NULL;
+	struct napi_struct *napi;
+
+	rcu_read_lock();
+	napi = napi_by_id(napi_id);
+	if (napi)
+		link = bpf_coro_queue_dequeue(&napi->bpf_thread, aux);
+	rcu_read_unlock();
+	/*
+	 * The handle is the frame, in the NAPI. The queue is open while the NAPI is bound, and
+	 * an unbind waits for the handle. A NAPI is unbound before it is disabled or deleted.
+	 */
+	return link ? link->frame : NULL;
+}
+
+/**
+ * bpf_napi_drop - drop the continuation of a poll: softirq polls natively
+ * @cont: the continuation, from bpf_napi_dequeue()
+ *
+ * The drop path of the queue "thread". The frame is in its NAPI and holds nothing else, so
+ * the kernel ends the invocation here, with no code of the program. The kfunc asks for no
+ * context: a landing pad calls it behind the region that the program was in. Softirq is
+ * raised on this CPU, and ksoftirqd runs it for a caller that has bottom halves on.
+ */
+__bpf_kfunc void bpf_napi_drop(struct bpf_napi_cont *cont)
+{
+	struct napi_struct *napi = bpf_coro_frame_host(cont, struct napi_struct, bpf_poll_frame);
+
+	/*
+	 * The caller may be in no read section of RCU, and an unbind waits for the kfuncs that
+	 * end an invocation by such a section, see bpf_coro_queue_synchronize().
+	 */
+	guard(rcu)();
+	if (bpf_coro_queue_done(&napi->bpf_thread_link)) {
+		napi_bpf_leave_work(napi, -1);
+		napi_ext_hand_back(napi);
+	}
+}
+
+/**
  * bpf_napi_poll_at - end the invocation: the kernel polls the NAPI natively at a queue
  * @napi: the invocation, at the node "owed"
  * @where: BPF_NAPI_SOFTIRQ, or BPF_NAPI_THREAD
@@ -510,8 +768,9 @@ __bpf_kfunc void bpf_napi_poll_at(struct napi_struct *napi, u32 where)
  * @napi: the invocation, at any node
  *
  * At "owed" the kernel chooses the queue: ____napi_schedule(), or for a repoll the poller
- * that has the NAPI. At "due" the kernel calls the driver's poll in place of the program.
- * The landing pads of the path call this.
+ * that has the NAPI. At "due" the kernel calls the driver's poll in place of the program:
+ * softirq does where it resumed the poll, and a poll that a thread took out goes to softirq
+ * by the drop path of the queue "thread". The landing pads of the path call this.
  */
 __bpf_kfunc void bpf_napi_poll_native(struct napi_struct *napi)
 {
@@ -520,7 +779,15 @@ __bpf_kfunc void bpf_napi_poll_native(struct napi_struct *napi)
 	/* At "due": __napi_poll() resumed the poll and calls the driver. */
 	if (cur->due == napi)
 		return;
-	napi_ext_place(cur, napi, NAPI_EXT_AT_NATIVE);
+	if (cur->owed == napi) {
+		napi_ext_place(cur, napi, NAPI_EXT_AT_NATIVE);
+		return;
+	}
+	/* At "due": a thread took the poll out of the queue "thread". */
+	if (bpf_coro_queue_done(&napi->bpf_thread_link)) {
+		napi_bpf_leave_work(napi, -1);
+		napi_ext_hand_back(napi);
+	}
 }
 
 /**
@@ -528,8 +795,14 @@ __bpf_kfunc void bpf_napi_poll_native(struct napi_struct *napi)
  * @napi: the invocation, at the node "due"
  *
  * This ends the invocation before the driver is entered, so the program has no NAPI and no
- * frame afterwards. The kfunc does no lookup, takes no claim and does not sleep. The
- * program runs in __napi_poll(), which gets the work as well.
+ * frame afterwards. The kfunc does no lookup and does not sleep.
+ *
+ * Where softirq resumed the poll, the program runs in __napi_poll(), which gets the work as
+ * well. Where a thread took the poll out of the queue "thread", this is one round of
+ * service of the NAPI by that thread, see napi_bpf_poll_owned(): the network context and
+ * the work of softirq around the driver's poll. The next poll of a NAPI that used its
+ * budget is placed before this returns. The thread that the NAPI is bound to gets the work
+ * once more, from its next bpf_napi_poll() of the NAPI.
  *
  * Returns the work that the driver's poll did.
  */
@@ -538,6 +811,17 @@ __bpf_kfunc int bpf_napi_poll_run(struct napi_struct *napi)
 	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu);
 	int work;
 
+	if (cur->due != napi) {
+		/*
+		 * A thread took the poll out of the queue "thread". The invocation leaves its
+		 * hands before the driver is entered. An unbind waits for this kfunc all the
+		 * same, see napi_ext_unbind().
+		 */
+		if (!bpf_coro_queue_done(&napi->bpf_thread_link))
+			return 0;
+		napi_bpf_claim_owned(napi);
+		return napi_bpf_poll_owned(napi);
+	}
 	cur->due = NULL;
 	work = napi->poll(napi, napi->weight);
 	trace_napi_poll(napi, work, napi->weight);
@@ -559,14 +843,16 @@ static struct bpf_napi_ops __bpf_napi_ops_stubs = {
 };
 
 /*
- * The kfuncs of the path "napi". The graph says which of them a program may call, and at
- * which node. An entry is a struct_ops program, and a continuation is verified as code of
- * an XDP program, see __coro_defer in kernel/bpf/verifier.c. So the set is registered for
- * both types, with no filter.
+ * The kfuncs of the path "napi" that take the invocation. The graph says which of them a
+ * program may call, and at which node. An entry is a struct_ops program. A continuation of
+ * the queue "softirq" is verified as code of an XDP program, see __coro_defer in
+ * kernel/bpf/verifier.c, and one of the queue "thread" as code of a syscall program. So the
+ * set is registered for the three types, with no filter.
  */
 BTF_KFUNCS_START(napi_ext_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_coro_frame_alloc_napi, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_napi_enqueue_softirq, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_napi_enqueue_thread, KF_CORO_ENQ)
 BTF_ID_FLAGS(func, bpf_napi_poll_at, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_napi_poll_native, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_napi_poll_run, KF_RELEASE)
@@ -577,6 +863,29 @@ BTF_ID_LIST_SINGLE(napi_ext_alloc_id, func, bpf_coro_frame_alloc_napi)
 static const struct btf_kfunc_id_set napi_ext_kfunc_set = {
 	.owner = THIS_MODULE,
 	.set = &napi_ext_kfunc_ids,
+};
+
+/*
+ * The kfuncs that serve the queue "thread", for syscall programs: the body of a BPF kthread
+ * is code of the syscall program that created the thread. bpf_napi_dequeue() names a NAPI
+ * by its ID, as bpf_napi_poll() does, so the loader needs what that kfunc asks for.
+ */
+BTF_KFUNCS_START(napi_ext_thread_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_napi_dequeue, KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_napi_drop, KF_RELEASE)
+BTF_KFUNCS_END(napi_ext_thread_kfunc_ids)
+
+static int napi_ext_thread_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
+{
+	if (!btf_id_set8_contains(&napi_ext_thread_kfunc_ids, kfunc_id))
+		return 0;
+	return capable(CAP_NET_ADMIN) ? 0 : -EPERM;
+}
+
+static const struct btf_kfunc_id_set napi_ext_thread_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &napi_ext_thread_kfunc_ids,
+	.filter = napi_ext_thread_kfunc_filter,
 };
 
 static const struct bpf_verifier_ops bpf_napi_verifier_ops = {
@@ -640,11 +949,25 @@ static void napi_ext_detach(void)
 	netdev_unlock(dev);
 	rcu_assign_pointer(napi_ext_ops, NULL);
 	/*
-	 * No entry and no continuation runs any more, and none begins. The kernel takes the
-	 * pending invocations back where they wait: a mark that is left names this
-	 * attachment, which is gone, and napi_ext_poll() calls the driver for it.
+	 * No entry runs any more, and none begins, and softirq resumes no continuation. The
+	 * kernel takes the pending invocations back where they wait. A mark that is left for
+	 * softirq names this attachment, which is gone, and napi_ext_poll() calls the driver
+	 * for it.
 	 */
 	synchronize_rcu();
+	/*
+	 * A poll that waits in the queue "thread" goes to softirq. A continuation that a
+	 * thread has taken out runs to its end: the program of that thread keeps the code.
+	 */
+	netdev_lock(dev);
+	list_for_each_entry(napi, &dev->napi_list, dev_list) {
+		if (napi_ext_take_back(napi)) {
+			local_bh_disable();
+			napi_ext_hand_back(napi);
+			local_bh_enable();
+		}
+	}
+	netdev_unlock(dev);
 	napi_ext_direct_off();
 	static_branch_dec(&napi_ext_key);
 	static_branch_dec(&napi_poll_hook_key);
@@ -760,8 +1083,11 @@ static int __init napi_ext_init(void)
 	int ret;
 
 	ret = bpf_computation_graph_register(&napi_graph);
+	ret = ret ?: bpf_coro_queue_init(&napi_thread_queue);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &napi_ext_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &napi_ext_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &napi_ext_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &napi_ext_thread_kfunc_set);
 	ret = ret ?: bpf_coro_register_host(napi_ext_alloc_id[0], BPF_NAPI_POLL_FRAME);
 	ret = ret ?: register_netdevice_notifier(&napi_ext_netdev_notifier);
 	return ret ?: register_bpf_struct_ops(&bpf_bpf_napi_ops, bpf_napi_ops);
