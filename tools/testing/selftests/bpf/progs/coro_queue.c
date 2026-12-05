@@ -21,6 +21,7 @@ extern void bpf_coro_frame_free(void *frame) __ksym;
 extern void *bpf_kfunc_call_test_coro_host(__u64 size, struct bpf_coro_test_host *host) __ksym;
 extern void *bpf_kfunc_call_test_coro_host_bare(__u64 size,
 						struct bpf_coro_test_host *host) __ksym;
+extern int bpf_kfunc_call_test_coro_reserve(__u32 nr, __u32 size) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -876,4 +877,16 @@ int many_close(void *ctx)
 
 	many_ns = bpf_testmod_item_many_ns();
 	return asked;
+}
+
+/*
+ * The slots of a new reserve, see bpf_coro_reserve_new(): @reserve_nr slots of @reserve_size
+ * bytes. Returns 0 if each was zeroed when it was taken first, and came back as it was left.
+ */
+__u32 reserve_nr, reserve_size;
+
+SEC("syscall")
+int reserve_slots(void *ctx)
+{
+	return bpf_kfunc_call_test_coro_reserve(reserve_nr, reserve_size);
 }
