@@ -21,6 +21,7 @@
 #include <linux/ctype.h>
 #include <linux/filter.h>
 #include <linux/bpf_coro.h>
+#include <linux/bpf_computation_graph.h>
 #include <linux/sched/signal.h>
 #include <linux/skbuff.h>
 #include <linux/static_call.h>
@@ -3615,6 +3616,9 @@ static void bpf_prog_free_deferred(struct work_struct *work)
 	if (aux->xdp_consume)
 		static_branch_dec(&bpf_xdp_consume_enabled_key);
 #ifdef CONFIG_BPF_SYSCALL
+	/* before the module of a kfunc goes, which may have the key of a path */
+	if (aux->compute_paths)
+		bpf_compute_progs_put(aux->compute_paths);
 	bpf_free_kfunc_btf_tab(aux->kfunc_btf_tab);
 #endif
 #ifdef CONFIG_CGROUP_BPF

@@ -446,6 +446,56 @@ a kfunc of no path. A kfunc that takes an invocation or a handle of a queue,
 or returns one, is an edge and cannot be listed: the edge says what becomes
 of the invocation. A graph lists 16 kfuncs at most.
 
+2.9 Static key
+--------------
+
+A path that no program takes part in should cost nothing. A graph can name a
+static key, and the kernel keeps the key on while a program that takes part
+in the path is loaded. The subsystem tests the key in front of the hooks of
+the path:
+
+.. code-block:: c
+
+	/* foo_graph.h */
+	DEFINE_BPF_COMPUTE_KEY(foo);
+
+	static struct bpf_computation_graph foo_graph = {
+		.name = "foo",
+		...
+		BPF_COMPUTE_KEY(foo),
+	};
+
+	/* foo.c */
+	if (bpf_compute_path_active(foo))
+		foo_serve_queue(q);
+
+The key of the path "foo" is ``bpf_compute_foo_key``, a ``struct
+static_key_false``, and ``bpf_compute_path_active(foo)`` is
+``static_branch_unlikely()`` of it. The subsystem defines the key once with
+``DEFINE_BPF_COMPUTE_KEY(foo)``, beside the graph or in the file of the
+hooks, and declares it in its other files with
+``DECLARE_BPF_COMPUTE_KEY(foo)``. On the build host the macros define
+nothing, so the header of a graph can use them.
+
+The kernel counts the loaded programs that take part in the path by
+themselves: an entry or a server of the path, and a program that calls a
+kfunc that is an edge of the path or that the graph lists. A program counts
+once, from the moment the verifier sees that it takes part until the program
+is freed, also if its load fails. A program that is bound to such a program
+and an extension of one hold that program, so they are not counted. All of
+this happens when a program is loaded and when it is freed. A call of a
+kfunc and a resume count nothing.
+
+So the key is on while a program of the path may run, and it may be on
+when none is attached. The subsystem still tests its own state behind the
+key: that a member is registered, that a queue has a frame.
+
+A module defines the key of its graph like its other data. If built-in code
+tests the key of a graph that a module owns, the built-in code defines the
+key and exports ``bpf_compute_foo_key`` to the module. When a graph is
+unregistered, its key is off again. ``/sys/kernel/debug/bpf_computation_graphs``
+shows the number of programs of each path and the state of its key.
+
 3. Who enforces what
 ====================
 
