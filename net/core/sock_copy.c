@@ -140,6 +140,28 @@ static bool sock_copy_pin(struct sock_copy *copy)
 	copy->nr_pages = nr;
 	iov_iter_bvec(&copy->src, ITER_SOURCE, copy->bvec, nr, got);
 	copy->pinned = got;
+
+	/*
+	 * The direct map is contiguous where the memory is: the pages of a folio, and any
+	 * others that happen to be next to each other.
+	 */
+	copy->nr_runs = 0;
+	if (!IS_ENABLED(CONFIG_HIGHMEM)) {
+		unsigned int i, r = 0;
+
+		for (i = 0; i < nr; i++) {
+			void *addr = page_address(copy->bvec[i].bv_page) + copy->bvec[i].bv_offset;
+
+			if (r && copy->run[r - 1].addr + copy->run[r - 1].len == addr) {
+				copy->run[r - 1].len += copy->bvec[i].bv_len;
+				continue;
+			}
+			copy->run[r].addr = addr;
+			copy->run[r].len = copy->bvec[i].bv_len;
+			r++;
+		}
+		copy->nr_runs = r;
+	}
 	return true;
 }
 
@@ -230,9 +252,37 @@ static void sock_copy_piece_run(struct sock_copy_piece *piece)
 {
 	struct sock_copy *copy = piece->copy;
 	size_t off = piece->off, left = piece->len;
-	struct iov_iter it = copy->src;
+	struct iov_iter it;
 	unsigned int i = 0;
 
+	if (copy->nr_runs) {
+		size_t base = 0;
+		unsigned int r = 0;
+
+		/*
+		 * One memcpy() for each stretch that is in one run and one segment. The
+		 * iterator would make one for each page.
+		 */
+		while (base + copy->run[r].len <= off)
+			base += copy->run[r++].len;
+		while (copy->seg[i].off + copy->seg[i].len <= off)
+			i++;
+		while (left) {
+			size_t sskip = off - copy->seg[i].off, rskip = off - base;
+			size_t n = min3(left, copy->seg[i].len - sskip, copy->run[r].len - rskip);
+
+			memcpy(copy->seg[i].dst + sskip, copy->run[r].addr + rskip, n);
+			off += n;
+			left -= n;
+			if (off == copy->seg[i].off + copy->seg[i].len)
+				i++;
+			if (off == base + copy->run[r].len)
+				base += copy->run[r++].len;
+		}
+		return;
+	}
+
+	it = copy->src;
 	iov_iter_advance(&it, off);
 	while (copy->seg[i].off + copy->seg[i].len <= off)
 		i++;

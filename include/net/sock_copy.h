@@ -85,6 +85,15 @@ struct sock_copy {
 	struct sock_copy_piece piece[SOCK_COPY_MAX + 1];
 	struct page *pages[SOCK_COPY_PAGES];
 	struct bio_vec bvec[SOCK_COPY_PAGES];
+	/*
+	 * Without highmem: the runs of contiguous memory of the batch. A run is one folio or
+	 * less. A piece copies each run with one memcpy().
+	 */
+	unsigned int nr_runs;
+	struct {
+		void *addr;
+		size_t len;
+	} run[SOCK_COPY_PAGES];
 };
 
 /**
