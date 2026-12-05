@@ -31,6 +31,7 @@ enum {
 	EXEC_OWED,		/* turns, then it takes what is held; it parks if nothing is owed */
 	EXEC_LATE,		/* the same, but it parks without a look at the queue */
 	EXEC_ASK,		/* turns, and it asks the queue once: it serves and takes nothing */
+	EXEC_COUNT,		/* turns, and it takes as many held ones out as the count says */
 };
 
 /* What a program does with a continuation that it took out of the queue */

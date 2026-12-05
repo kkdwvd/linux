@@ -24,10 +24,15 @@
  *   function sends. A look at the queue tells the thread that the queue is owed, and a
  *   thread that parks without the look sleeps on its requests.
  * - unwound: the kernel unwinds such a thread while it has a continuation in its hands. The
- *   landing pad drops the continuation, and the kernel sends the request. The queue is
+ *   landing pad drops the continuation, and the kernel sends the request: the binding ends
+ *   with the body of the thread, and io_work has the queue again. The queue "held" is
  *   stalled when the thread has ended, and the bind of a new thread ends the stall.
  * - server: the thread that serves a queue ends. The kernel gives back what is held at once,
  *   and the queue is stalled until a program asks it again.
+ * - counted: a thread that takes out as many requests as the count says never finds its queue
+ *   empty. It is the server if it bound the queue to itself, and its end then gives back
+ *   what is held at once. Bound by another task it is not, and the requests wait for the
+ *   lease.
  * - age: the age of the oldest held request, at whatever level it waits.
  * - thrown: the kernel unwinds arrive() while it has the request in its hands, with the frame
  *   of the request and without. The landing pad sends the request.
@@ -943,6 +948,40 @@ static bool bind_exec(int mode)
 	return ASSERT_EQ(run_prog(skel->progs.bind_queue, QID, 0), 0, "bind");
 }
 
+/*
+ * Have the executor bind the queue to itself, and run its turns in @mode after that. A thread
+ * that binds its queue itself is the server of the queue "held" from the bind on.
+ */
+static bool bind_exec_self(int mode)
+{
+	struct nvme_tcp_held__bss *b = skel->bss;
+	int i;
+
+	b->exec_mode = mode;
+	if (!ASSERT_EQ(run_prog(skel->progs.bind_queue_self, QID, 0), 0, "ask the executor to bind"))
+		return false;
+	for (i = 0; i < WAIT_MS && b->self_bind; i++)
+		usleep(1000);
+	return ASSERT_EQ(b->self_bind, 0, "the executor saw the request") &&
+	       ASSERT_EQ(b->self_bind_ret, 0, "bind by the executor");
+}
+
+/*
+ * Wait until the queue has no binding. The end of a thread's body ends its bindings soon
+ * after it. The test only looks: it runs no turn of the queue.
+ */
+static bool wait_unbound(void)
+{
+	int i;
+
+	for (i = 0; i < WAIT_MS; i++) {
+		if (run_prog(skel->progs.owed_queue, QID, 0) == -ENOENT)
+			return true;
+		usleep(1000);
+	}
+	return false;
+}
+
 /* Give the work of the queue back to io_work. */
 static void unbind_exec(void)
 {
@@ -1155,10 +1194,10 @@ out:
  * binding ends with the body of the thread: io_work gets what the queue was owed, so the read
  * completes with no unbind and no other kick, and an unbind finds no binding after that.
  *
- * The thread found the queue "held" empty before the read came, as a thread does before it
- * parks. That made it the server of the queue, so the queue is stalled once the thread has
- * ended. The bind of a new thread ends the stall. That thread asks the queue only when it
- * finds a request there, and a stalled queue takes none, so nothing else would end it.
+ * The thread bound the queue to itself, which made it the server of the queue "held". So the
+ * queue is stalled once the thread has ended. The bind of a new thread ends the stall. That
+ * thread asks the queue only when it finds a request there, and a stalled queue takes none, so
+ * nothing else would end it.
  */
 static void subtest_unwound(bool *executor)
 {
@@ -1172,12 +1211,8 @@ static void subtest_unwound(bool *executor)
 	reset_exec_counts();
 	reset_counts(MODE_HOLD);
 	b->thrown = 0;
-	b->found_empty = 0;
-	if (!bind_exec(EXEC_THROW))
+	if (!bind_exec_self(EXEC_THROW))
 		goto out;
-	for (i = 0; i < WAIT_MS && !b->found_empty; i++)
-		usleep(1000);
-	ASSERT_EQ(b->found_empty, 1, "the executor found its queue empty");
 	io_start(&one, false, REGION_B, 0xb);
 	for (i = 0; i < WAIT_MS && !b->thrown; i++)
 		usleep(1000);
@@ -1275,6 +1310,83 @@ static void subtest_server(bool *executor)
 	/* The subtests after this one have an executor. */
 	if (ASSERT_EQ(run_prog(skel->progs.create_executor, 0, 0), 0, "create_executor again"))
 		*executor = true;
+out:
+	bpf_link__destroy(back);
+	bpf_link__destroy(link);
+}
+
+/*
+ * A thread that a count drives, as the executor of blk-switch is: it takes as many requests
+ * out as bpf_nvme_tcp_held() counts, and none when that is 0. No dequeue of it finds the queue
+ * empty, so the keeper never makes it the server for a dequeue. It is the server if it bound
+ * the queue to itself.
+ *
+ * The thread ends while requests are held and the queue is bound to it. If it bound the queue
+ * itself, its end is complete: the keeper gives the requests back at once and says why, the
+ * binding ends with the body, io_work sends the requests, and the queue is stalled. If the
+ * test bound the queue to the thread, the thread was never the server, and the requests wait
+ * for their lease.
+ */
+static void subtest_counted(bool *executor)
+{
+	struct nvme_tcp_held__bss *b = skel->bss;
+	struct bpf_link *link = attach(), *back;
+	__u64 lease_ns, t;
+	struct io r[3];
+	int self, i;
+
+	if (!link)
+		return;
+	lease_ns = b->held_ms * 1000000ULL;
+	back = bpf_program__attach(skel->progs.count_back);
+	if (!ASSERT_OK_PTR(back, "attach count_back"))
+		goto out;
+	for (self = 1; self >= 0; self--) {
+		reset_exec_counts();
+		reset_counts(MODE_HOLD);
+		b->server_backs = 0;
+		b->empty_dequeues = 0;
+		b->count_take = 1;
+		if (!(self ? bind_exec_self(EXEC_COUNT) : bind_exec(EXEC_COUNT)))
+			break;
+		for (i = 0; i < 3; i++)
+			io_start(&r[i], false, REGION_B + i, 0xb);
+		ASSERT_OK(io_join(r, 3), "reads that the thread resumes by the count");
+		ASSERT_EQ(b->resumed, 3, "resumed by the count");
+
+		/* The thread takes nothing out from here on, and ends with three requests held. */
+		b->count_take = 0;
+		for (i = 0; i < 3; i++)
+			io_start(&r[i], false, REGION_B + i, 0xb);
+		ASSERT_TRUE(wait_held(3), "held");
+		t = now_ns();
+		*executor = false;
+		ASSERT_EQ(run_prog(skel->progs.stop_executor, 0, 0), 0, "stop the executor");
+		ASSERT_OK(io_join(r, 3), "reads that were held when the thread ended");
+		t = now_ns() - t;
+		ASSERT_EQ(b->empty_dequeues, 0, "no dequeue of the thread found the queue empty");
+		ASSERT_EQ(b->resumed, 3, "none resumed since");
+		ASSERT_EQ(b->destroyed, 0, "no destroy function ran");
+		if (self) {
+			ASSERT_LT(t, lease_ns / 2, "given back at once");
+			ASSERT_EQ(b->server_backs, 3, "given back because the server ended");
+		} else {
+			ASSERT_EQ(b->server_backs, 0, "none given back for a server");
+			for (i = 0; i < 3; i++)
+				ASSERT_GE(r[i].ns, lease_ns, "held for the lease");
+		}
+		ASSERT_EQ(count_held(), -ETIMEDOUT, "none held, and the queue is stalled");
+		ASSERT_TRUE(wait_unbound(), "the binding ended with the body");
+		ASSERT_EQ(run_prog(skel->progs.unbind_queue, QID, 0), -ENOENT, "nothing to unbind");
+		b->exec_mode = EXEC_SERVE;
+		ASSERT_EQ(b->last_err, 0, "errors of the turns");
+
+		/* The next round and the subtests after this one have an executor. */
+		if (!ASSERT_EQ(run_prog(skel->progs.create_executor, 0, 0), 0, "create_executor again"))
+			break;
+		*executor = true;
+	}
+	b->count_take = 0;
 out:
 	bpf_link__destroy(back);
 	bpf_link__destroy(link);
@@ -1559,6 +1671,10 @@ void test_nvme_tcp_held(void)
 	if (test__start_subtest("server")) {
 		subtest_server(&executor);
 		ASSERT_EQ(in_flight(), 0, "in flight after server");
+	}
+	if (test__start_subtest("counted")) {
+		subtest_counted(&executor);
+		ASSERT_EQ(in_flight(), 0, "in flight after counted");
 	}
 	if (test__start_subtest("age")) {
 		subtest_age();
