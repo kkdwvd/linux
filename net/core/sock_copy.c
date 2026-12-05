@@ -42,13 +42,15 @@
  * can be read: at every push, and before any wait that lets go of the lock of the socket.
  * The lock is held from the plan to the copy, so nothing reads the buffers in between.
  *
- * A run. sock_copy_run() copies what is planned and not copied. It cuts the bytes into the
- * piece of the sender and as many others as the label of the socket says. Each piece but
- * the piece of the sender is one invocation of the path "sock_copy_piece".
- * net/core/sock_copy_graph.h has the graph, and says what a program may do at each node.
- * The verifier holds every program to it, see Documentation/bpf/computation_graph.rst. An
- * extension is a struct bpf_sock_copy_ops:
+ * A run. sock_copy_run() copies what is planned and not copied. It is one invocation of the
+ * path "sock_copy", and each piece but the piece of the sender is one invocation of the
+ * path "sock_copy_piece". net/core/sock_copy_graph.h has the two graphs, and says what a
+ * program may do at each node. The verifier holds every program to them, see
+ * Documentation/bpf/computation_graph.rst. An extension is a struct bpf_sock_copy_ops:
  *
+ *	run(copy):
+ *		bpf_sock_copy_cut(copy, nr);		the kernel calls piece() for each piece
+ *		bpf_sock_copy_finish(copy);		the join
  *	piece(piece):
  *		frame = bpf_coro_frame_alloc_sock_copy_piece(size, piece);
  *		if (bpf_sock_copy_enqueue(frame, queue))
@@ -350,8 +352,8 @@ static void sock_copy_join(struct sock_copy *copy)
  * sock_copy_run() - copy what the send has planned and not copied
  * @copy: the copy of the send
  *
- * The bytes are cut into pieces, and an extension places them. Without an extension the
- * sender copies all bytes. Returns when all are copied.
+ * One invocation of the path "sock_copy". An extension cuts the bytes into pieces and places
+ * them. Without an extension the sender copies all bytes. Returns when all are copied.
  *
  * Context: process context, the socket locked.
  */
@@ -373,12 +375,19 @@ void sock_copy_run(struct sock_copy *copy)
 	ops = rcu_dereference(sock_copy_ops);
 	if (ops) {
 		copy->ops = ops;
-		sock_copy_cut(copy, copy->nr);
+		/* The member owns the run: it ends it with bpf_sock_copy_finish(). */
+		if (ops->run)
+			ops->run(copy);
+		else
+			sock_copy_cut(copy, copy->nr);
 		copy->ops = NULL;
 	}
 	rcu_read_unlock();
 
-	/* Outside the read section of RCU: the join waits. */
+	/*
+	 * The end of the invocation completes here, after the member has returned: a member
+	 * runs in a read section of RCU, and the join waits.
+	 */
 	sock_copy_join(copy);
 	copy->done = copy->planned;
 }
@@ -397,6 +406,32 @@ void sock_copy_end(struct sock_copy *copy)
 }
 
 __bpf_kfunc_start_defs();
+
+/**
+ * bpf_sock_copy_cut - cut a run into pieces
+ * @copy: the invocation, at the node "planned"
+ * @nr: the number of pieces besides the piece of the sender, SOCK_COPY_MAX at most
+ *
+ * The edge from "planned" to "cut". The bytes of the run are cut into @nr + 1 pieces of the
+ * same size. A piece has SOCK_COPY_PIECE_MIN bytes or more, so a short run has fewer. The
+ * kernel calls bpf_sock_copy_ops.piece() for each piece but the first, before the kfunc
+ * returns. The sender copies the first piece at the join.
+ */
+__bpf_kfunc void bpf_sock_copy_cut(struct sock_copy *copy, u32 nr)
+{
+	sock_copy_cut(copy, nr);
+}
+
+/**
+ * bpf_sock_copy_finish - end a run: the sender copies its pieces and waits for the others
+ * @copy: the invocation, at any node
+ *
+ * The join of the run. At "planned" nothing was cut, and the sender copies all bytes. The
+ * sender copies and waits when run() has returned, see sock_copy_join().
+ */
+__bpf_kfunc void bpf_sock_copy_finish(struct sock_copy *copy)
+{
+}
 
 /**
  * bpf_coro_frame_alloc_sock_copy_piece - the coroutine frame of a piece, in the piece
@@ -517,21 +552,28 @@ __bpf_kfunc void bpf_sock_copy_piece_run(struct sock_copy_piece *piece)
 
 __bpf_kfunc_end_defs();
 
+static void bpf_sock_copy_ops__run(struct sock_copy *copy__ref)
+{
+}
+
 static void bpf_sock_copy_ops__piece(struct sock_copy_piece *piece__ref)
 {
 }
 
 static struct bpf_sock_copy_ops __bpf_sock_copy_ops_stubs = {
+	.run = bpf_sock_copy_ops__run,
 	.piece = bpf_sock_copy_ops__piece,
 };
 
 /*
- * The kfuncs of the path "sock_copy_piece". The graph says which of them a program may
- * call, and at which node. The entry is a struct_ops program. A continuation is verified as
- * code of a syscall program, which a thread that takes it out is as well. So the set is
- * registered for both types, with no filter.
+ * The kfuncs of the paths "sock_copy" and "sock_copy_piece". The graphs say which of them a
+ * program may call, and at which node. An entry is a struct_ops program. A continuation is
+ * verified as code of a syscall program, which a thread that takes it out is as well. So the
+ * set is registered for both types, with no filter.
  */
 BTF_KFUNCS_START(sock_copy_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_sock_copy_cut)
+BTF_ID_FLAGS(func, bpf_sock_copy_finish, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_coro_frame_alloc_sock_copy_piece,
 	     KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_sock_copy_enqueue, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
@@ -634,8 +676,9 @@ static struct bpf_struct_ops bpf_bpf_sock_copy_ops = {
 };
 
 /*
- * The graph comes first: no program must get a piece before the verifier knows the graph,
- * and the keeper reads the rules of the queue from the registered graph.
+ * The graphs come first: no program must get a copy or a piece before the verifier knows the
+ * graphs, and the keeper reads the rules of the queue from the registered graph. The path of
+ * a piece comes before the path that opens it.
  */
 static int __init sock_copy_init(void)
 {
@@ -643,6 +686,7 @@ static int __init sock_copy_init(void)
 	u32 i;
 
 	ret = bpf_computation_graph_register(&sock_copy_piece_graph);
+	ret = ret ?: bpf_computation_graph_register(&sock_copy_graph);
 	ret = ret ?: bpf_coro_queue_init(&sock_copy_kept);
 	if (ret)
 		return ret;
