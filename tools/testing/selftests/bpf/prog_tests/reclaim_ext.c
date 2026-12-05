@@ -1515,7 +1515,8 @@ static void test_refused(void)
  * 512}, and no extension by the same S, cold and warm, on RECLAIM_EXT_MB megabytes,
  * RECLAIM_EXT_ROUNDS times each, and writes a line for each run to the file
  * RECLAIM_EXT_OUT. RECLAIM_EXT_LOADS=cold or warm runs one of the two. RECLAIM_EXT_COMP
- * names the compressor of the swap. It is a measurement on a kernel that was built for one,
+ * names the compressor of the swap. RECLAIM_EXT_BATCH=compare runs batch_compare() in its
+ * place. It is a measurement on a kernel that was built for one,
  * and a default kernel is not. It takes minutes, so it needs test_progs -w 0: the watchdog
  * of test_progs interrupts a subtest after two minutes.
  */
@@ -1582,15 +1583,21 @@ struct batch_run {
 
 static size_t batch_warm_size, batch_target;
 
-static bool batch_one(bool ext, int k, __u32 list, int warm_us, size_t size, struct batch_run *r)
+/*
+ * One run: reclaim the memory of a child once, with @map attached unless it is NULL. The
+ * memory is a file that the child has read if @file, and the scan takes file folios alone
+ * then.
+ */
+static bool batch_one(struct bpf_map *map, int k, __u32 list, int warm_us, size_t size, bool file,
+		      struct batch_run *r)
 {
-	struct scan_args args = { .list = list, .swappiness = -1 };
+	struct scan_args args = { .list = list, .swappiness = file ? 0 : -1 };
 	__u64 target = (batch_target ?: size) / page_size, done = 0, ops0, ops1, t0, t1, tch0, tns0;
 	typeof(*ext_stats()) *st;
 	struct bpf_link *link = NULL;
 	long long ipis0, ipis1;
 	double base, during, cpu0;
-	struct child c;
+	struct child c = { .pid = -1 };
 	bool ok = false;
 	int i, idle = 0;
 
@@ -1598,10 +1605,15 @@ static bool batch_one(bool ext, int k, __u32 list, int warm_us, size_t size, str
 	counts_reset(MODE_GATHER_WRITE);
 	skel->bss->gather_k = k;
 	memset(work, 0, sizeof(*work));
+	if (file) {
+		child_file = file_setup(size);
+		if (!ASSERT_OK_FD(child_file, "file"))
+			goto out;
+	}
 	if (!child_start(&c, size, false) || !child_do(&c, CHILD_WORK))
 		goto out;
-	if (ext) {
-		link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_gather);
+	if (map) {
+		link = bpf_map__attach_struct_ops(map);
 		if (!ASSERT_OK_PTR(link, "attach"))
 			goto out;
 	}
@@ -1640,7 +1652,7 @@ static bool batch_one(bool ext, int k, __u32 list, int warm_us, size_t size, str
 	during = (ops1 - ops0) / r->secs;
 	r->work_pct = base > 0 ? 100 * during / base : 0;
 	r->ipis = r->mb > 0 ? (ipis1 - ipis0) / r->mb : 0;
-	if (ext) {
+	if (map) {
 		st = ext_stats();
 		r->gathered = st->gathered;
 		r->flushes = st->flushes_full + st->flushes_end + st->flushes_early + st->flushed;
@@ -1654,25 +1666,65 @@ static bool batch_one(bool ext, int k, __u32 list, int warm_us, size_t size, str
 out:
 	bpf_link__destroy(link);
 	child_stop(&c);
+	if (child_file >= 0)
+		close(child_file);
+	child_file = -1;
 	return ok;
 }
 
-static void batch_line(FILE *f, const char *load, bool ext, int k, __u32 list, int round,
+/* @arm is "none" without an extension, and names the extension otherwise. */
+static void batch_line(FILE *f, const char *load, const char *arm, int k, __u32 list, int round,
 		       const struct batch_run *r)
 {
 	fprintf(f, "%s\t%s\t%d\t%u\t%d\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.2f\t%llu\t%llu\t"
-		"%llu\t%llu\t%llu\t%llu\t%llu\t%.1f\t%.0f\n", load, ext ? "ext" : "none",
-		ext ? k : 1, list, round, r->mb, r->mb / r->secs, r->cpu > 0 ? r->mb / r->cpu : 0,
+		"%llu\t%llu\t%llu\t%llu\t%llu\t%.1f\t%.0f\n", load, arm,
+		strcmp(arm, "none") ? k : 1, list, round, r->mb, r->mb / r->secs,
+		r->cpu > 0 ? r->mb / r->cpu : 0,
 		r->ipis, r->work_pct, r->k_eff, r->gathered, r->flushes, r->resumed, r->lost_lock,
 		r->lost_mapped, r->lost_kept, r->touches, r->touch_us, r->touch_max_us);
 	fflush(f);
+}
+
+/*
+ * The constant policy against the kernel that it stands for: staged batches of 64 for every
+ * folio. "none" is the kernel alone, which is that kernel if it was built with
+ * DEFAULT_STAGED_FOLIOS 64. "batch" is the null extension with @batch 64: the kernel's own
+ * path with batches of 64. "ext" is the extension whose frames gather 64 and whose
+ * continuations write, with @batch 64. The loads are cold and warm as above, and "file": the
+ * memory is a file that the child has read, and no extension is asked about its folios.
+ */
+static void batch_compare(FILE *f, int rounds, int warm_us, size_t size, const char *loads)
+{
+	static const char * const names[] = { "cold", "warm", "file" };
+	const struct {
+		const char *arm;
+		struct bpf_map *map;
+	} arms[] = {
+		{ "none" },
+		{ "batch", skel->maps.reclaim_null_b64 },
+		{ "ext", skel->maps.reclaim_ext_gather_b64 },
+	};
+	struct batch_run r;
+	int load, round, a;
+
+	for (load = 0; load < ARRAY_SIZE(names); load++) {
+		if (loads && !strstr(loads, names[load]))
+			continue;
+		for (round = 0; round < rounds; round++)
+			for (a = 0; a < ARRAY_SIZE(arms); a++)
+				if (ASSERT_TRUE(batch_one(arms[a].map, 64, 0, load == 1 ? warm_us : 0,
+							  size, load == 2, &r), names[load]))
+					batch_line(f, names[load], arms[a].arm, 64, 0, round, &r);
+	}
 }
 
 static void test_batch_cost(void)
 {
 	static const int ks[] = { 1, 8, 32, 64, 128, 256, 512 };
 	static const __u32 lists[] = { 0, 128, 256, 512 };
-	bool full = getenv("RECLAIM_EXT_BATCH") && !strcmp(getenv("RECLAIM_EXT_BATCH"), "full");
+	const char *what = getenv("RECLAIM_EXT_BATCH") ?: "";
+	bool full = !strcmp(what, "full"), compare = !strcmp(what, "compare");
+	struct bpf_map *gather = skel->maps.reclaim_ext_gather;
 	int rounds = getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 1;
 	int warm_us = getenv("RECLAIM_EXT_WARM_US") ? atoi(getenv("RECLAIM_EXT_WARM_US")) : 400;
 	size_t size = (getenv("RECLAIM_EXT_MB") ? atoi(getenv("RECLAIM_EXT_MB")) : 32) * MB;
@@ -1698,27 +1750,28 @@ static void test_batch_cost(void)
 		batch_warm_size = atoi(getenv("RECLAIM_EXT_WARM_MB")) * MB;
 	if (getenv("RECLAIM_EXT_TARGET_MB"))
 		batch_target = atoi(getenv("RECLAIM_EXT_TARGET_MB")) * MB;
-	for (warm = 0; warm < (full ? 2 : 1); warm++) {
+	for (warm = 0; warm < (full ? 2 : 1) && !compare; warm++) {
 		const char *load = warm ? "warm" : "cold";
 
 		if (full && loads && strcmp(loads, load))
 			continue;
 		for (round = 0; round < rounds; round++) {
 			for (j = 0; j < (full ? ARRAY_SIZE(lists) : 1); j++)
-				if (ASSERT_TRUE(batch_one(false, 1, lists[j], warm ? warm_us : 0, size,
-							  &r), load))
-					batch_line(f, load, false, 1, lists[j], round, &r);
+				if (ASSERT_TRUE(batch_one(NULL, 1, lists[j], warm ? warm_us : 0, size,
+							  false, &r), load))
+					batch_line(f, load, "none", 1, lists[j], round, &r);
 			if (!full) {
 				/* The knobs work: larger batches with a larger K and S. */
 				double k64, k256;
 
-				if (!ASSERT_TRUE(batch_one(true, 64, 0, 0, size, &r), "K 64"))
+				if (!ASSERT_TRUE(batch_one(gather, 64, 0, 0, size, false, &r), "K 64"))
 					break;
-				batch_line(f, load, true, 64, 0, round, &r);
+				batch_line(f, load, "ext", 64, 0, round, &r);
 				k64 = r.k_eff;
-				if (!ASSERT_TRUE(batch_one(true, 256, 256, 0, size, &r), "K 256"))
+				if (!ASSERT_TRUE(batch_one(gather, 256, 256, 0, size, false, &r),
+						 "K 256"))
 					break;
-				batch_line(f, load, true, 256, 256, round, &r);
+				batch_line(f, load, "ext", 256, 256, round, &r);
 				k256 = r.k_eff;
 				ASSERT_GT(k64, 8, "batch in effect, K 64");
 				ASSERT_GT(k256, k64, "batch in effect, K 256 and S 256");
@@ -1726,12 +1779,14 @@ static void test_batch_cost(void)
 			}
 			for (j = 0; j < ARRAY_SIZE(lists); j++)
 				for (i = 0; i < ARRAY_SIZE(ks); i++)
-					if (ASSERT_TRUE(batch_one(true, ks[i], lists[j],
-								  warm ? warm_us : 0, size, &r),
+					if (ASSERT_TRUE(batch_one(gather, ks[i], lists[j],
+								  warm ? warm_us : 0, size, false, &r),
 							load))
-						batch_line(f, load, true, ks[i], lists[j], round, &r);
+						batch_line(f, load, "ext", ks[i], lists[j], round, &r);
 		}
 	}
+	if (compare)
+		batch_compare(f, rounds, warm_us, size, loads);
 	if (f != stderr)
 		fclose(f);
 	munmap(work, sizeof(*work));
