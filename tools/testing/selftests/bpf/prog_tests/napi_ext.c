@@ -1543,6 +1543,110 @@ out:
 }
 
 /*
+ * The end of the thread that serves the queue "thread". A poll waits there, and the body of
+ * the BPF kthread that last found the queue empty ends. The keeper gives the poll back then, with
+ * the cause "server", and softirq polls: the poll does not wait for its lease, which is a
+ * second. The tracepoint of the keeper says why each poll came back. The queue declines from
+ * there on, until a program asks it again.
+ *
+ * First the NAPI is bound to a thread of the pool, which is paused, and another thread serves
+ * the queue. Nothing unbinds the NAPI where that thread ends. Then the thread that the NAPI
+ * is bound to serves, and the test stops it with no unbind first. Its end gives the poll
+ * back, and the unbind behind it finds nothing to take back.
+ */
+static void server_ends(struct napi_ext_null *drv, int id)
+{
+	__u64 total, resumed, enqueued, declined, lease, closed, ended;
+	struct bpf_link *back;
+
+	back = bpf_program__attach(ext->progs.given_back);
+	if (!ASSERT_OK_PTR(back, "attach given_back"))
+		return;
+	pool->bss->paused[0] = 1;
+	*thr.napi_id = id;
+	*thr.polls_too = 0;
+	ext->bss->thread_cont = 0;
+	ext->bss->repoll_set = 0;
+	ext->bss->mode = MODE_THREAD;
+	if (!ASSERT_OK(run_prog(pool->progs.bind_napi, 0, id, 0), "bind to the pool, server") ||
+	    !ASSERT_OK(run_prog(thr.create_server, 0, 0, 0), "create_server, not bound"))
+		goto out;
+	total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
+	resumed = ext->bss->thread_resumed;
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	/* the entry wakes the thread that the NAPI is bound to, and this one serves */
+	ASSERT_GE(run_prog(thr.wake_server, 0, 0, 0), 0, "wake_server, not bound");
+	wait_ge(&ext->bss->thread_resumed, resumed + 1, "served by another thread");
+	wait_polls(drv, total + 1, "polls, served by another thread");
+	/* the thread finds the queue empty, and parks */
+	usleep(50000);
+
+	enqueued = ext->bss->thread_enqueued;
+	lease = ext->bss->back_lease;
+	ended = ext->bss->back_server;
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	ASSERT_EQ(ext->bss->thread_enqueued, enqueued + 1, "suspended for the server");
+	usleep(100000);
+	ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), total + 1,
+		  "the poll waits for the server");
+	ASSERT_EQ(run_prog(thr.stop_server, 0, 0, 0), 0, "stop_server, with a poll");
+	wait_polls(drv, total + 2, "polled at the end of the server");
+	ASSERT_EQ(ext->bss->back_server, ended + 1, "given back for the end of the server");
+	ASSERT_EQ(ext->bss->back_lease, lease, "given back for the lease");
+	ASSERT_EQ(ext->bss->thread_resumed, resumed + 1, "resumed, end of the server");
+
+	/* the NAPI is bound still, and its queue declines */
+	declined = ext->bss->declined;
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	wait_polls(drv, total + 3, "polls, stalled");
+	ASSERT_GT(ext->bss->declined, declined, "declined, stalled");
+	ASSERT_EQ(ext->bss->thread_enqueued, enqueued + 1, "enqueued, stalled");
+	/* a program asks, and the queue takes the next poll */
+	ASSERT_EQ(run_prog(thr.serve_once, 0, id, 0), 0, "serve_once, stalled");
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	ASSERT_EQ(ext->bss->thread_enqueued, enqueued + 2, "enqueued, asked again");
+	ASSERT_EQ(run_prog(thr.serve_once, 0, id, 0), 1, "serve_once, asked again");
+	wait_polls(drv, total + 4, "polls, asked again");
+	ASSERT_OK(run_prog(pool->progs.unbind_napi, 0, id, 0), "unbind from the pool, server");
+
+	/* the thread of the NAPI serves, and ends with a poll in its queue */
+	if (!server_start(&thr, id))
+		goto out;
+	total = run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL);
+	resumed = ext->bss->thread_resumed;
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	wait_ge(&ext->bss->thread_resumed, resumed + 1, "served by the thread of the NAPI");
+	wait_polls(drv, total + 1, "polls, served by the thread of the NAPI");
+	*thr.paused = 1;
+	usleep(50000);
+	enqueued = ext->bss->thread_enqueued;
+	lease = ext->bss->back_lease;
+	closed = ext->bss->back_close;
+	ended = ext->bss->back_server;
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	ASSERT_EQ(ext->bss->thread_enqueued, enqueued + 1, "suspended for the thread of the NAPI");
+	usleep(100000);
+	ASSERT_EQ(run_null(drv->progs.test_ctl, NAPI_TEST_POLLS, NULL), total + 1,
+		  "the poll waits for the thread of the NAPI");
+	ASSERT_EQ(run_prog(thr.stop_server, 0, 0, 0), 0, "stop_server, bound, with a poll");
+	wait_polls(drv, total + 2, "polled at the end of the thread of the NAPI");
+	ASSERT_EQ(ext->bss->back_server, ended + 1, "given back for the end of the thread");
+	ASSERT_EQ(ext->bss->back_close, closed, "given back for the unbind");
+	ASSERT_EQ(ext->bss->back_lease, lease, "given back for the lease, bound");
+	/* the end of the thread unbound the NAPI */
+	declined = ext->bss->declined;
+	run_null(drv->progs.test_ctl, NAPI_TEST_SCHED, NULL);
+	wait_polls(drv, total + 3, "polls, unbound by the end of the thread");
+	ASSERT_GT(ext->bss->declined, declined, "declined, unbound by the end of the thread");
+	ASSERT_EQ(ext->bss->back_other, 0, "given back for another cause");
+out:
+	pool->bss->paused[0] = 0;
+	run_prog(pool->progs.unbind_napi, 0, id, 0);
+	server_stop(&thr, id);
+	bpf_link__destroy(back);
+}
+
+/*
  * What a device does with its NAPIs while an extension is about. One that it adds has the
  * extension if the device has it, whatever its memory was before: a driver that reopens
  * its channels allocates them anew, and another one keeps them for the next time.
@@ -1588,6 +1692,7 @@ static void test_device(void)
 	looked(drv, id);
 	forgotten(drv, id);
 	rebound(drv, id);
+	server_ends(drv, id);
 	ext->bss->mode = MODE_ENQUEUE;
 	ext->bss->where = BPF_NAPI_SOFTIRQ;
 
