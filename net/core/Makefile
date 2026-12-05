@@ -45,9 +45,10 @@ obj-$(CONFIG_NET_SOCK_MSG) += skmsg.o
 obj-$(CONFIG_BPF_SYSCALL) += sock_map.o
 obj-$(CONFIG_BPF_SYSCALL) += bpf_sk_storage.o
 obj-$(CONFIG_BPF_SYSCALL) += napi_bpf.o
-# The build checks the computation graphs of the receive side on the host.
+obj-$(CONFIG_BPF_SYSCALL) += sock_copy.o
+# The build checks the computation graphs of this directory on the host.
 ifdef CONFIG_BPF_SYSCALL
-computation-graphs := napi_graph.h
+computation-graphs := napi_graph.h sock_copy_graph.h
 include $(srctree)/scripts/Makefile.computation_graph
 endif
 ifdef CONFIG_INET
