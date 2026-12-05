@@ -28,8 +28,11 @@
  * states that its continuations are code of a syscall program, whichever program suspends
  * the job. It has two levels, and a job of the lower level leaves first.
  *
+ * The path states CAP_NET_ADMIN, so only a task with that capability loads a program that
+ * takes part in it. The module has no check of its own.
+ *
  * A second path, "testmod_turn", has one queue whose continuations run with bottom halves
- * off. Its graph is at the end of this file.
+ * off. Its graph is at the end of this file. It states no capability.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graphs, see scripts/Makefile.computation_graph.
@@ -171,6 +174,7 @@ static struct bpf_computation_graph bpf_testmod_job_graph = {
 	BPF_COMPUTE_QUEUES(bpf_testmod_job_queues),
 	BPF_COMPUTE_EDGES(bpf_testmod_job_edges),
 	BPF_COMPUTE_ENTRIES(bpf_testmod_job_entries),
+	.capability = CAP_NET_ADMIN,
 };
 
 /*
