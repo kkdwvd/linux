@@ -227,7 +227,10 @@ void BPF_PROG(steered_gros, struct sk_buff *skb)
 }
 EXT(steered_gros);
 
-/* The continuation asks the packet for a frame. The packet lends its frame at "arrived". */
+/*
+ * The continuation asks the packet for a second frame. complete() takes the frame of a
+ * packet at "complete", and a continuation there has the one that the head lends.
+ */
 static __noinline __used void allocs_fn(void *frame)
 {
 	__u64 *f = frame, *g;
@@ -239,8 +242,7 @@ static __noinline __used void allocs_fn(void *frame)
 }
 
 SEC("struct_ops/arrive")
-__failure
-__msg("kfunc bpf_coro_frame_alloc_skb cannot be called while the invocation is at node complete of path rx")
+__failure __msg("has a coro_frame in its memory already: a host lends its memory once")
 void BPF_PROG(cont_allocs, struct sk_buff *skb)
 {
 	__u64 *f = frame_of(skb, allocs_fn);
@@ -338,6 +340,61 @@ void BPF_PROG(cached, struct sk_buff *skb)
 	bpf_rx_gro(f);
 }
 EXT(cached);
+
+/* An extension whose entry is complete(), at the node "complete" */
+#define BEHIND(prog)							\
+	SEC(".struct_ops.link")						\
+	struct bpf_rx_ops ext_##prog = {				\
+		.complete = (void *)prog,				\
+		.ifindex = 1,						\
+	}
+
+/* complete() returns with the packet. */
+SEC("struct_ops/complete")
+__failure __msg("Unreleased reference")
+void BPF_PROG(behind_keeps, struct sk_buff *skb)
+{
+	sum += skb->len;
+}
+BEHIND(behind_keeps);
+
+/* complete() has the packet behind GRO. No edge leaves "complete" for "gro". */
+SEC("struct_ops/complete")
+__failure __msg("kfunc bpf_rx_gro cannot suspend the invocation at node complete of path rx")
+void BPF_PROG(behind_gros, struct sk_buff *skb)
+{
+	__u64 *f = frame_of(skb, deliver_fn);
+
+	if (f)
+		bpf_rx_gro(f);
+}
+BEHIND(behind_gros);
+
+/* complete() takes the frame of its packet once. */
+SEC("struct_ops/complete")
+__failure __msg("has a coro_frame in its memory already: a host lends its memory once")
+void BPF_PROG(behind_allocs_twice, struct sk_buff *skb)
+{
+	__u64 *f = frame_of(skb, deliver_fn), *g;
+
+	if (!f)
+		return;
+	g = bpf_coro_frame_alloc_skb(32, skb);
+	if (g)
+		g[3] = 0;
+	if (!bpf_rx_backlog(f, 0))
+		bpf_rx_deliver(skb);
+}
+BEHIND(behind_allocs_twice);
+
+/* complete() may sleep no more than arrive(): it runs in the poll of a NAPI. */
+SEC("struct_ops.s/complete")
+__failure __msg("member complete of struct bpf_rx_ops cannot be sleepable")
+void BPF_PROG(behind_sleeps, struct sk_buff *skb)
+{
+	bpf_rx_deliver(skb);
+}
+BEHIND(behind_sleeps);
 
 /* merge() gets two words and no invocation, so it calls no kfunc of the path. */
 SEC("struct_ops/merge")

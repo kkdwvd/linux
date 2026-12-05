@@ -361,6 +361,83 @@ struct bpf_rx_ops rx_entry = {
 };
 
 /*
+ * An extension that enters behind GRO: complete() is its entry, and GRO is the kernel's. It
+ * counts what comes out of GRO. If the test says so it steers each packet as RPS does: it
+ * takes the frame at "complete", with the packet in hand, and the continuation delivers on
+ * the CPU of the backlog.
+ */
+__u64 completed;
+__u32 behind_steers;
+
+static __noinline __used void behind_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	/* at "steered" */
+	__sync_fetch_and_add(&delivered, 1);
+	if (bpf_get_smp_processor_id() == steer_cpu)
+		__sync_fetch_and_add(&on_cpu, 1);
+	bpf_rx_deliver((struct sk_buff *)f[2]);
+}
+
+SEC("struct_ops/complete")
+void BPF_PROG(complete, struct sk_buff *skb)
+{
+	__u64 *f;
+
+	__sync_fetch_and_add(&completed, 1);
+	if (!behind_steers) {
+		bpf_rx_deliver(skb);
+		return;
+	}
+	f = bpf_coro_frame_alloc_skb(24, skb);
+	if (!f) {
+		__sync_fetch_and_add(&no_frame, 1);
+		bpf_rx_native(skb);
+		return;
+	}
+	f[0] = (__u64)behind_fn;
+	f[1] = 0;
+	f[2] = (__u64)skb;
+	if (bpf_rx_backlog(f, steer_cpu)) {
+		__sync_fetch_and_add(&steered, 1);
+		return;
+	}
+	__sync_fetch_and_add(&not_steered, 1);
+	bpf_rx_deliver(skb);
+}
+
+SEC(".struct_ops.link")
+struct bpf_rx_ops rx_behind = {
+	.complete = (void *)complete,
+};
+
+/* The null extension behind GRO, and nothing else: the entry alone, at "complete" */
+SEC("struct_ops/complete")
+void BPF_PROG(complete_null, struct sk_buff *skb)
+{
+	bpf_rx_deliver(skb);
+}
+
+SEC(".struct_ops.link")
+struct bpf_rx_ops rx_complete = {
+	.complete = (void *)complete_null,
+};
+
+/* What the kernel refuses to attach: both entries, and merge() with no frames before GRO */
+SEC(".struct_ops.link")
+struct bpf_rx_ops rx_both = {
+	.arrive = (void *)arrive_native,
+	.complete = (void *)complete_null,
+};
+
+SEC(".struct_ops.link")
+struct bpf_rx_ops rx_behind_merge = {
+	.merge = (void *)merge,
+	.complete = (void *)complete_null,
+};
+
+/*
  * A slot for each packet, on whichever CPU the stack gets it: under a lock, since the value
  * of an atomic add is not there for every CPU version that the programs are built for.
  */
