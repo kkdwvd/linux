@@ -61,17 +61,27 @@
  * The join. The sender does not return before every piece is copied. It copies its own
  * piece and the pieces that were left to it. Then it waits for the others, see
  * sock_copy_join(). A piece that is still pending in its queue SOCK_COPY_KEEP_NS later goes
- * back to the sender, which copies it. So a thread that is slow, asleep or gone costs the
- * sender that wait and no more. The sender waits for a piece that a thread took out: the
- * thread does not sleep with it, and copies it or drops it.
+ * back to the sender, which copies it. So a thread that is slow or asleep costs the sender
+ * that wait and no more. The sender waits for a piece that a thread took out: the thread
+ * does not sleep with it, and copies it or drops it.
  *
  * The queue "copy". The keeper of the kernel keeps it, see <linux/bpf_coro_queue.h>. It has
- * SOCK_COPY_QUEUES instances, and a program names one by its index. The kernel does not
- * know which thread serves an instance: that is state of the extension. An instance holds
- * SOCK_COPY_QUEUE_CAP pieces and declines the next one. A thread takes a continuation out
- * with bpf_sock_copy_dequeue(), and calls it or drops it with bpf_sock_copy_drop(). The
- * frame of a piece is in the piece, so the kernel can take a pending piece back without the
- * program. The threads hold nothing of a socket.
+ * SOCK_COPY_QUEUES instances, and a program names one by its index. The extension chooses
+ * the thread that serves an instance. An instance holds SOCK_COPY_QUEUE_CAP pieces and
+ * declines the next one. A thread takes a continuation out with bpf_sock_copy_dequeue(), and
+ * calls it or drops it with bpf_sock_copy_drop(). The frame of a piece is in the piece, so
+ * the kernel can take a pending piece back without the program. The threads hold nothing of
+ * a socket.
+ *
+ * A thread that ends. The keeper remembers the server of an instance: the BPF thread that
+ * last found it empty, as a thread does that asks until nothing is left before it parks.
+ * When the body of that thread ends, the keeper gives back the pieces that are pending in
+ * the instance, and the kernel copies them, see sock_copy_dropped(). The instance declines
+ * every piece from then on, until a program asks it for a continuation again. So a server
+ * that is gone costs a sender no wait: the sender copies what the instance declines. A
+ * thread that never found the instance empty is not its server. The pieces that it leaves
+ * behind wait for their senders, which take them back at the join. The path has no code for
+ * this.
  *
  * The protocol. A protocol compiles its send twice: as it is, and with the plan. A socket
  * that asks for the split gets a protocol with the second send, as sockmap and kTLS give a
@@ -322,9 +332,10 @@ static struct sock_copy_piece *sock_copy_frame_piece(void *frame)
 }
 
 /*
- * The keeper gives a piece back: the extension goes away with the piece pending. This is
- * the drop path of the queue, which completes the piece. It runs in the work of the
- * instance, in a read section of RCU. The copy of a piece does not sleep.
+ * The keeper gives a piece back: the extension goes away with the piece pending, or the
+ * thread that served its instance ended. This is the drop path of the queue, which
+ * completes the piece for every cause. It runs in the work of the instance, in a read
+ * section of RCU. The copy of a piece does not sleep.
  */
 static void sock_copy_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 			      enum bpf_coro_queue_cause cause)
@@ -518,7 +529,8 @@ __bpf_kfunc void *bpf_coro_frame_alloc_sock_copy_piece(u64 size__k,
  * continuation out with bpf_sock_copy_dequeue() and calls it, or the sender takes the piece
  * back at the join. The kfunc never resumes the frame itself.
  *
- * Returns false if the instance declines: it holds SOCK_COPY_QUEUE_CAP pieces, the extension
+ * Returns false if the instance declines: it holds SOCK_COPY_QUEUE_CAP pieces, the thread
+ * that served it ended and no program has asked it for a continuation since, the extension
  * is going away, or @queue is out of range. Nothing has happened to the piece then, and the
  * program goes on with it at "cut".
  *
