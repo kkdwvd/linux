@@ -54,18 +54,29 @@
  * leases only where programs call into the keeper would cost less, but it cannot take an
  * invocation back from programs that stopped calling, which is what a lease is for.
  *
- * The server. An instance remembers the BPF kthread whose body asked it for a continuation
- * last. When the body of that thread ends, nobody asks any more, and the lease would be the
- * first to notice. So the thread gives back what waits in the instances that it serves and
- * stalls them, where its body ends, see coro_queue_server_end(). No other task is a server.
- * A loader thread that runs a syscall program can stop asking and live on, and nothing tells
- * the keeper. The lease covers it.
+ * The server. The server of an instance is the BPF kthread that last found it empty: the
+ * thread that its next invocation waits for. An executor asks until it finds nothing, and
+ * sleeps then. So the thread that saw the instance empty last is the one that is to come back
+ * for the next invocation. When the body of that thread ends, it does not come back, and the
+ * lease would be the first to notice. So the thread gives back what waits in the instances
+ * that it serves and stalls them, where its body ends, see coro_queue_server_end(). No other
+ * task is a server. A loader thread that runs a syscall program can stop asking and live on,
+ * and nothing tells the keeper. The lease covers it.
+ *
+ * A dequeue that returns an invocation does not look at the server, so it costs what it costs
+ * without one. That has two consequences:
+ * - A thread that has never found an instance empty is not its server. If its body ends, what
+ *   waits in the instance waits for the lease.
+ * - A server stays the server while other threads take invocations out and never find the
+ *   instance empty. If its body ends then, the keeper gives back what waits and stalls the
+ *   instance once, though those threads live. The next dequeue ends the stall.
+ * Both are ends of threads, which are rare, and neither loses an invocation.
  *
  * A thread finds its instances in one table of all instances that have a server. It walks the
  * table in a read section of RCU, reads the server of each instance, and takes the lock of an
- * instance only if it serves it. An instance gets its entry when a BPF kthread asks and the
- * instance has no server, and keeps it while one server follows another, so a change of server
- * is a store under the lock of the instance.
+ * instance only if it serves it. An instance gets its entry when a BPF kthread finds it empty
+ * and the instance has no server, and keeps it while one server follows another, so a change
+ * of server is a store under the lock of the instance.
  *
  * The walk reads instances of other threads, so an instance must not be freed while a walk
  * can have its entry: for a grace period from where the entry left the table. The entry
@@ -78,8 +89,8 @@
  * The entry is memory of its own. An instance is part of hot objects of the kernel, like a
  * NAPI, and the server costs it no byte: the pointer is in a hole. If there is no memory for
  * the entry, the instance has no server until a later dequeue gets one, and the lease covers
- * it meanwhile. A dequeue pays one compare of that pointer with current, and an enqueue pays
- * nothing.
+ * it meanwhile. A dequeue that finds nothing pays one compare of that pointer with current.
+ * A dequeue that returns an invocation pays nothing, and neither does an enqueue.
  */
 #include <linux/bottom_half.h>
 #include <linux/bpf.h>
@@ -772,15 +783,15 @@ int bpf_coro_queue_enqueue_hosted(struct bpf_coro_instance *inst, struct bpf_cor
 EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue_hosted);
 
 /*
- * The body of a BPF kthread asks @inst for a continuation, and it is not the server of the
- * instance yet. It is from here on.
+ * The body of a BPF kthread found @inst empty, and it is not the server of the instance yet.
+ * It is from here on.
  *
  * A closed instance gets no server. Nothing waits in it, and the subsystem may free it.
  *
  * The first server of an instance needs memory for the entry in coro_served. The caller
  * holds the lock of the instance and may be anywhere, so the memory comes from
  * kmalloc_nolock(). If there is none, the instance has no server, and the lease covers it.
- * The next dequeue of a BPF kthread comes here again.
+ * The next dequeue of a BPF kthread that finds nothing comes here again.
  */
 static void coro_instance_serve(struct bpf_coro_instance *inst)
 {
@@ -812,9 +823,9 @@ static void coro_instance_serve(struct bpf_coro_instance *inst)
  * of bpf_kthread_end_notifier_register(), which is in a read section of RCU.
  *
  * The lock of an instance orders the end of its server with everything else. Another thread
- * that asked first serves the instance now, and this end leaves it alone. One that asks next
- * ends the stall. A close that came first has forgotten the server, and one that comes next
- * waits for what this end gives back.
+ * that found the instance empty first serves it now, and this end leaves it alone. One that
+ * asks next ends the stall. A close that came first has forgotten the server, and one that
+ * comes next waits for what this end gives back.
  */
 static int coro_queue_server_end(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -883,12 +894,19 @@ late_initcall(coro_queue_server_init);
  *
  * The call also ends a stall of the instance: a program serves it again.
  *
- * If the caller is the body of a BPF kthread, that thread is the server of the instance from
- * here on, until the body of another BPF kthread asks. When the body of the server ends, the
- * keeper takes back what is pending in the instance with BPF_CORO_QUEUE_SERVER, and the
- * instance is stalled. A subsystem writes nothing for this. A task that is not a BPF kthread
- * is never the server, and does not change it: the lease covers the invocations that such a
- * task leaves behind.
+ * The server of an instance is the BPF kthread that last found it empty: the thread that its
+ * next invocation waits for. So if the call returns NULL and the caller is the body of a BPF
+ * kthread, that thread is the server from here on, until the body of another BPF kthread
+ * finds the instance empty. When the body of the server ends, the keeper takes back what is
+ * pending in the instance with BPF_CORO_QUEUE_SERVER, and the instance is stalled. A
+ * subsystem writes nothing for this. A task that is not a BPF kthread is never the server,
+ * and does not change it: the lease covers the invocations that such a task leaves behind.
+ *
+ * A call that returns an invocation does not look at the server, and costs nothing for it.
+ * So a thread that has never found the instance empty is not its server: what waits when its
+ * body ends waits for the lease. And a server stays the server while other threads take
+ * invocations out and never find the instance empty: its end gives back what waits and
+ * stalls the instance once, and the next call ends the stall.
  *
  * The call looks under the lock of @inst, in order with every enqueue. An executor that
  * stores that it stops looking and then calls this once more either gets the invocation of
@@ -908,12 +926,6 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 		return NULL;
 	raw_spin_lock_irqsave(&inst->lock, flags);
 	WRITE_ONCE(inst->stalled, false);
-	/*
-	 * The server asks again nearly always. Another caller is the body of a BPF kthread only
-	 * if it is a kernel thread in its own context.
-	 */
-	if (unlikely(inst->server != current) && (current->flags & PF_KTHREAD) && in_task())
-		coro_instance_serve(inst);
 	for (level = 0; level < q->nr_levels && !found; level++) {
 		list_for_each_entry(link, &inst->pending[level], node) {
 			if (bpf_coro_prog_resumed_by(link->prog, aux)) {
@@ -934,6 +946,13 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 			list_add(&found->node, &q->taken);
 			raw_spin_unlock(&q->lock);
 		}
+	} else if (unlikely(inst->server != current) && (current->flags & PF_KTHREAD) && in_task()) {
+		/*
+		 * The caller found nothing, and the next invocation waits for it. It is the
+		 * server already nearly always. Another caller is the body of a BPF kthread only
+		 * if it is a kernel thread in its own context.
+		 */
+		coro_instance_serve(inst);
 	}
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	/* The caller keeps the code of the frame alive from here on. */

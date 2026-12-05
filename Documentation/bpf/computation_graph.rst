@@ -978,31 +978,45 @@ Closing many instances.
   whose server ended before.
 
 The server.
-  An instance remembers the BPF kthread whose body asked it for a
-  continuation last. That thread is the server of the instance. When its
-  body ends, nobody asks any more: the body returned, the thread was
-  stopped, or the kernel unwound the body after an exception or a
-  cancellation. The keeper then takes back what is pending in the instance
-  at once, with ``BPF_CORO_QUEUE_SERVER``, and the instance is stalled like
-  one whose lease ran out. So no invocation waits for its lease in a queue
-  that nobody serves, and the instance takes the next one when a program
-  asks it again, like a new thread. The thread does this where its body
-  ends, and not where its task exits: the task of a thread that returned
-  stays until ``bpf_kthread_stop()``. The keeper learns the server by
-  itself, from the dequeue. A path has no kfunc that binds a thread, and
-  writes nothing for this. If several threads ask one instance in turn, the
-  last one is the server, and the end of another one changes nothing. A
-  task that is not a BPF kthread is never the server, like the thread of a
-  loader that runs a syscall program: nothing tells the keeper when such a
-  task stops asking, and the lease covers what it leaves behind. A thread
-  holds no continuation when its body has ended: the verifier lets no
-  program end with one, and the landing pad of a body that is unwound
-  drops it. The dequeue pays one compare for this, of the server with
-  the current task, and the enqueue pays nothing. An instance is no larger
-  for it: hot objects of the kernel have instances in them. The keeper
-  takes a little memory of its own when the first server of an instance
-  asks. If there is none, the instance has no server until a later dequeue
-  gets it, and the lease covers the instance meanwhile.
+  The server of an instance is the BPF kthread that last found it empty: the
+  thread that its next invocation waits for. An executor asks until it finds
+  nothing, and sleeps then. So the thread that saw the instance empty last
+  is the one that is to come back. When its body ends, it does not come
+  back: the body returned, the thread was stopped, or the kernel unwound the
+  body after an exception or a cancellation. The keeper then takes back what
+  is pending in the instance at once, with ``BPF_CORO_QUEUE_SERVER``, and
+  the instance is stalled like one whose lease ran out. So no invocation
+  waits for its lease in a queue that nobody serves, and the instance takes
+  the next one when a program asks it again, like a new thread. The thread
+  does this where its body ends, and not where its task exits: the task of a
+  thread that returned stays until ``bpf_kthread_stop()``. The keeper learns
+  the server by itself, from a dequeue that returns nothing. A path has no
+  kfunc that binds a thread, and writes nothing for this.
+
+  A dequeue that returns a continuation does not look at the server, so it
+  costs what it costs without one. That has two consequences. A thread that
+  has never found the instance empty is not its server: if its body ends,
+  what waits in the instance waits for the lease. And a server stays the
+  server while other threads take continuations out and never find the
+  instance empty: if its body ends then, the keeper takes back what waits
+  and stalls the instance once, though those threads live, and the next
+  dequeue ends the stall. Both are ends of threads, which are rare, and
+  neither loses an invocation.
+
+  If several threads find one instance empty in turn, the last one is the
+  server, and the end of another one changes nothing. A task that is not a
+  BPF kthread is never the server, like the thread of a loader that runs a
+  syscall program: nothing tells the keeper when such a task stops asking,
+  and the lease covers what it leaves behind. A thread holds no continuation
+  when its body has ended: the verifier lets no program end with one, and
+  the landing pad of a body that is unwound drops it. A dequeue that returns
+  nothing pays one compare for this, of the server with the current task. A
+  dequeue that returns a continuation pays nothing, and neither does an
+  enqueue. An instance is no larger for it: hot objects of the kernel have
+  instances in them. The keeper takes a little memory of its own when the
+  first server of an instance finds it empty. If there is none, the instance
+  has no server until a later dequeue gets it, and the lease covers the
+  instance meanwhile.
 
 The tracepoint.
   The tracepoint ``bpf_coro_queue:bpf_coro_queue_back`` fires for each
