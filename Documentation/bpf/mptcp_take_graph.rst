@@ -26,9 +26,11 @@ connection asks through a sockops program on one of its subflows, see
 ``bpf_mptcp_push_by_executor()``.
 
 The graph states the capability ``CAP_NET_ADMIN``. The verifier loads a
-program that takes part in the path for a task that has it: the member, and a
-syscall program whose threads take the takes out. The attachment has no check
-of its own. See "Capability" in Documentation/bpf/computation_graph.rst.
+program that takes part in the path for a task that has it: the member, a
+syscall program whose threads take the takes out, and a sockops program that
+asks for takes. ``bpf_mptcp_push_by_executor()`` takes no subflow, so it is no
+edge: the graph lists it. The attachment has no check of its own. See
+"Capability" in Documentation/bpf/computation_graph.rst.
 
 ::
 

@@ -87,6 +87,10 @@ __bpf_kfunc int bpf_sock_copy_sock_bind(struct bpf_sock_ops_kern *skops, s32 fir
  * extension is attached. A send whose copy is split (bpf_sock_copy_sock_bind())
  * pushes by itself.
  *
+ * The graph of the path "mptcp_take" lists the kfunc, see
+ * net/mptcp/take_graph.h. The verifier loads a program that calls it for a
+ * task with CAP_NET_ADMIN, as it loads the extension.
+ *
  * Return: 0 on success, -EINVAL for flags other than 0 and 1, -EOPNOTSUPP if
  * the socket is not a subflow of an MPTCP connection.
  */

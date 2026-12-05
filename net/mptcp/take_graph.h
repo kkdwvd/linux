@@ -97,6 +97,16 @@ static const struct bpf_compute_edge mptcp_take_edges[] = {
 	BPF_COMPUTE_END("bpf_mptcp_take_push", BPF_COMPUTE_ANY, .ctx = BPF_COMPUTE_CTX_BH_OFF),
 };
 
+/*
+ * The kfuncs of "mptcp_take" that take no subflow. A sockops program asks with
+ * bpf_mptcp_push_by_executor() that the sends of its connection leave their pushes to takes.
+ * A program that calls it takes part in the path, so the capability of the graph holds for
+ * it.
+ */
+static const char *const mptcp_take_kfuncs[] = {
+	"bpf_mptcp_push_by_executor",
+};
+
 static const struct bpf_compute_entry mptcp_take_entries[] = {
 	/* The sender, or a take that found another subflow scheduled. Both hold the data lock. */
 	BPF_COMPUTE_ENTRY("bpf_mptcp_take_ops", "take", TAKE_SCHEDULED,
@@ -113,6 +123,7 @@ static struct bpf_computation_graph mptcp_take_graph = {
 	BPF_COMPUTE_QUEUES(mptcp_take_queues),
 	BPF_COMPUTE_EDGES(mptcp_take_edges),
 	BPF_COMPUTE_ENTRIES(mptcp_take_entries),
+	BPF_COMPUTE_KFUNCS(mptcp_take_kfuncs),
 };
 
 /* For the check of the build. */
