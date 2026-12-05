@@ -21,9 +21,14 @@ has the graph, and the build checks it. ``net/mptcp/take.c`` has the kfuncs.
 This document says what a program may do at each node.
 
 A program gets the path as a struct_ops, ``bpf_mptcp_take_ops``. One extension
-is attached at a time, by a task that has ``CAP_NET_ADMIN``. It sees the takes
-of every connection that asks. A connection asks through a sockops program on
-one of its subflows, see ``bpf_mptcp_push_by_executor()``.
+is attached at a time. It sees the takes of every connection that asks. A
+connection asks through a sockops program on one of its subflows, see
+``bpf_mptcp_push_by_executor()``.
+
+The graph states the capability ``CAP_NET_ADMIN``. The verifier loads a
+program that takes part in the path for a task that has it: the member, and a
+syscall program whose threads take the takes out. The attachment has no check
+of its own. See "Capability" in Documentation/bpf/computation_graph.rst.
 
 ::
 
@@ -266,7 +271,7 @@ The MPTCP counters of ``/proc/net/netstat`` say what the takes did:
 The kfuncs of the path are registered for struct_ops programs, which the entry
 is, and for syscall programs, which a continuation is verified as and a thread
 that takes one out is. They have no filter. The graph tells the programs
-apart:
+apart, and says that their loader has ``CAP_NET_ADMIN``:
 
 - ``take()`` ends the take or suspends it on every path. After the suspension
   the program has no subflow and no frame.
