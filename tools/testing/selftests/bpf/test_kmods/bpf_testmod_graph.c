@@ -751,6 +751,16 @@ __bpf_kfunc int bpf_testmod_turn_result(void)
 	return atomic_read(&bpf_testmod_turn_last);
 }
 
+/*
+ * Is a program that takes part in the path "testmod_job" loaded? This is the test that a
+ * subsystem has in front of the hooks of its path. The graph does not have this kfunc, so a
+ * program that calls it takes no part.
+ */
+__bpf_kfunc bool bpf_testmod_job_active(void)
+{
+	return bpf_compute_path_active(testmod_job);
+}
+
 static const char *const bpf_testmod_list_nodes[] = { "any" };
 
 static const struct bpf_compute_edge bpf_testmod_list_edges[] = {

@@ -435,6 +435,7 @@ extern void bpf_testmod_turn_mark(struct bpf_testmod_turn *turn) __weak __ksym;
 extern void bpf_testmod_turn_unmark(struct bpf_testmod_turn *turn) __weak __ksym;
 extern int bpf_testmod_turn_result(void) __weak __ksym;
 extern int bpf_testmod_graph_lists(__u32 how) __weak __ksym;
+extern bool bpf_testmod_job_active(void) __weak __ksym;
 /* The path "testmod_item", see bpf_testmod_item.c */
 struct bpf_testmod_item;
 struct bpf_testmod_item_on_shelf;
