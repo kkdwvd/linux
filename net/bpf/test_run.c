@@ -2,6 +2,7 @@
 /* Copyright (c) 2017 Facebook
  */
 #include <linux/bpf.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/slab.h>
@@ -650,6 +651,29 @@ __bpf_kfunc void bpf_kfunc_call_memb_release_dtor(void *p)
 }
 CFI_NOSEAL(bpf_kfunc_call_memb_release_dtor);
 
+/*
+ * A host of coroutine frames for bpf_testmod, which cannot register one, see struct
+ * bpf_coro_test_host. The program passes a reference to an object that starts with the
+ * host, and gets a frame of up to BPF_CORO_TEST_HOST_ROOM bytes in it.
+ */
+__bpf_kfunc void *bpf_kfunc_call_test_coro_host(u64 size__k,
+						struct bpf_coro_test_host *host__coro_host,
+						struct bpf_prog_aux *aux)
+{
+	return bpf_coro_frame_in(host__coro_host->hdr, aux);
+}
+
+/*
+ * The same host lends a bare frame, see bpf_coro_register_bare_host(). Nothing reads the
+ * header of a bare frame, and the pattern makes whoever does fault.
+ */
+__bpf_kfunc void *bpf_kfunc_call_test_coro_host_bare(u64 size__k,
+						     struct bpf_coro_test_host *host__coro_host)
+{
+	memset(host__coro_host->hdr, 0xff, sizeof(host__coro_host->hdr));
+	return host__coro_host->frame;
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(bpf_test_modify_return_ids)
@@ -668,6 +692,20 @@ BTF_KFUNCS_START(test_sk_check_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test_release, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_kfunc_call_memb_release, KF_RELEASE)
 BTF_KFUNCS_END(test_sk_check_kfunc_ids)
+
+BTF_KFUNCS_START(bpf_test_coro_host_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_kfunc_call_test_coro_host, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_kfunc_call_test_coro_host_bare, KF_ACQUIRE | KF_RET_NULL)
+BTF_KFUNCS_END(bpf_test_coro_host_kfunc_ids)
+
+static const struct btf_kfunc_id_set bpf_test_coro_host_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set   = &bpf_test_coro_host_kfunc_ids,
+};
+
+BTF_ID_LIST(bpf_test_coro_host_ids)
+BTF_ID(func, bpf_kfunc_call_test_coro_host)
+BTF_ID(func, bpf_kfunc_call_test_coro_host_bare)
 
 static void *bpf_test_init(const union bpf_attr *kattr, u32 user_size,
 			   u32 size, u32 headroom, u32 tailroom)
@@ -1921,6 +1959,15 @@ static int __init bpf_prog_test_run_init(void)
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SCHED_CLS, &bpf_prog_test_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_prog_test_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &bpf_prog_test_kfunc_set);
+	/* The member of a struct_ops of bpf_testmod gets the object that hosts the frame. */
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					       &bpf_test_coro_host_kfunc_set);
+	ret = ret ?: bpf_coro_register_host_type(bpf_test_coro_host_ids[0],
+						 BPF_CORO_TEST_HOST_ROOM, false,
+						 BPF_PROG_TYPE_SYSCALL);
+	ret = ret ?: bpf_coro_register_host_type(bpf_test_coro_host_ids[1],
+						 BPF_CORO_TEST_HOST_ROOM, true,
+						 BPF_PROG_TYPE_SYSCALL);
 	return ret ?: register_btf_id_dtor_kfuncs(bpf_prog_test_dtor_kfunc,
 						  ARRAY_SIZE(bpf_prog_test_dtor_kfunc),
 						  THIS_MODULE);

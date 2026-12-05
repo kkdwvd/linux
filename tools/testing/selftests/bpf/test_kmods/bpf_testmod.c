@@ -504,6 +504,9 @@ __bpf_kfunc int bpf_kfunc_coro_result(u32 id)
  * programs have frames kept and resumed: no program of another type, in NMI, say, has the
  * continuation of a syscall program resumed.
  *
+ * A struct_ops program can call the kfunc that suspends too. It is not an edge of the
+ * computation graph of the jobs, so the verifier lets no frame with a job in it go there.
+ *
  * Each group is a set of its own, registered for its types of program alone. The kernel
  * relocates the ids of a registered set when it loads a module that has distilled base BTF.
  * It does not relocate a BTF_ID_LIST, so a filter cannot compare against one here.
@@ -2260,6 +2263,85 @@ BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg_legacy, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg_legacy_impl)
 BTF_ID_FLAGS(func, bpf_kfunc_trigger_ctx_check)
+/* The path "testmod_job", see bpf_testmod_graph.c */
+BTF_ID_FLAGS(func, bpf_testmod_job_prepare)
+BTF_ID_FLAGS(func, bpf_testmod_job_try_prepare)
+BTF_ID_FLAGS(func, bpf_testmod_job_pin)
+BTF_ID_FLAGS(func, bpf_testmod_job_unpin)
+BTF_ID_FLAGS(func, bpf_testmod_job_id)
+BTF_ID_FLAGS(func, bpf_testmod_job_tid)
+BTF_ID_FLAGS(func, bpf_testmod_job_defer, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_hand, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_cont_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_send, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_hold)
+BTF_ID_FLAGS(func, bpf_testmod_job_sync, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_flush, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_result)
+BTF_ID_FLAGS(func, bpf_testmod_job_pending)
+BTF_ID_FLAGS(func, bpf_testmod_job_run_other, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_wait, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_rest, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_hand_slow, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_slow_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_slow_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_send_slow, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_slow_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_slow_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_open, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_testmod_job_work, KF_CORO_ENQ)
+/* The path "testmod_turn", see bpf_testmod_graph.c */
+BTF_ID_FLAGS(func, bpf_testmod_turn_open, KF_ACQUIRE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_wait, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_turn_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_turn_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_mark)
+BTF_ID_FLAGS(func, bpf_testmod_turn_unmark)
+BTF_ID_FLAGS(func, bpf_testmod_turn_result)
+/* The path "testmod_item", see bpf_testmod_item.c */
+BTF_ID_FLAGS(func, bpf_testmod_item_id)
+BTF_ID_FLAGS(func, bpf_testmod_item_nap, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_busy)
+BTF_ID_FLAGS(func, bpf_testmod_item_lend)
+BTF_ID_FLAGS(func, bpf_testmod_item_shelve, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_shelf_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_shelf_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_hosted, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk_hosted, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_result)
+BTF_ID_FLAGS(func, bpf_testmod_item_live_nr)
+BTF_ID_FLAGS(func, bpf_testmod_item_waiting)
+BTF_ID_FLAGS(func, bpf_testmod_item_open, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_close_async)
+BTF_ID_FLAGS(func, bpf_testmod_item_closing)
+BTF_ID_FLAGS(func, bpf_testmod_item_closing_nap, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_closed)
+BTF_ID_FLAGS(func, bpf_testmod_item_take_back)
 BTF_KFUNCS_END(bpf_testmod_check_kfunc_ids)
 
 static int bpf_testmod_ops_init(struct btf *btf)
@@ -2854,6 +2936,9 @@ static struct bpf_struct_ops testmod_multi_st_ops = {
 
 extern int bpf_fentry_test1(int a);
 
+#include "bpf_testmod_graph.c"
+#include "bpf_testmod_item.c"
+
 static int bpf_testmod_init(void)
 {
 	const struct btf_id_dtor_kfunc bpf_testmod_dtors[] = {
@@ -2874,6 +2959,8 @@ static int bpf_testmod_init(void)
 					       &bpf_testmod_coro_suspend_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
 					       &bpf_testmod_coro_suspend_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					       &bpf_testmod_coro_suspend_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
 					       &bpf_testmod_coro_kept_kfunc_set);
 	ret = ret ?: register_bpf_struct_ops(&bpf_bpf_testmod_ops, bpf_testmod_ops);
@@ -2881,6 +2968,8 @@ static int bpf_testmod_init(void)
 	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_ops3, bpf_testmod_ops3);
 	ret = ret ?: register_bpf_struct_ops(&testmod_st_ops, bpf_testmod_st_ops);
 	ret = ret ?: register_bpf_struct_ops(&testmod_multi_st_ops, bpf_testmod_multi_st_ops);
+	ret = ret ?: bpf_testmod_job_init();
+	ret = ret ?: bpf_testmod_item_init();
 	ret = ret ?: register_btf_id_dtor_kfuncs(bpf_testmod_dtors,
 						 ARRAY_SIZE(bpf_testmod_dtors),
 						 THIS_MODULE);
@@ -2924,6 +3013,8 @@ static void bpf_testmod_exit(void)
 	bpf_kfunc_close_sock();
 	/* The program of a frame that is kept or queued is held, and holds this module. */
 	flush_work(&bpf_testmod_coro_work);
+	bpf_testmod_job_exit();
+	bpf_testmod_item_exit();
 	sysfs_remove_bin_file(kernel_kobj, &bin_attr_bpf_testmod_file);
 	unregister_bpf_testmod_uprobe();
 }

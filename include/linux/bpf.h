@@ -1816,6 +1816,12 @@ enum bpf_func_context {
 	BPF_FUNC_CTX_SLEEPABLE,
 	/* Sleepable code has disabled preemption or interrupts: no RCU read lock. */
 	BPF_FUNC_CTX_NO_RCU_LOCK,
+	/*
+	 * Sleepable code holds a continuation that it took out of a queue of a computation
+	 * graph, or an invocation with a resource that must not wait: no RCU read lock, and
+	 * the function does not sleep.
+	 */
+	BPF_FUNC_CTX_NO_SLEEP,
 	BPF_FUNC_CTX_CNT,
 };
 
@@ -1964,13 +1970,19 @@ struct bpf_prog_aux {
 	enum bpf_prog_type saved_dst_prog_type;
 	enum bpf_attach_type saved_dst_attach_type;
 	/*
-	 * The program whose parked coroutine frames this one calls, and holds until it is freed
-	 * itself, see check_coro_callx()
+	 * The programs whose coroutine frames this one calls, and holds until it is freed itself,
+	 * see check_coro_callx() and bpf_coro_resumed_by(). Up to BPF_CORO_PROGS_MAX.
 	 */
-	struct bpf_prog *coro_prog;
+	struct bpf_prog **coro_progs;
+	u32 coro_prog_cnt;
 	/* how often the kernel was given a parked frame of the program to destroy */
 	atomic_long_t coro_drops;
-	/* it parks frames: they are destroyed before it is freed, see bpf_coro_prog_release() */
+	/* frames that the kernel still has to destroy for it, see bpf_coro_keep() */
+	atomic_long_t coro_doomed;
+	/*
+	 * It parks frames, or suspends invocations of a computation graph. The kernel destroys the
+	 * frames that are left before the program is freed, see bpf_coro_prog_release().
+	 */
 	bool coro_parks;
 	/* the size classes of the frames that it allocates, see bpf_coro_frame_size() */
 	u16 coro_classes;
@@ -1982,7 +1994,8 @@ struct bpf_prog_aux {
 	bool attach_btf_trace; /* true if attaching to BTF-enabled raw tp */
 	bool attach_tracing_prog; /* true if tracing another tracing program */
 	bool tramp_linked; /* true if it was ever linked to a trampoline */
-	bool sleepable_async_cb; /* has a bpf_wq or bpf_task_work callback */
+	/* has a bpf_wq or bpf_task_work callback, or a continuation that may sleep */
+	bool sleepable_async_cb;
 	bool func_proto_unreliable;
 	bool tail_call_reachable;
 	bool xdp_has_frags;
@@ -1992,6 +2005,14 @@ struct bpf_prog_aux {
 	bool changes_pkt_data;
 	bool has_prologue;
 	bool might_sleep;
+	bool might_disable_bh;
+	/* a run may leave on another CPU than it started on, see bpf_task_park() */
+	bool may_migrate;
+	/*
+	 * It is a program of a computation graph, see mark_compute_prog() in verifier.c: it
+	 * makes no tail call, and no program array takes it.
+	 */
+	bool compute_prog;
 	bool can_unwind;
 	/* frames of recursive subprogs can be on the stack when it is called */
 	bool in_recursion;
@@ -2101,6 +2122,8 @@ struct bpf_prog_aux {
 	struct bpf_stream *stream[2];
 	spinlock_t st_ops_assoc_lock; /* protects st_ops_assoc */
 	struct bpf_map __rcu *st_ops_assoc;
+	struct list_head kthreads; /* BPF kthreads of the prog, see kernel/bpf/kthread.c */
+	atomic_t kthread_seq; /* index of the prog's next BPF kthread, in its name */
 };
 
 struct bpf_prog {
@@ -3131,6 +3154,9 @@ struct bpf_prog * __must_check bpf_prog_inc_not_zero(struct bpf_prog *prog);
 void bpf_prog_put(struct bpf_prog *prog);
 
 void bpf_prog_free_id(struct bpf_prog *prog);
+void bpf_prog_free_kthreads(struct bpf_prog_aux *aux);
+bool bpf_is_kthread_kfunc(u32 kfunc_id);
+int bpf_task_wake_direct(struct task_struct *task);
 void bpf_map_free_id(struct bpf_map *map);
 
 struct btf_field *btf_record_find(const struct btf_record *rec,

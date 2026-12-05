@@ -2349,6 +2349,7 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		func[i]->aux->tail_call_reachable = env->subprog_info[i].tail_call_reachable;
 		func[i]->aux->changes_pkt_data = env->subprog_info[i].changes_pkt_data;
 		func[i]->aux->might_sleep = env->subprog_info[i].might_sleep;
+		func[i]->aux->might_disable_bh = env->subprog_info[i].might_disable_bh;
 		/* bpf_check_attach_target() asks whether it can unwind, not with which insn */
 		func[i]->aux->can_unwind = env->subprog_info[i].can_unwind ||
 					   env->subprog_info[i].can_cancel;
