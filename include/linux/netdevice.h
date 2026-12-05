@@ -383,6 +383,9 @@ struct napi_config {
 	unsigned int napi_id;
 };
 
+/* The size of the frame of a pending poll with its header, in u64. See net/core/napi_bpf.c. */
+#define BPF_NAPI_POLL_WORDS	10
+
 /*
  * Structure for NAPI scheduling similar to tasklet but with weighting
  */
@@ -410,6 +413,10 @@ struct napi_struct {
 	struct sk_buff		*skb;
 	struct gro_node		gro;
 	struct hrtimer		timer;
+#ifdef CONFIG_BPF_SYSCALL
+	/* When the NAPI was last scheduled for or polled by its BPF thread */
+	unsigned long		bpf_stamp;
+#endif
 	/* all fields past this point are write-protected by netdev_lock */
 	struct task_struct	*thread;
 	unsigned long		gro_flush_timeout;
@@ -424,6 +431,36 @@ struct napi_struct {
 	int			napi_rmap_idx;
 	int			index;
 	struct napi_config	*config;
+#ifdef CONFIG_BPF_SYSCALL
+	struct timer_list	bpf_timer;
+	/*
+	 * What net/core/napi_bpf.c keeps for each NAPI. The fields come last, so that no
+	 * field of the kernel moves.
+	 *
+	 * @bpf_poll_gen: A poll of this NAPI is pending in the queue "softirq" with a frame.
+	 * The value names the attachment of the frame, and 0 means no frame. The owner of
+	 * NAPI_STATE_SCHED writes it, and nobody else reads it.
+	 * @bpf_poll_frame: The frame of the pending poll, behind its header. It is written
+	 * where the NAPI is scheduled and read where the NAPI is polled.
+	 * @bpf_rx: An extension is the path of the packets that arrive at this NAPI.
+	 * @bpf_held: The node of this NAPI holds packets with suspended frames. The value
+	 * names the attachment of the frames, and 0 means none.
+	 * @bpf_thread_work: What the last poll did that a continuation ran on the thread of
+	 * this NAPI, for the next napi_bpf_poll() of that thread. See napi_bpf_leave_work().
+	 * It is here and not behind @bpf_thread: that call reads it for every poll of a
+	 * thread, also where no extension is attached.
+	 * @bpf_thread: The queue "thread" of this NAPI, where a poll waits with a frame for
+	 * the BPF kthread that the NAPI is bound to. The first bind of the NAPI allocates it,
+	 * and it is NULL in a NAPI that was never bound. See struct napi_bpf_thread in
+	 * net/core/dev.h.
+	 */
+	u32			bpf_poll_gen;
+	u32			bpf_rx;
+	u32			bpf_held;
+	u64			bpf_poll_frame[BPF_NAPI_POLL_WORDS];
+	atomic64_t		bpf_thread_work;
+	struct napi_bpf_thread	*bpf_thread;
+#endif
 };
 
 enum {
@@ -441,6 +478,9 @@ enum {
 	NAPI_STATE_THREADED_BUSY_POLL,	/* The threaded NAPI poller will busy poll */
 	NAPI_STATE_PERCPU,		/* NAPI handler is run per-CPU - incompatible with threaded mode */
 	NAPI_STATE_DISABLED,		/* NAPI is disabled */
+	NAPI_STATE_BPF,			/* The thread is a BPF kthread, see napi_bpf_bind_locked() */
+	NAPI_STATE_BPF_POLLING,		/* A caller of napi_bpf_poll*() is in the driver's poll */
+	NAPI_STATE_EXT,			/* An extension has the step where the NAPI is scheduled */
 };
 
 enum {
@@ -458,6 +498,41 @@ enum {
 	NAPIF_STATE_THREADED_BUSY_POLL	= BIT(NAPI_STATE_THREADED_BUSY_POLL),
 	NAPIF_STATE_PERCPU		= BIT(NAPI_STATE_PERCPU),
 	NAPIF_STATE_DISABLED		= BIT(NAPI_STATE_DISABLED),
+	NAPIF_STATE_BPF			= BIT(NAPI_STATE_BPF),
+	NAPIF_STATE_BPF_POLLING		= BIT(NAPI_STATE_BPF_POLLING),
+	NAPIF_STATE_EXT			= BIT(NAPI_STATE_EXT),
+};
+
+/* Why the kernel owes a NAPI a poll, see struct bpf_napi_ops in net/core/napi_bpf.c */
+enum bpf_napi_reason {
+	BPF_NAPI_SCHEDULE,	/* the NAPI was scheduled: an interrupt, a timer, a kick */
+	BPF_NAPI_REPOLL,	/* softirq or a thread polled it, and the poll used up its budget */
+};
+
+/* Flags of struct bpf_napi_ops */
+enum {
+	/* call the extension through its pointers, and resume with bpf_coro_run() */
+	BPF_NAPI_OPS_F_INDIRECT	= BIT(0),
+};
+
+/* The queues that bpf_napi_poll_at() names */
+enum bpf_napi_where {
+	BPF_NAPI_SOFTIRQ,	/* softirq on this CPU */
+	BPF_NAPI_THREAD,	/* the thread that the NAPI is bound to; softirq if there is none */
+};
+
+/* napi_bpf_poll() returns the work done, ORed with BPF_NAPI_POLL_MORE while
+ * the NAPI stays scheduled for its thread.
+ */
+enum {
+	BPF_NAPI_POLL_WORK_MASK		= 0xffff,
+	BPF_NAPI_POLL_MORE		= BIT(16),
+};
+
+/* Flags of napi_bpf_poll(). */
+enum {
+	/* Keep the NAPI scheduled and its interrupt masked after the poll */
+	BPF_NAPI_POLL_F_BUSY		= BIT(0),
 };
 
 enum gro_result {
