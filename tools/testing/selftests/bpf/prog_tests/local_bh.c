@@ -30,8 +30,6 @@ static struct local_bh_run *load_run(void)
 	log_buf[0] = 0;
 	bpf_program__set_log_buf(skel->progs.xdp_parks, log_buf, sizeof(log_buf));
 	bpf_program__set_log_level(skel->progs.xdp_parks, 2);
-	/* it is bound to the XDP program, which has to be there */
-	bpf_program__set_load_strategy(skel->progs.sys_resumes, BPF_PROG_LOAD_STRATEGY_MANUAL);
 	if (!ASSERT_OK(local_bh_run__load(skel), "local_bh_run__load")) {
 		local_bh_run__destroy(skel);
 		return NULL;
@@ -80,11 +78,8 @@ static void unwound_in_continuation(void)
 		return;
 	ASSERT_HAS_SUBSTR(log_buf, "has hidden slots for: bh", "log of the program that parks");
 	ASSERT_HAS_SUBSTR(log_buf, "rcu=0 preempt=0 bh=1", "log of the program that parks");
+	/* bound to the XDP program, which its source names */
 	prog = skel->progs.sys_resumes;
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fd(prog, bpf_program__fd(skel->progs.xdp_parks)),
-		       "set_coro_prog_fd") ||
-	    !ASSERT_OK(bpf_program__load(prog), "load the bound program"))
-		goto out;
 	before = run(skel->progs.task_sections);
 	for (i = 0; i < 4; i++) {
 		skel->bss->faults = i & 1;
