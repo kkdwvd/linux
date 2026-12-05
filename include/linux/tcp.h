@@ -261,6 +261,15 @@ struct tcp_sock {
 	struct rb_root	out_of_order_queue;
 	__cacheline_group_end(tcp_sock_read_rx);
 
+#ifdef CONFIG_BPF_SYSCALL
+	/*
+	 * What the socket lends the path "tcp_tx", see net/ipv4/tcp_bpf_tx_ext.c. The pointer
+	 * is in front of a group that starts a cache line, so no other field changes its place
+	 * in its cache line. A push reads this cache line already, for rtt_min.
+	 */
+	struct tcp_bpf_tx_ext *bpf_tx_ext;
+#endif
+
 	/* TX read-write hotpath cache lines */
 	__cacheline_group_begin(tcp_sock_write_tx) ____cacheline_aligned;
 	u32	delivered;	/* Total data packets delivered incl. rexmits */
@@ -683,5 +692,13 @@ static inline bool dst_tcp_usec_ts(const struct dst_entry *dst)
 {
 	return dst_feature(dst, RTAX_FEATURE_TCP_USEC_TS);
 }
+
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_BPF_JIT)
+void tcp_bpf_tx_ext_free(struct sock *sk);
+#else
+static inline void tcp_bpf_tx_ext_free(struct sock *sk)
+{
+}
+#endif
 
 #endif	/* _LINUX_TCP_H */
