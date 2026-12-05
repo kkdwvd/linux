@@ -37,6 +37,7 @@
 #include <linux/xarray.h>
 #include <linux/list_lru.h>
 #include <linux/zsmalloc.h>
+#include <linux/error-injection.h>
 
 #include "swap.h"
 #include "internal.h"
@@ -477,7 +478,7 @@ static struct zswap_pool *__zswap_pool_current(void)
 	return pool;
 }
 
-static struct zswap_pool *zswap_pool_current_get(void)
+static __always_inline struct zswap_pool *zswap_pool_current_get(void)
 {
 	struct zswap_pool *pool;
 
@@ -544,7 +545,7 @@ unsigned long zswap_total_pages(void)
 	return total;
 }
 
-static bool zswap_check_limits(void)
+static __always_inline bool zswap_check_limits(void)
 {
 	unsigned long cur_pages = zswap_total_pages();
 	unsigned long max_pages = zswap_max_pages();
@@ -853,7 +854,7 @@ fail:
 	return ret;
 }
 
-static bool zswap_compress(struct folio *folio, long index,
+static __always_inline bool zswap_compress(struct folio *folio, long index,
 			   struct zswap_entry *entry, struct zswap_pool *pool)
 {
 	struct crypto_acomp_ctx *acomp_ctx;
@@ -1437,7 +1438,7 @@ resched:
 * main API
 **********************************/
 
-static bool zswap_store_page(struct folio *folio, long index,
+static __always_inline bool zswap_store_page(struct folio *folio, long index,
 			     struct obj_cgroup *objcg,
 			     struct zswap_pool *pool)
 {
@@ -1595,6 +1596,128 @@ check_old:
 
 	return ret;
 }
+
+/*
+ * A store of a folio in pieces, for an extension of reclaim that has the pages of a large
+ * folio compressed by several tasks at once (mm/bpf_reclaim.c): zswap_store() in three
+ * parts, written out beside it so that zswap_store() stays as it is. zswap_store_begin() is
+ * its prologue, zswap_store_pages() its loop over a range of the folio's pages, which any
+ * task with PF_MEMALLOC may run while the folio's owner holds its lock, and
+ * zswap_store_end() its epilogue: the store is all or nothing, as zswap_store()'s, and if a
+ * range failed, what the others stored is invalidated as zswap_store() does it.
+ */
+
+/**
+ * zswap_store_end() - end a store of a folio in pieces
+ * @folio: the folio, locked by its owner
+ * @st: what zswap_store_begin() set up
+ * @ok: whether every range was stored
+ *
+ * Return: @ok.
+ */
+bool zswap_store_end(struct folio *folio, struct zswap_store_state *st, bool ok)
+{
+	long nr_pages = folio_nr_pages(folio);
+	swp_entry_t swp = folio->swap;
+
+	if (ok) {
+		if (st->objcg)
+			count_objcg_events(st->objcg, ZSWPOUT, nr_pages);
+		count_vm_events(ZSWPOUT, nr_pages);
+	}
+	if (st->pool)
+		zswap_pool_put(st->pool);
+	obj_cgroup_put(st->objcg);
+	if (!ok && zswap_pool_reached_full)
+		queue_work(shrink_wq, &zswap_shrink_work);
+	/* as zswap_store(): no stale entry may stay where the swap file would be read */
+	if (!ok)
+		zswap_invalidate(swp_type(swp), swp_offset(swp), nr_pages);
+	return ok;
+}
+
+/**
+ * zswap_store_begin() - begin a store of a folio in pieces
+ * @folio: the folio, locked and in the swap cache
+ * @st: set up for zswap_store_pages() and zswap_store_end()
+ *
+ * Return: true to store the pages; false if the folio is not stored at all, as
+ * zswap_store() returns it, with what zswap_store_end() does done.
+ */
+bool zswap_store_begin(struct folio *folio, struct zswap_store_state *st)
+{
+	struct obj_cgroup *objcg;
+	struct mem_cgroup *memcg;
+
+	VM_WARN_ON_ONCE(!folio_test_locked(folio));
+	VM_WARN_ON_ONCE(!folio_test_swapcache(folio));
+
+	st->objcg = NULL;
+	st->pool = NULL;
+	if (!zswap_enabled)
+		goto fail;
+
+	/*
+	 * A local, as in zswap_store(): without CONFIG_MEMCG the compiler has to see
+	 * that it is NULL, for memcg_list_lru_alloc() is not there to link against.
+	 */
+	objcg = get_obj_cgroup_from_folio(folio);
+	st->objcg = objcg;
+	if (objcg && !obj_cgroup_may_zswap(objcg)) {
+		memcg = get_mem_cgroup_from_objcg(objcg);
+		if (shrink_memcg(memcg)) {
+			mem_cgroup_put(memcg);
+			goto fail;
+		}
+		mem_cgroup_put(memcg);
+	}
+
+	if (zswap_check_limits())
+		goto fail;
+
+	st->pool = zswap_pool_current_get();
+	if (!st->pool)
+		goto fail;
+
+	if (objcg) {
+		memcg = get_mem_cgroup_from_objcg(objcg);
+		if (memcg_list_lru_alloc(memcg, &zswap_list_lru, GFP_KERNEL)) {
+			mem_cgroup_put(memcg);
+			goto fail;
+		}
+		mem_cgroup_put(memcg);
+	}
+	return true;
+fail:
+	zswap_store_end(folio, st, false);
+	return false;
+}
+
+/**
+ * zswap_store_pages() - store a range of the pages of a folio
+ * @folio: the folio, locked by its owner, which need not be the caller
+ * @first: the first page of the range
+ * @nr: its pages
+ * @st: what zswap_store_begin() set up
+ *
+ * Stores of other ranges of the folio may run at the same time: each page has an entry of
+ * its own. The caller has PF_MEMALLOC set.
+ *
+ * Return: whether every page of the range was stored. A range that failed leaves what it
+ * stored for zswap_store_end() to invalidate.
+ */
+noinline bool zswap_store_pages(struct folio *folio, long first, long nr,
+				struct zswap_store_state *st)
+{
+	long index;
+
+	for (index = first; index < first + nr; index++)
+		if (!zswap_store_page(folio, index, st->objcg, st->pool))
+			return false;
+	return true;
+}
+/* tests make a range fail */
+ALLOW_ERROR_INJECTION(zswap_store_pages, NULL);
 
 /**
  * zswap_is_present() - is any slot in [entry, entry + nr) in zswap?

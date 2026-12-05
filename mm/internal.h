@@ -1233,6 +1233,28 @@ unsigned long reclaim_pages(struct list_head *folio_list);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					    struct list_head *folio_list);
 
+struct swap_io_ctx;
+
+/* What reclaim_folio_write() left to do with a folio. */
+enum folio_write {
+	/* Not written, and locked. Keep it. */
+	FOLIO_WRITE_KEEP,
+	/* Not written, and locked. Activate it. */
+	FOLIO_WRITE_ACTIVATE,
+	/* Written, and unlocked: under writeback, or dirty again. Keep it. */
+	FOLIO_WRITE_PENDING,
+	/* Written at once and locked again, but dirty or under writeback. Keep it. */
+	FOLIO_WRITE_REDIRTIED,
+	/* Clean, and locked. Try to free it. */
+	FOLIO_WRITE_CLEAN,
+};
+
+enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list);
+bool reclaim_folio_write_begin(struct folio *folio, enum folio_write *written);
+enum folio_write reclaim_folio_write_end(struct swap_io_ctx *ctx,
+		struct folio *folio, bool stored);
+
 enum ttu_flags;
 struct tlbflush_unmap_batch;
 
@@ -1246,6 +1268,7 @@ extern struct workqueue_struct *mm_percpu_wq;
 #ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
 void try_to_unmap_flush(void);
 void try_to_unmap_flush_dirty(void);
+bool try_to_unmap_flush_pending(void);
 void flush_tlb_batched_pending(struct mm_struct *mm);
 #else
 static inline void try_to_unmap_flush(void)
@@ -1253,6 +1276,10 @@ static inline void try_to_unmap_flush(void)
 }
 static inline void try_to_unmap_flush_dirty(void)
 {
+}
+static inline bool try_to_unmap_flush_pending(void)
+{
+	return false;
 }
 static inline void flush_tlb_batched_pending(struct mm_struct *mm)
 {
