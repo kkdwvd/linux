@@ -128,6 +128,12 @@ static const struct bpf_compute_entry napi_entries[] = {
 	BPF_COMPUTE_ENTRY("bpf_napi_ops", "schedule", NAPI_OWED, 0),
 };
 
+/*
+ * On while a program of the path is loaded. net/core/dev.c tests it where a thread polls its
+ * NAPI, see napi_ext_loaded().
+ */
+DEFINE_BPF_COMPUTE_KEY(napi);
+
 static struct bpf_computation_graph napi_graph = {
 	.name = "napi",
 	.obj = "napi_struct",
@@ -139,6 +145,7 @@ static struct bpf_computation_graph napi_graph = {
 	BPF_COMPUTE_QUEUES(napi_queues),
 	BPF_COMPUTE_EDGES(napi_edges),
 	BPF_COMPUTE_ENTRIES(napi_entries),
+	BPF_COMPUTE_KEY(napi),
 };
 
 /*

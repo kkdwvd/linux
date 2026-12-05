@@ -7916,7 +7916,8 @@ static bool napi_bpf_take_work(struct napi_struct *napi, int *ret)
 				     NAPIF_STATE_SCHED_THREADED;
 	u64 val;
 
-	if (READ_ONCE(napi->thread) != current)
+	/* A turn is the work of a program of the path "napi", see napi_ext_loaded(). */
+	if (!napi_ext_loaded() || READ_ONCE(napi->thread) != current)
 		return false;
 	val = atomic64_read(&napi->bpf_thread_work);
 	if (!val || val >> 32 != (u32)task_pid_nr(current) ||
