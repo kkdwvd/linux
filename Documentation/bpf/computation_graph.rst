@@ -724,6 +724,17 @@ The rules for the code of a queue are:
 - To resume a frame, the kernel reads ``bpf_coro_frame_prog()``, calls
   ``bpf_coro_run()``, and puts the program. It does so outside any program,
   in the context that the graph states for the queue.
+- A queue whose continuations suspend into it again can keep the reference
+  across the runs. Before it puts the program of a run, it calls
+  ``bpf_coro_keep_held()`` on the frame that the run suspended, with the
+  program that it holds. If that returns true, the frame is a frame of that
+  program and has the reference now: the queue takes nothing and puts
+  nothing. If it returns false, the frame is not of that program. The queue
+  calls ``bpf_coro_keep()`` for it and still puts the program of the run.
+  The queue gives the reference of a run to one frame at most. It decides
+  by the answer for the frame that is suspended, never by an address that
+  it remembers: a run can free its frame and suspend a new one at the same
+  address.
 - A queue whose continuations are code of a syscall program is served with
   IRQs on and outside hardirq context, whatever context it states. Such code
   can call ``bpf_local_bh_disable()``, and the verifier does not see the IRQ

@@ -24,42 +24,6 @@
 #include <net/xdp.h>
 
 /*
- * In front of every frame. The program gets the address behind it: the verifier bounds the
- * accesses through a PTR_TO_CORO_FRAME by the frame, and passes only the start of the frame
- * to a __coro_frame argument. The header is BPF_CORO_FRAME_HDR bytes on every architecture,
- * which is what a host that lends memory counts in front of the frame: its fields take 8
- * bytes also where a pointer has 4, see __bpf_md_ptr(). And kmalloc aligns the allocation to
- * ARCH_KMALLOC_MINALIGN, 8 bytes at least on the architectures whose JITs call kfuncs: the
- * frame has the 8-byte alignment that the accesses of the program need.
- */
-struct bpf_coro_frame_hdr {
-	/*
-	 * Where the frame goes when it is freed, see "The frame cache" below. It is the cache
-	 * of the program that allocated the frame, which is there for as long as the frame is.
-	 */
-	__bpf_md_ptr(struct bpf_coro_frame_cache __percpu *, cache);
-	/*
-	 * A parked frame that the kernel is to destroy, see bpf_coro_drop(). Or a free one
-	 * beside the cache, see bpf_coro_frame_free_slow().
-	 */
-	__bpf_md_ptr(struct llist_node, drop);
-	/* its size class there. 0: none, the memory is that of a host, see "Hosts" below */
-	u8 class;
-	/*
-	 * The kernel destroys the frame soon, and its program has no reference left. See
-	 * bpf_coro_keep(), which writes the field whenever the kernel takes the frame.
-	 */
-	u8 doomed;
-} __aligned(8);
-
-static_assert(sizeof(struct bpf_coro_frame_hdr) == BPF_CORO_FRAME_HDR);
-
-static struct bpf_coro_frame_hdr *bpf_coro_frame_hdr(void *frame)
-{
-	return frame - sizeof(struct bpf_coro_frame_hdr);
-}
-
-/*
  * The lifetime of a frame.
  *
  * A frame takes no reference on its program: its allocation and its free write nothing that
@@ -75,7 +39,9 @@ static struct bpf_coro_frame_hdr *bpf_coro_frame_hdr(void *frame)
  * - The kernel, which destroys the parked frames that a program drops or leaves behind: the
  *   program is not freed before that is done, see bpf_coro_prog_release().
  * - A queue of a computation graph, which keeps the frame with bpf_coro_keep(). The program is
- *   held, or it is not freed before the kernel has destroyed the frame.
+ *   held, or it is not freed before the kernel has destroyed the frame. A frame that a run
+ *   suspends can take over the reference that its queue holds for the run, see
+ *   bpf_coro_keep_held().
  */
 /*
  * The frame cache.
@@ -1535,6 +1501,12 @@ static void bpf_coro_drop(void *frame, struct bpf_coro_drops *drops)
  *   queue the frame. It hands the frame to the code that takes invocations back.
  * - To resume a frame, the kernel reads bpf_coro_frame_prog(), calls bpf_coro_run(), and
  *   puts the program.
+ * - A queue whose continuations suspend into it again can keep the reference across the
+ *   runs. Before it puts the program of a run, it calls bpf_coro_keep_held() on the frame
+ *   that the run suspended. If that returns true, the frame is a frame of the program and
+ *   has the reference that the queue held for the run: the queue takes nothing and puts
+ *   nothing. If it returns false, the queue calls bpf_coro_keep() for the frame and still
+ *   puts the program of the run.
  * - To take an invocation back, the kernel calls bpf_coro_destroy(). It runs outside any
  *   program, in the context that the graph gives the queue, like bpf_coro_run(). A kfunc
  *   runs inside a program, so it cannot destroy a frame itself. It puts the frame on a
