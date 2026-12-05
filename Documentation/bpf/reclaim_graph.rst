@@ -233,22 +233,26 @@ memcg. The keeper keeps it, with one instance for each key from 0 to
   once, and the key declines until a worker asks it again.
 - Drop: hand back. A request comes back after its lease, after the end of its
   server, when the extension goes away, and when a worker drops its handle.
-  The kernel frees it, and its own enforcement of ``memory.high`` holds for
-  the memcg again: it queues the work of the memcg that reclaims for
+  The request ends, and the kernel's own enforcement of ``memory.high`` holds
+  for the memcg again: it queues the work of the memcg that reclaims for
   ``memory.high`` where a charge cannot. That is the kernel's own
   asynchronous path. It reclaims one charge batch for a memcg that is over
   ``memory.high``, and nothing otherwise. While the key declines, ``scan()``
   cannot give a request to it. A request that ``scan()`` ends without a scan
   is handed back in the task, which reclaims in line as it does without a
   policy.
-- For a handle that a worker drops, the kernel runs the destroy function of
-  the frame first, in a kernel thread, with the request at "requested". The
-  destroy function ends the request.
+- Every request that a program suspended runs code of the program once more:
+  its continuation, or its destroy function, as a folio does. For a request
+  that comes back, the kernel runs the destroy function of the frame, in a
+  kernel thread, with the request at "requested". The destroy function ends
+  the request, and it does not sleep. The code of the frame is there: a
+  worker that drops a handle holds the program, and the keeper holds the
+  program of a frame that waits until the request is back.
 - The poster has no call that reads what is pending. Its own code runs for
-  every request that it posted and that a program handled: the continuation,
-  the destroy function, or the code behind a decline. A request that the
-  keeper took back while it waited is counted by
-  ``BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK``, and by
+  every request that it posted: the continuation, the destroy function, or
+  the code behind a decline. A request that came back is counted by
+  ``BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK`` and by
+  ``BPF_RECLAIM_STAT_REQUESTS_DESTROYED``, and by
   ``BPF_RECLAIM_STAT_REQUESTS_EXPIRED`` if its lease ran out or its server
   ended: the two cases in which the key declines afterwards. The tracepoint
   ``bpf_coro_queue_back`` of the keeper says which of the two it was.
@@ -463,11 +467,6 @@ Limits
   give a key a smaller size: the keeper reads the capacity of a queue from
   its graph. An extension that wants its scans to write sooner declines in
   its own code.
-- No destroy function runs for a request that the keeper takes back while it
-  waits: after its lease, after the end of its server, and when the extension
-  goes away. The keeper holds the program of such a frame while it waits and
-  lets go of it before it hands the request back, so the code of the frame
-  may be gone. The frame is in the request and holds nothing else.
 - The work that reclaims for ``memory.high`` after a hand-back reclaims one
   charge batch. The tasks that charge next reclaim the rest in line, because
   the key is stalled.
