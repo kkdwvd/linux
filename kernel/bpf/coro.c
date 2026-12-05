@@ -692,6 +692,11 @@ bool bpf_coro_host_bare(u32 kfunc)
  * shared stack and gives back to it, half of them at a time, under a lock. So up to that many
  * slots of each CPU may be in its cache while another CPU finds none: the subsystem sizes the
  * reserve for what is in use at once and the caches.
+ *
+ * The slots of a new reserve are zeroed. The reserve writes nothing into a slot after that, so
+ * a slot that comes back has what its user left in it, and the next user finds that. A
+ * subsystem that wants a field of a slot to be zero when it takes the slot clears the field
+ * before it gives the slot back.
  */
 #define BPF_CORO_RESERVE_CACHE	16
 
@@ -734,6 +739,9 @@ void bpf_coro_reserve_free(struct bpf_coro_reserve *r)
  *
  * Process context: the calling task pays for the memory, which is charged to its memory
  * cgroup. Returns the reserve, or NULL.
+ *
+ * Every slot is zeroed, so bpf_coro_reserve_take() gives a slot for the first time with
+ * every byte zero. The caller need not take each slot once to set it up.
  */
 struct bpf_coro_reserve *bpf_coro_reserve_new(u32 nr, u32 size)
 {
@@ -748,7 +756,7 @@ struct bpf_coro_reserve *bpf_coro_reserve_new(u32 nr, u32 size)
 	raw_spin_lock_init(&r->lock);
 	r->cache = alloc_percpu_gfp(struct bpf_coro_reserve_cache, GFP_KERNEL_ACCOUNT);
 	r->free = kvmalloc_array(nr, sizeof(*r->free), GFP_KERNEL_ACCOUNT);
-	r->mem = kvmalloc_array(nr, size, GFP_KERNEL_ACCOUNT);
+	r->mem = kvcalloc(nr, size, GFP_KERNEL_ACCOUNT);
 	if (!r->cache || !r->free || !r->mem) {
 		bpf_coro_reserve_free(r);
 		return NULL;
@@ -780,6 +788,8 @@ bool bpf_coro_reserve_owns(const struct bpf_coro_reserve *r, const void *p)
  * @r: the reserve
  *
  * Any context. Never allocates. Returns the slot, or NULL where the reserve has none free.
+ * The slot is zeroed if nothing has used it since bpf_coro_reserve_new(). Else it has what its
+ * last user left in it.
  */
 void *bpf_coro_reserve_take(struct bpf_coro_reserve *r)
 {
@@ -809,7 +819,8 @@ void *bpf_coro_reserve_take(struct bpf_coro_reserve *r)
  * @r: the reserve
  * @slot: the slot, one that bpf_coro_reserve_take() gave
  *
- * Any context.
+ * Any context. The call writes nothing into @slot: the caller clears what the next user of
+ * the slot must find zero.
  */
 void bpf_coro_reserve_put(struct bpf_coro_reserve *r, void *slot)
 {
