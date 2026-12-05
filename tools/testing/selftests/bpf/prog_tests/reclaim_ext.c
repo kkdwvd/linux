@@ -1764,6 +1764,73 @@ out:
 	child_stop(&c);
 }
 
+/*
+ * A request waits for 100 ms at most. No worker comes: the keeper takes the request back,
+ * and the key takes no request until a worker asks it again. No code of the program runs
+ * for a request that waited. Then a worker asks, and the next request is served.
+ */
+static void test_request_lease(void)
+{
+	struct scan_args args = { .nr_pages = 1000, .swappiness = -1 };
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	__u64 t0, waited;
+	struct child c;
+	int i;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_reset(SCAN_QUEUE, 13);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_scan);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	t0 = now_ns();
+	if (!post(13, 1000))
+		goto out;
+	for (i = 0; i < 10000; i++) {
+		st = ext_stats();
+		if (st->requests_expired)
+			break;
+		usleep(1000);
+	}
+	waited = now_ns() - t0;
+	ASSERT_EQ(st->requests_expired, 1, "expired");
+	ASSERT_EQ(st->requests_handed_back, 1, "handed back");
+	ASSERT_GE(waited, 100 * 1000 * 1000ULL, "not before 100 ms");
+	ASSERT_EQ(st->requests_destroyed, 0, "no destroy function for one that waited");
+	ASSERT_EQ(skel->bss->scan_destroyed, 0, "none in the program");
+	/* The key is stalled: it declines, and the program has the request. */
+	skel->bss->scan_key = 13;
+	ASSERT_EQ(run_prog(skel->progs.scan_post, &args, sizeof(args)), 4, "declined while stalled");
+	ASSERT_EQ(skel->bss->scan_folded, 0, "not folded");
+	/* Another key is not. */
+	if (!post(14, 500))
+		goto out;
+	/* A worker asks the key, which ends the stall, and serves the other key. */
+	skel->bss->scan_key = 13;
+	if (!scan_worker_start(WORK_RUN))
+		goto out;
+	usleep(20000);
+	skel->bss->scan_key = 14;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 1), "key 14");
+	scan_worker_stop();
+	if (!post(13, 700) || !scan_worker_start(WORK_RUN))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->scan_ran, 2), "key 13 again");
+	scan_worker_stop();
+	ASSERT_EQ(skel->bss->scan_asked, 500 + 700, "pages of the requests that were served");
+	st = ext_stats();
+	ASSERT_EQ(st->requests_expired, 1, "one expired");
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
 #define HIGH (24 * MB)
 
 static long long cg_read(const char *file)
@@ -1956,6 +2023,34 @@ static void test_scan_inline(void)
 	ASSERT_GT(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "folios of the scans of requests");
 	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "no reclaim of the kernel's own");
 	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is at its limit");
+}
+
+/*
+ * scan() gives the requests of the kernel to a key that no worker serves. The first one
+ * waits for 100 ms and takes the pages of the next ones. Then the keeper hands it back and
+ * the kernel's own work reclaims for the cgroup. The key is stalled from then on, so the
+ * queue declines, scan() ends the request, and the task reclaims in line as it does without
+ * a policy: the cgroup is back at its limit.
+ */
+static void test_high_lease(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_QUEUE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_lease", &r);
+	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
+	ASSERT_GT(skel->bss->scan_queued, 0, "a request waited");
+	ASSERT_GT(r.st.requests_expired, 0, "expired");
+	ASSERT_GT(skel->bss->scan_declined, 0, "declined while stalled");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "the kernel reclaimed");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "no scan of a request");
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no worker");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is back at its limit");
 }
 
 /*
@@ -2872,6 +2967,10 @@ void serial_test_reclaim_ext(void)
 		test_gather_plain();
 	if (test__start_subtest("scan_exact"))
 		test_scan_exact();
+	if (test__start_subtest("request_lease"))
+		test_request_lease();
+	if (test__start_subtest("high_lease"))
+		test_high_lease();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
