@@ -69,6 +69,10 @@
  * 10. The capability. A graph that states a capability names one that the kernel has. The
  *     verifier asks it of whoever loads a program that takes part in the path, and it keeps
  *     the capabilities of a program as one bit each.
+ *
+ * 11. Kfuncs that take no invocation. A graph can list kfuncs of its path that are no edges,
+ *     and a program that calls one takes part in the path. Each is listed once, and none is
+ *     an edge: an edge says what its kfunc does to an invocation, and the list says nothing.
  */
 #ifdef __KERNEL__
 #include <linux/bpf_computation_graph.h>
@@ -138,7 +142,7 @@ static void compute_check_tables(struct compute_check *c)
 			    BPF_COMPUTE_MAX_NODES);
 	if (g->nr_res > BPF_COMPUTE_MAX_RES || g->nr_queues > BPF_COMPUTE_MAX_QUEUES ||
 	    g->nr_edges > BPF_COMPUTE_MAX_EDGES || g->nr_entries > BPF_COMPUTE_MAX_ENTRIES ||
-	    g->nr_spawns > BPF_COMPUTE_MAX_SPAWNS)
+	    g->nr_spawns > BPF_COMPUTE_MAX_SPAWNS || g->nr_kfuncs > BPF_COMPUTE_MAX_KFUNCS)
 		compute_bad(c, "a table of the graph is too long");
 	if (c->nerr)
 		return;
@@ -182,6 +186,21 @@ static void compute_check_tables(struct compute_check *c)
 	if (g->capability > CAP_LAST_CAP)
 		compute_bad(c, "the graph states capability %u, and the last one is %u",
 			    g->capability, CAP_LAST_CAP);
+	/* Rule 11 */
+	for (i = 0; i < g->nr_kfuncs; i++) {
+		if (!g->kfuncs[i]) {
+			compute_bad(c, "listed kfunc %u has no name", i);
+			continue;
+		}
+		for (j = 0; j < i; j++)
+			if (g->kfuncs[j] && !strcmp(g->kfuncs[i], g->kfuncs[j]))
+				compute_bad(c, "kfunc %s is listed twice", g->kfuncs[i]);
+		for (j = 0; j < g->nr_edges; j++)
+			if (g->edges[j].kfunc && !strcmp(g->kfuncs[i], g->edges[j].kfunc))
+				break;
+		if (j < g->nr_edges)
+			compute_bad(c, "kfunc %s is listed, and it is an edge", g->kfuncs[i]);
+	}
 }
 
 static void compute_check_queues(struct compute_check *c)

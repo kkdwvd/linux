@@ -18920,9 +18920,10 @@ static int check_compute_caps(struct bpf_verifier_env *env, u64 caps, u32 *missi
  * and does not stand for it, as for the kfuncs of BPF kthreads, see check_kfunc_call().
  *
  * A program takes part in a path if it does what @why says: it is an entry or a server of the
- * path, or it calls a kfunc that is an edge of it. A program that is bound to such a program
- * calls its frames, and an extension is code of the program that it extends. Both need what
- * that program needed, see compute_enter() and bpf_check_attach_target().
+ * path, or it calls a kfunc that is an edge of it or that the graph lists in @kfuncs. A
+ * program that is bound to such a program calls its frames, and an extension is code of the
+ * program that it extends. Both need what that program needed, see compute_enter() and
+ * bpf_check_attach_target().
  *
  * The check is made here, when the program is loaded, and the path has none of its own. At
  * run time the caller of a kfunc may be a thread of the kernel.
@@ -20054,6 +20055,7 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	struct compute_call cc;
 	struct btf *desc_btf;
 	bool declines;
+	u8 compute_path;
 	int id;
 
 	if (!insn->imm) {
@@ -20443,9 +20445,11 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (err)
 		return err;
 	declines = compute_call_declines(&cc);
-	if (cc.g) {
+	/* A kfunc that its path lists is no edge, and its caller takes part in the path too. */
+	compute_path = cc.g ? cc.path : bpf_compute_of_listed_kfunc(meta.btf, meta.func_id);
+	if (compute_path) {
 		mark_compute_prog(env, "calls a kfunc of a path");
-		err = check_compute_capability(env, cc.path, "calls a kfunc of");
+		err = check_compute_capability(env, compute_path, "calls a kfunc of");
 		if (err)
 			return err;
 	}

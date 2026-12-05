@@ -63,6 +63,7 @@ struct bpf_computation_graph_info;
 #define BPF_COMPUTE_MAX_EDGES	96
 #define BPF_COMPUTE_MAX_ENTRIES	8
 #define BPF_COMPUTE_MAX_SPAWNS	4
+#define BPF_COMPUTE_MAX_KFUNCS	16
 /* The verifier stores the path of a reference in one byte, so the number of paths is small. */
 #define BPF_COMPUTE_MAX_PATHS	32
 
@@ -444,11 +445,17 @@ struct bpf_compute_spawn {
  *	the program needs: CAP_CHOWN, which is 0, is no capability of a path.
  *
  *	A program takes part in the path if it is an entry or a server of the path, or calls
- *	a kfunc that is an edge of it. So does a program that is bound to such a program, and
- *	an extension of one. The verifier refuses the load of each without the capability,
- *	so the path has no check of its own: no filter on its kfuncs, and no capable() where
- *	its struct_ops is registered.
+ *	a kfunc that is an edge of it or that @kfuncs lists. So does a program that is bound
+ *	to such a program, and an extension of one. The verifier refuses the load of each
+ *	without the capability, so the path has no check of its own: no filter on its kfuncs,
+ *	and no capable() where its struct_ops is registered.
  * @info: data derived at registration, see kernel/bpf/computation_graph.c
+ * @kfuncs: the names of the kfuncs of the path that take no invocation from a program and
+ *	give it none, so that they are no edges: the turn of an executor, say, in which the
+ *	kernel serves a queue. A program that calls one takes part in the path, like a
+ *	program that calls an edge. The graph says nothing else about such a kfunc: a program
+ *	calls it at any node, and the kfunc states what it needs of its caller with its
+ *	flags, like a kfunc of no path.
  */
 struct bpf_computation_graph {
 	const char *name;
@@ -468,7 +475,9 @@ struct bpf_computation_graph {
 	u8 nr_entries;
 	u8 nr_spawns;
 	u8 capability;
+	u8 nr_kfuncs;
 	struct bpf_computation_graph_info *info;
+	const char * const *kfuncs;
 };
 
 /*
@@ -629,6 +638,7 @@ struct bpf_computation_graph {
 #define BPF_COMPUTE_EDGES(_array)	__BPF_COMPUTE_TABLE(edges, _array, BPF_COMPUTE_MAX_EDGES)
 #define BPF_COMPUTE_ENTRIES(_array)	__BPF_COMPUTE_TABLE(entries, _array, BPF_COMPUTE_MAX_ENTRIES)
 #define BPF_COMPUTE_SPAWNS(_array)	__BPF_COMPUTE_TABLE(spawns, _array, BPF_COMPUTE_MAX_SPAWNS)
+#define BPF_COMPUTE_KFUNCS(_array)	__BPF_COMPUTE_TABLE(kfuncs, _array, BPF_COMPUTE_MAX_KFUNCS)
 
 /**
  * struct bpf_compute_derived - data derived from a graph
@@ -739,8 +749,10 @@ static inline void bpf_computation_graph_unregister(struct bpf_computation_graph
  */
 const struct bpf_computation_graph *bpf_compute_path(u8 path);
 const struct bpf_compute_derived *bpf_compute_derived(u8 path);
-/* Return the path that @kfunc belongs to and set *@kind to the kind of its edges. 0 if none. */
+/* Return the path that has @kfunc as an edge and set *@kind to the kind of its edges. 0 if none. */
 u8 bpf_compute_of_kfunc(const struct btf *btf, u32 kfunc, u8 *kind);
+/* Return the path that lists @kfunc as one that takes no invocation, see @kfuncs. 0 if none. */
+u8 bpf_compute_of_listed_kfunc(const struct btf *btf, u32 kfunc);
 /* Return the edge of @kfunc from @node, or NULL if the kfunc has no edge from there. */
 const struct bpf_compute_edge *bpf_compute_step(u8 path, const struct btf *btf, u32 kfunc,
 						u8 node);
