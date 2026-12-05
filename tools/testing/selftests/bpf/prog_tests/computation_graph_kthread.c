@@ -203,7 +203,6 @@ static void test_release(struct computation_graph_kthread *skel)
 void serial_test_computation_graph_kthread(void)
 {
 	struct computation_graph_kthread *skel;
-	struct bpf_program *exec;
 	struct bpf_link *link = NULL;
 
 	skel = computation_graph_kthread__open();
@@ -211,17 +210,9 @@ void serial_test_computation_graph_kthread(void)
 		return;
 	/*
 	 * The body of a thread calls the frames of start(), so the program that creates the
-	 * threads is bound to start(), and loaded after it.
+	 * threads names start() in its source: libbpf loads start() first and binds.
 	 */
-	exec = skel->progs.start_executor;
-	if (!ASSERT_OK(bpf_program__set_load_strategy(exec, BPF_PROG_LOAD_STRATEGY_MANUAL),
-		       "set_load_strategy"))
-		goto out;
 	if (!ASSERT_OK(computation_graph_kthread__load(skel), "load"))
-		goto out;
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fd(exec, bpf_program__fd(skel->progs.job_start)),
-		       "set_coro_prog_fd") ||
-	    !ASSERT_OK(bpf_program__load(exec), "load start_executor"))
 		goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.job_ops);
 	if (!ASSERT_OK_PTR(link, "attach"))
