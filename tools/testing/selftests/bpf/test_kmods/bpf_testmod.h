@@ -303,6 +303,7 @@ struct bpf_testmod_item {
 #define BPF_TESTMOD_ITEM_CLOSE		BPF_TESTMOD_ITEM_CAUSE(1)
 #define BPF_TESTMOD_ITEM_DROP		BPF_TESTMOD_ITEM_CAUSE(2)
 #define BPF_TESTMOD_ITEM_REFUSED	BPF_TESTMOD_ITEM_CAUSE(3)
+#define BPF_TESTMOD_ITEM_SERVER		BPF_TESTMOD_ITEM_CAUSE(4)
 /* One for each request that became part of this item while it waited in a batch. */
 #define BPF_TESTMOD_ITEM_FOLD		0x100000
 
