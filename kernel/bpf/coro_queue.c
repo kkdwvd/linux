@@ -431,12 +431,20 @@ void bpf_coro_instance_close(struct bpf_coro_instance *inst)
 	handed = inst->handed;
 	inst->handed = false;
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
-	/* The kfuncs that gave up the counts may still run. */
-	if (handed)
+	if (handed) {
+		/* The kfuncs that gave up the counts may still run. */
 		bpf_coro_queue_synchronize(q);
-	/* So may the end of a thread, which found the instance on the list of coro_served. */
-	else if (listed)
+		/*
+		 * Such a kfunc queues the work when it has put its link on @back and dropped the
+		 * lock. If a work that ran already gave the link back in between, the close came
+		 * here with the kfunc still to queue the work. That work finds nothing, and it is
+		 * over before the subsystem frees the instance.
+		 */
+		flush_work(&inst->work);
+	} else if (listed) {
+		/* The end of a thread may still run, which found the instance on coro_served. */
 		synchronize_rcu();
+	}
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_close);
 
