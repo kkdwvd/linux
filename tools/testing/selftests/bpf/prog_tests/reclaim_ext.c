@@ -3016,7 +3016,6 @@ static void test_cost(void)
 
 void serial_test_reclaim_ext(void)
 {
-	int exec_fds[2], scan_fds[2], kt_fds[2];
 	cpu_set_t was;
 
 	page_size = sysconf(_SC_PAGESIZE);
@@ -3038,33 +3037,11 @@ void serial_test_reclaim_ext(void)
 	if (!ASSERT_OK_PTR(skel, "reclaim_ext__open"))
 		goto out;
 	/*
-	 * An executor's program calls the continuations of folio_exec() and of
-	 * folio_policy_exec(), so it is bound to those programs, which are loaded first.
+	 * The programs of the executors, of the workers and of the BPF kthreads call the
+	 * continuations of other programs of the object. They name those with __coro_prog(),
+	 * and libbpf loads the named programs first and binds.
 	 */
-	if (!ASSERT_OK(bpf_program__set_load_strategy(skel->progs.exec_run,
-						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
-	    !ASSERT_OK(bpf_program__set_load_strategy(skel->progs.scan_work,
-						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
-	    !ASSERT_OK(bpf_program__set_load_strategy(skel->progs.kt_start,
-						      BPF_PROG_LOAD_STRATEGY_MANUAL), "manual") ||
-	    !ASSERT_OK(reclaim_ext__load(skel), "reclaim_ext__load"))
-		goto out;
-	exec_fds[0] = bpf_program__fd(skel->progs.folio_exec);
-	exec_fds[1] = bpf_program__fd(skel->progs.folio_policy_exec);
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.exec_run, exec_fds, 2), "bind") ||
-	    !ASSERT_OK(bpf_program__load(skel->progs.exec_run), "load exec_run"))
-		goto out;
-	/* And a worker's program calls the continuations of scan_req() and of scan_post(). */
-	scan_fds[0] = bpf_program__fd(skel->progs.scan_req);
-	scan_fds[1] = bpf_program__fd(skel->progs.scan_post);
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.scan_work, scan_fds, 2), "bind") ||
-	    !ASSERT_OK(bpf_program__load(skel->progs.scan_work), "load scan_work"))
-		goto out;
-	/* The bodies of the BPF kthreads call the continuations of folio_kt() and of kt_post(). */
-	kt_fds[0] = bpf_program__fd(skel->progs.folio_kt);
-	kt_fds[1] = bpf_program__fd(skel->progs.kt_post);
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fds(skel->progs.kt_start, kt_fds, 2), "bind") ||
-	    !ASSERT_OK(bpf_program__load(skel->progs.kt_start), "load kt_start"))
+	if (!ASSERT_OK(reclaim_ext__load(skel), "reclaim_ext__load"))
 		goto out;
 	skel->bss->cgid = get_cgroup_id(CG);
 

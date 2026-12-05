@@ -351,10 +351,11 @@ struct bpf_reclaim_ops reclaim_policy_b64 = {
 /*
  * Executors. folio_exec() lets each folio wait for the flush of a staged batch of gather_k
  * folios, and then gives it to the executors of exec_key. An executor is a thread that runs
- * exec_run(), which the test binds to folio_exec(): it takes continuations out in a round
- * and calls them. exec_write() is the continuation, in the executor: it writes the folio and
- * ends it, and the scan frees it. A folio that the queue declines is written in line. The
- * kernel runs exec_destroy() for a folio that it takes back, from the batch or from the queue.
+ * exec_run(), which names folio_exec() with __coro_prog(): it takes continuations out in a
+ * round and calls them. exec_write() is the continuation, in the executor: it writes the
+ * folio and ends it, and the scan frees it. A folio that the queue declines is written in
+ * line. The kernel runs exec_destroy() for a folio that it takes back, from the batch or from
+ * the queue.
  */
 #define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
 
@@ -480,6 +481,8 @@ struct bpf_reclaim_ops reclaim_policy_exec = {
  * of continuations that it took out, or -1 if it got no round.
  */
 SEC("syscall")
+__coro_prog(folio_exec)
+__coro_prog(folio_policy_exec)
 int exec_run(void *ctx)
 {
 	struct bpf_reclaim_round *round;
@@ -706,10 +709,10 @@ int scan(struct scan_args *ctx)
  * Requests in the queue "scan". The kernel enters scan_req() with a request that it made
  * for a memcg over memory.high, in the task that charged. scan_req() gives the request to
  * the workers of scan_key, runs its scan in line, or ends it, which hands it back. A worker
- * is a thread that runs scan_work(), which the test binds to scan_req() and to scan_post():
- * it takes a continuation out and calls it, or gives it back. scan_resume() is the
- * continuation, in the worker: it runs the scan and ends the request. scan_post() gives a
- * request of its own to the workers.
+ * is a thread that runs scan_work(), which names scan_req() and scan_post() with
+ * __coro_prog(): it takes a continuation out and calls it, or gives it back. scan_resume()
+ * is the continuation, in the worker: it runs the scan and ends the request. scan_post()
+ * gives a request of its own to the workers.
  */
 extern void *bpf_coro_frame_alloc_scan(__u64 size, struct bpf_reclaim_scan *scan) __ksym;
 extern bool bpf_reclaim_scan_enqueue(void *frame, struct bpf_reclaim_scan *scan,
@@ -837,6 +840,8 @@ int scan_post(struct scan_args *ctx)
 
 /* One request of scan_key, in the worker. Returns the number that it took out. */
 SEC("syscall")
+__coro_prog(scan_req)
+__coro_prog(scan_post)
 int scan_work(void *ctx)
 {
 	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(scan_key);
@@ -939,7 +944,7 @@ struct bpf_reclaim_ops reclaim_ext_gather_plain = {
 
 /*
  * BPF kthreads as executor and worker. kt_start() creates the thread of a queue: its body
- * is code of that program, which the test binds to folio_kt() and to kt_post(). A thread
+ * is code of that program, which names folio_kt() and kt_post() with __coro_prog(). A thread
  * waits for work in bpf_task_park(), with no continuation in its hands and outside a round.
  * The code that gives it work wakes it with bpf_task_wake(): the kernel wakes nobody.
  *
@@ -1121,6 +1126,8 @@ static int kt_serve_scan(__u64 arg)
 }
 
 SEC("syscall")
+__coro_prog(folio_kt)
+__coro_prog(kt_post)
 int kt_start(struct kt_args *args)
 {
 	struct kt_slot *slot;
