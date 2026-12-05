@@ -1072,6 +1072,8 @@ static const char *diag_context_constraint(enum bpf_diag_context_kind kind)
 		return "RCU read-side critical sections cannot call operations that may sleep";
 	case BPF_DIAG_CONTEXT_PREEMPT:
 		return "preemption-disabled code cannot call operations that may sleep";
+	case BPF_DIAG_CONTEXT_BH:
+		return "code with bottom halves disabled cannot call operations that may sleep";
 	case BPF_DIAG_CONTEXT_IRQ:
 		return "IRQ-disabled code cannot call operations that may sleep";
 	case BPF_DIAG_CONTEXT_LOCK:
@@ -1097,6 +1099,8 @@ static u32 diag_context_depth(struct bpf_verifier_env *env, enum bpf_diag_contex
 		return env->cur_state->active_rcu_locks;
 	case BPF_DIAG_CONTEXT_PREEMPT:
 		return env->cur_state->active_preempt_locks;
+	case BPF_DIAG_CONTEXT_BH:
+		return env->cur_state->active_bh_locks;
 	case BPF_DIAG_CONTEXT_IRQ:
 		return bpf_diag_irq_depth(env->cur_state);
 	case BPF_DIAG_CONTEXT_LOCK:
@@ -1121,6 +1125,8 @@ void bpf_diag_ctx_forbidden(struct bpf_verifier_env *env, u32 insn_idx,
 			ctx_kind = BPF_DIAG_CONTEXT_RCU;
 		else if (env->cur_state->active_preempt_locks)
 			ctx_kind = BPF_DIAG_CONTEXT_PREEMPT;
+		else if (env->cur_state->active_bh_locks)
+			ctx_kind = BPF_DIAG_CONTEXT_BH;
 		else if (env->cur_state->active_irq_id)
 			ctx_kind = BPF_DIAG_CONTEXT_IRQ;
 		else if (env->cur_state->active_locks)
@@ -2225,8 +2231,14 @@ static void diag_print_mod(struct bpf_verifier_env *env, const struct bpf_diag_h
 	case BPF_DIAG_MOD_SLICE_BUF:
 		reason = "the stack buffer of this dynptr slice was written, or its frame returned";
 		break;
+	case BPF_DIAG_MOD_CTX_CONSUMED:
+		reason = "a kfunc consumed the program context";
+		break;
 	case BPF_DIAG_MOD_NON_OWN_REF:
 		reason = "leaving the protected region invalidated this borrowed pointer";
+		break;
+	case BPF_DIAG_MOD_TASK_PARK:
+		reason = "the sleep in bpf_task_park() invalidated this pointer";
 		break;
 	case BPF_DIAG_MOD_CALLER_SAVED:
 		reason = target->kind == BPF_DIAG_MOD_TARGET_STACK_ARG ?
@@ -2265,6 +2277,8 @@ static const char *diag_context_name(enum bpf_diag_context_kind kind)
 		return "RCU read lock region";
 	case BPF_DIAG_CONTEXT_PREEMPT:
 		return "non-preemptible region";
+	case BPF_DIAG_CONTEXT_BH:
+		return "bottom-half-disabled region";
 	case BPF_DIAG_CONTEXT_IRQ:
 		return "IRQ-disabled region";
 	case BPF_DIAG_CONTEXT_LOCK:
