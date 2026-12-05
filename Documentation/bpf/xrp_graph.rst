@@ -254,6 +254,23 @@ of a coroutine do.
 does not list them. A program that only holds a namespace makes no chain, so
 it need not turn the key on.
 
+1.7 What a program of the path needs
+------------------------------------
+
+The graph states no capability. A program needs what its load needs, and the
+kfuncs of the path reach nothing that this does not reach already.
+
+- An XRP program loads with ``CAP_BPF``. Nothing attaches it: ``read_xrp()``
+  takes the descriptor of the program at each call, beside a descriptor of
+  the block device that is open for reading with ``O_DIRECT``. With the
+  kfuncs, the program follows the chain of that ``read_xrp()`` on the same
+  device, as ``next_addr`` does for a plain program.
+- A syscall program (``CAP_BPF``) or an XDP program (``CAP_BPF`` and
+  ``CAP_NET_ADMIN``) starts a chain of its own on a namespace.
+  ``bpf_xrp_dev_get()`` gives the namespace to a syscall program for a
+  descriptor of its task: a whole disk, open for reading. An XDP program
+  takes it out of a map. A chain reads, and no kfunc writes.
+
 2. Example
 ==========
 
