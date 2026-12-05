@@ -278,15 +278,31 @@ static const struct bpf_compute_entry reclaim_folio_entries[] = {
 	BPF_COMPUTE_ENTRY("bpf_reclaim_ops", "folio", F_UNMAPPED, RECLAIM_SCANNER),
 };
 
+/*
+ * The kfuncs of the extension that take no folio and no request: the round of an executor,
+ * and the counters. A program that calls one is a program of the path.
+ */
+static const char *const reclaim_folio_kfuncs[] = {
+	"bpf_reclaim_round_begin",
+	"bpf_reclaim_round_end",
+	"bpf_reclaim_stat",
+};
+
 static struct bpf_computation_graph reclaim_folio_graph = {
 	.name = "reclaim_folio",
 	.obj = "folio",
+	/*
+	 * A program of the path decides for the folios of every memcg and holds their locks.
+	 * The core asks for the capability when such a program is loaded.
+	 */
+	.capability = CAP_SYS_ADMIN,
 	.held = BIT(F_ISOLATED) | BIT(F_LOCK) | BIT(F_TLB),
 	BPF_COMPUTE_NODES(reclaim_folio_nodes),
 	BPF_COMPUTE_RESOURCES(reclaim_folio_res),
 	BPF_COMPUTE_QUEUES(reclaim_folio_queues),
 	BPF_COMPUTE_EDGES(reclaim_folio_edges),
 	BPF_COMPUTE_ENTRIES(reclaim_folio_entries),
+	BPF_COMPUTE_KFUNCS(reclaim_folio_kfuncs),
 };
 
 /* nodes of "reclaim_scan" */
@@ -371,6 +387,8 @@ static const struct bpf_compute_spawn reclaim_scan_spawns[] = {
 static struct bpf_computation_graph reclaim_scan_graph = {
 	.name = "reclaim_scan",
 	.obj = "bpf_reclaim_scan",
+	/* A program of the path reclaims from any memcg. */
+	.capability = CAP_SYS_ADMIN,
 	.held = BIT(S_R_PAGES),
 	BPF_COMPUTE_NODES(reclaim_scan_nodes),
 	BPF_COMPUTE_RESOURCES(reclaim_scan_res),
