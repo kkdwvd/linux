@@ -181,6 +181,15 @@ static const struct bpf_compute_spawn sock_copy_spawns[] = {
 	BPF_COMPUTE_SPAWN("sock_copy_piece", "bpf_sock_copy_cut", .borrows = BIT(COPY_BATCH)),
 };
 
+/*
+ * The kfuncs of "sock_copy" that take no run. A sockops program asks with
+ * bpf_sock_copy_sock_bind() that the sends of its connection have runs. A program that calls
+ * it takes part in the path, so the capability of the graph holds for it.
+ */
+static const char *const sock_copy_kfuncs[] = {
+	"bpf_sock_copy_sock_bind",
+};
+
 static struct bpf_computation_graph sock_copy_graph = {
 	.name = "sock_copy",
 	.obj = "sock_copy",
@@ -190,6 +199,7 @@ static struct bpf_computation_graph sock_copy_graph = {
 	BPF_COMPUTE_EDGES(sock_copy_edges),
 	BPF_COMPUTE_ENTRIES(sock_copy_entries),
 	BPF_COMPUTE_SPAWNS(sock_copy_spawns),
+	BPF_COMPUTE_KFUNCS(sock_copy_kfuncs),
 };
 
 /* For the check of the build. The child path comes before the path that opens it. */
