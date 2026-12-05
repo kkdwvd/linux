@@ -40,11 +40,13 @@
  * kfuncs of the turn take no request from a program, so they are not edges of this graph.
  *
  * A held request keeps its tag, and its timeout runs. So a request waits in the queue for
- * NVME_TCP_HELD_NS at most. The kernel takes it back then, and the queue declines until a
- * program serves it again. The kernel also takes a request back when the queue stops, when
- * the request times out, and when the struct_ops is detached. The kernel sends a request that
- * it takes back, and one that a program drops, as if the program had sent it. No code of the
- * program runs for that: the frame holds only the request.
+ * NVME_TCP_HELD_NS at most. The kernel takes it back then. It also takes back what waits when
+ * the BPF kernel thread that served the queue ends. The queue is stalled after either: it
+ * declines until a program asks it for a continuation again, or a thread is bound to the
+ * nvme-tcp queue. The kernel also takes a request back when the queue stops, when the request
+ * times out, and when the struct_ops is detached. The kernel sends a request that it takes
+ * back, and one that a program drops, as if the program had sent it. No code of the program
+ * runs for that: the frame holds only the request.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
@@ -95,7 +97,7 @@ static const struct bpf_compute_edge nvme_tcp_rq_edges[] = {
 	BPF_COMPUTE_END("bpf_nvme_tcp_send", NVME_TCP_RQ_STARTED, .ctx = BPF_COMPUTE_CTX_BH_OFF),
 	/*
 	 * It declines for a queue that is not live, that is full, that has no such level, or
-	 * whose programs let a lease run out and have not served it since.
+	 * that is stalled.
 	 */
 	BPF_COMPUTE_ENQ("bpf_nvme_tcp_hold", NVME_TCP_RQ_STARTED, NVME_TCP_RQ_STARTED,
 			NVME_TCP_Q_HELD, .ctx = BPF_COMPUTE_CTX_BH_OFF,

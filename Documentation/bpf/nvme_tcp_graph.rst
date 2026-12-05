@@ -127,9 +127,8 @@ kfunc                      Kind             Nodes          Context
   request before the kfunc returns. It returns false if it declines, and the
   program goes on in line with the request and the frame. It declines for a
   queue that is not live, for a queue that holds ``NVME_TCP_HELD_MAX``
-  requests, for a level that the queue does not have, for a queue whose lease
-  ran out and that no program has served since, and for an extension that is
-  being detached.
+  requests, for a level that the queue does not have, for a queue that is
+  stalled, see "The queue held", and for an extension that is being detached.
 
   The kfunc wakes nobody. The program wakes the thread that serves the queue,
   with ``bpf_task_wake()``, or the thread looks by itself.
@@ -179,10 +178,21 @@ not depend on who runs the work of its nvme-tcp queue.
   a program drops, as if the program had sent it. The frame holds nothing but
   its request, so no code of the program runs for it.
 - Lease: ``NVME_TCP_HELD_NS``, 1 s from the hold. The kernel takes back a
-  request that still waits then. The instance takes no request after that,
-  until a program asks it for one again with ``bpf_nvme_tcp_dequeue()``. A
-  dequeue that finds nothing counts. So an extension holds requests only at a
-  queue that one of its threads serves.
+  request that still waits then, and the instance is stalled.
+
+An instance is stalled when a lease ran out in it, and when the thread that
+served it ended. The server of an instance is the BPF kthread that last found
+it empty: its body asked for a continuation, and the instance had none. A
+thread that only took requests out is not the server, and what it leaves
+waits for the lease. So a thread asks until it finds nothing before it parks.
+When the body of the server is over, the kernel takes back at once what waits
+in the instance. It is over when it returned, and when the kernel unwound it.
+A stalled instance takes no request: every hold is declined, and the requests
+go out as they arrive. The stall ends when a program asks the instance for a
+continuation with ``bpf_nvme_tcp_dequeue()``, and a dequeue that finds
+nothing counts. It also ends when a thread is bound to the nvme-tcp queue,
+see ``bpf_nvme_tcp_bind()``. So an extension holds requests only at a queue
+that one of its threads serves.
 
 ``enum bpf_nvme_tcp_held`` has the bounds for the code of an extension, which
 reads them with ``bpf_core_enum_value()``: ``BPF_NVME_TCP_HELD_LEVELS``,
@@ -199,6 +209,7 @@ The kernel takes a request back when:
   it, and the request has its time again. The timer of the block layer rounds
   up by a second or more, so the lease of a request that waits alone comes
   before its timeout.
+- The thread that served its instance ends.
 - The extension is detached.
 
 The kernel does not take back a request whose continuation a program took
@@ -239,17 +250,18 @@ The kernel may cancel the body of a thread while it has a continuation in its
 hands: the body throws, or it faults. The landing pad of the body leaves the
 region with bottom halves off and drops the continuation. The kernel sends
 the request, and no code of the frame runs. The thread ends, and
-``bpf_kthread_stop()`` returns what the body threw.
+``bpf_kthread_stop()`` returns what the body threw. The kernel takes back
+what waits in the queues that the thread served, and they are stalled.
 
 A program with a ``bpf_throw()`` that may hold a continuation there loads
 only if the landing pad can find the handle, in a register that a call keeps
 or on the stack.
 
-The request is on the list of its queue then. If the queue is bound to the
-thread, it is owed a turn that this thread no longer runs. The request goes
-out at the next kick of the queue, which queues ``io_work`` once the thread
-exits, or at the unbind. So a loader unbinds the queues of a thread that was
-unwound, and binds them to a new one.
+These requests are on the list of their queue then. If the queue is bound to
+the thread, it is owed a turn that this thread no longer runs. The requests
+go out at the next kick of the queue, which queues ``io_work`` once the thread
+exits, or at the unbind. So a loader unbinds the queues of a thread that
+ended, and binds them to a new one. The bind ends the stall.
 
 2. The work of a queue on a thread
 ==================================
@@ -268,6 +280,13 @@ and loading a program that calls one needs ``CAP_SYS_ADMIN``.
   sleep. Returns 0, ``-ENOENT`` if there is no such queue or it is not live,
   ``-EBUSY`` if the queue is bound already, ``-EOPNOTSUPP`` for a queue with
   TLS, or ``-ENOMEM``.
+
+  The bind also ends a stall of the queue ``held`` of ``qid``, if an extension
+  is attached to the controller. The thread takes the work of the queue and
+  serves its held requests, and it is driven by kicks. A stalled queue
+  declines every hold, and a declined hold kicks nobody, so nothing would make
+  the thread ask. A thread that takes no request out lets a lease run out, and
+  the queue is stalled again.
 
 ``int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)``
   Gives the work back to ``io_work`` and queues it, for what the queue was
@@ -438,5 +457,6 @@ As on every path, no program of this one makes a tail call.
   misses these.
 - A queue with TLS cannot be bound to a thread, and a request of it can be
   held all the same: ``io_work`` sends it.
-- A request of a thread that was unwound waits for the next kick of its
-  queue or for the unbind, see "A thread that is unwound".
+- A binding does not end with the body of its thread. The requests that a
+  thread leaves on the list of a queue that is bound to it wait for the next
+  kick of the queue or for the unbind, see "A thread that is unwound".
