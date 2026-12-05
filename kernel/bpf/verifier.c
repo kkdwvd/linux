@@ -28173,6 +28173,82 @@ next_insn:
 }
 
 /*
+ * The queue of the kfunc that @insn calls, if the kfunc is an edge of kind @kind of a
+ * computation graph. @name is the name of the kfunc then. NULL for every other instruction.
+ */
+static const struct bpf_compute_queue *compute_call_queue(struct bpf_verifier_env *env,
+							   const struct bpf_insn *insn, u8 kind,
+							   const char **name)
+{
+	const struct bpf_computation_graph *g;
+	const struct bpf_compute_edge *e;
+	struct btf *btf;
+	u8 path, is;
+
+	if (!bpf_pseudo_kfunc_call(insn))
+		return NULL;
+	btf = find_kfunc_desc_btf_cached(env, insn->off);
+	if (IS_ERR(btf))
+		return NULL;
+	path = bpf_compute_of_kfunc(btf, insn->imm, &is);
+	if (!path || is != kind)
+		return NULL;
+	g = bpf_compute_path(path);
+	e = bpf_compute_edge_of(path, btf, insn->imm);
+	if (!g || !e)
+		return NULL;
+	*name = btf_name_by_offset(btf, btf_type_by_id(btf, insn->imm)->name_off);
+	return &g->queues[e->queue];
+}
+
+/*
+ * A queue of a computation graph hands a continuation to three programs, see
+ * bpf_coro_prog_resumed_by(): the program that suspended it, a member of the same struct_ops
+ * map, and a program that is bound to the program that suspended it. The dequeue kfunc
+ * returns NULL to any other program, at every call, and nothing says why. An executor whose
+ * loader did not bind it serves nothing, and looks like one that has no work.
+ *
+ * So refuse a program that calls a dequeue kfunc and can be none of the three. It is no
+ * struct_ops program, it is bound to no program, and no call of it suspends an invocation
+ * into the queue. The calls are those that the last pass got to, so dead code asks for
+ * nothing and counts for nothing.
+ *
+ * The verifier knows no more. A program that is bound to other programs than those whose
+ * frames wait gets nothing either, and neither does a member of a map with no member that
+ * suspends. Which programs suspend is known when they run, and the kfunc decides there.
+ */
+static int check_compute_takers(struct bpf_verifier_env *env)
+{
+	const struct bpf_insn_aux_data *aux = env->insn_aux_data;
+	const struct bpf_insn *insn = env->prog->insnsi;
+	const struct bpf_compute_queue *q;
+	const char *name, *enq;
+	int i, j;
+
+	if (!env->prog->aux->compute_paths || env->prog->aux->coro_prog_cnt ||
+	    env->prog->type == BPF_PROG_TYPE_STRUCT_OPS)
+		return 0;
+	for (i = 0; i < env->prog->len; i++) {
+		q = aux[i].seen ? compute_call_queue(env, &insn[i], BPF_COMPUTE_DEQ, &name) : NULL;
+		if (!q)
+			continue;
+		for (j = 0; j < env->prog->len; j++) {
+			if (aux[j].seen &&
+			    compute_call_queue(env, &insn[j], BPF_COMPUTE_ENQ, &enq) == q)
+				break;
+		}
+		if (j < env->prog->len)
+			continue;
+		verbose_linfo(env, i, "%d: ", i);
+		verbose(env, "kfunc %s can take nothing out of queue %s: the program is bound to no program, and it suspends nothing into the queue\n",
+			name, q->name);
+		verbose(env, "the source of a program names the programs whose continuations it takes with __coro_prog() on its function, and a loader names them with coro_prog_fd or coro_prog_fds of BPF_PROG_LOAD\n");
+		return -EACCES;
+	}
+	return 0;
+}
+
+/*
  * A parked coroutine frame takes no reference on its program, see kernel/bpf/coro.c, and
  * whoever takes one out of a map may call it, see check_coro_callx(). So a map that can hold
  * such frames is that of one program, the first one that uses it and is bound to none. It is
@@ -31489,6 +31565,8 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr, bpfptr_t uattr,
 	/* while the calls are what they are in the program */
 	if (env->log.level & BPF_LOG_STATS)
 		add_insns_of_callees(env);
+	if (ret == 0)
+		ret = check_compute_takers(env);
 
 	/* the driver numbers the insns like the program that it was given */
 	if (ret == 0 && bpf_prog_is_offloaded(env->prog->aux))

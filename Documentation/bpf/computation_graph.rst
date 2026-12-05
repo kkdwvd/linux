@@ -261,6 +261,19 @@ that it is not bound to. With libbpf the source of a program names the
 programs of its object that it is bound to, with ``__coro_prog()``, and the
 object loads them first.
 
+A program that can be none of the three takes nothing out of the queue, at
+any call, and the dequeue kfunc does not say why. The verifier refuses such
+a program when it is loaded: it calls the dequeue kfunc of a queue, is no
+struct_ops program, is bound to no program, and suspends no invocation into
+the queue itself. The message is "kfunc ... can take nothing out of queue
+...: the program is bound to no program, and it suspends nothing into the
+queue". So an executor whose loader binds nothing, because its libbpf does
+not know ``__coro_prog()`` or its source does not name a program, does not
+load, where it would otherwise serve nothing. A call in dead code asks for
+nothing. The check knows no more than the load does: a program that is bound
+to other programs than those whose continuations wait still gets nothing,
+and so does a member whose map has no member that suspends.
+
 A queue with ``BPF_COMPUTE_Q_SLEEPS`` is served where code may sleep. The
 resume functions of its continuations are verified as code that may sleep,
 like a sleepable program. The context of such a queue has
@@ -625,6 +638,10 @@ the code started in. It checks that:
 - Only a program of the queue's type takes continuations out of a program
   queue. For a struct_ops queue this is a member that the path lists. A
   program calls or drops each continuation exactly once.
+- A program that takes continuations out of a program queue can get one: it
+  is a struct_ops program, it is bound to a program, or it suspends an
+  invocation into the queue itself, see 2.3. A program that is none of these
+  is not loaded.
 - A program holds one continuation of an ordered queue at a time. Only the
   member itself and the functions that it calls take one out. The verifier
   sees everything that this code holds. It does not see what the caller of a
@@ -874,6 +891,7 @@ Who may resume.
   A dequeue hands out the first invocation that the calling program may
   resume by the rule of ``bpf_coro_prog_resumed_by()``, and skips the others.
   A program that is not bound to the programs of the frames gets nothing.
+  The verifier refuses a program that could never get one, see 2.3.
   The kfunc that suspends a frame in a host names the program of the frame,
   so the rule holds for a bare frame too.
 
