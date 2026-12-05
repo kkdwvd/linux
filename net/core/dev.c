@@ -8125,7 +8125,12 @@ int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task)
 	set_bit(NAPI_STATE_BPF, &napi->state);
 	set_bit(NAPI_STATE_THREADED, &napi->state);
 
-	if (test_bit(NAPI_STATE_SCHED_THREADED, &napi->state) || napi_ext_waits(napi))
+	/*
+	 * The thread is stored, and the queue is asked under its lock. An enqueue puts a poll
+	 * in under that lock and then loads the thread. So the look finds the poll, or the
+	 * enqueue wakes @task.
+	 */
+	if (test_bit(NAPI_STATE_SCHED_THREADED, &napi->state) || napi_ext_look(napi))
 		bpf_task_wake_direct(task);
 
 	if (old && old != task)
