@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 #include "../test_kmods/bpf_testmod.h"
@@ -643,4 +644,42 @@ int stop_server(struct server_args *args)
 	ret = bpf_kthread_stop(task, 0);
 	bpf_task_release(task);
 	return ret;
+}
+
+/*
+ * The keeper says when it gives an object back to a subsystem: the tracepoint has the queue,
+ * the instance, the link and the cause. Count the items that it gives back, by cause, and
+ * keep the names of the graph and of the queue of the last one.
+ */
+#define NR_CAUSES	8
+
+__u64 back[NR_CAUSES];
+/* The events that had no link or no instance, or a cause that the keeper does not have. */
+__u64 back_bad;
+char back_graph[16];
+char back_queue[16];
+
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(item_back, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char path[] = "testmod_item";
+	const struct bpf_compute_queue *queues;
+	struct bpf_compute_queue queue;
+	char graph[16];
+
+	/* Other tests run paths of their own, and the keeper says the same for them. */
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0 ||
+	    bpf_strncmp(graph, sizeof(path), path))
+		return 0;
+	queues = BPF_CORE_READ(q, graph, queues);
+	if (bpf_probe_read_kernel(&queue, sizeof(queue), queues + BPF_CORE_READ(q, queue)))
+		return 0;
+	__builtin_memcpy(back_graph, graph, sizeof(back_graph));
+	bpf_probe_read_kernel_str(back_queue, sizeof(back_queue), queue.name);
+	if (!inst || !link || (__u32)cause >= NR_CAUSES)
+		back_bad++;
+	else
+		back[cause]++;
+	return 0;
 }
