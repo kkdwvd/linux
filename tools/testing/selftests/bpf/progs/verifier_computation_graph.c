@@ -1985,6 +1985,95 @@ int round_cont_region_kept(void *ctx)
 }
 
 /*
+ * A marked turn must not wait: its mark has a keep time of 0. No edge suspends it, and the
+ * program that holds it does not sleep, or the turn would wait as long in the program.
+ */
+
+/* The program sleeps when it has taken the mark off. */
+SEC("syscall")
+int ok_mark_off_sleeps(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+	char buf[8];
+
+	bpf_testmod_turn_mark(turn);
+	bpf_testmod_turn_unmark(turn);
+	bpf_copy_from_user(buf, sizeof(buf), NULL);
+	bpf_testmod_turn_abandon(turn);
+	return 0;
+}
+
+SEC("syscall")
+int mark_helper_sleeps(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+	char buf[8];
+
+	bpf_testmod_turn_mark(turn);
+	bpf_copy_from_user(buf, sizeof(buf), NULL);
+	bpf_testmod_turn_unmark(turn);
+	bpf_testmod_turn_abandon(turn);
+	return 0;
+}
+
+/* bpf_task_park() is a sleep like any other. */
+SEC("syscall")
+int mark_parks(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+
+	bpf_testmod_turn_mark(turn);
+	bpf_task_park(0, 0);
+	bpf_testmod_turn_unmark(turn);
+	bpf_testmod_turn_abandon(turn);
+	return 0;
+}
+
+/* A global function is verified alone: the call says whether it may sleep. */
+SEC("syscall")
+int mark_global_sleeps(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+
+	bpf_testmod_turn_mark(turn);
+	global_sleeps();
+	bpf_testmod_turn_unmark(turn);
+	bpf_testmod_turn_abandon(turn);
+	return 0;
+}
+
+SEC("syscall")
+int ok_mark_global(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+
+	bpf_testmod_turn_mark(turn);
+	global_counts();
+	bpf_testmod_turn_unmark(turn);
+	bpf_testmod_turn_abandon(turn);
+	return 0;
+}
+
+/* The turn waits in the queue "round" from "open", not from "marked". */
+SEC("syscall")
+int mark_waits(void *ctx)
+{
+	struct bpf_testmod_turn *turn = bpf_testmod_turn_open();
+	__u64 *f = bpf_coro_frame_alloc(24, NULL);
+
+	if (!f) {
+		bpf_testmod_turn_abandon(turn);
+		return 0;
+	}
+	f[0] = (__u64)turn_round;
+	f[1] = (__u64)turn_destroy;
+	f[2] = (__u64)turn;
+	bpf_testmod_turn_mark(turn);
+	bpf_testmod_turn_wait(f);
+	return 0;
+}
+
+/*
  * A continuation runs on top of whoever resumes it: the kernel, or a program that calls it.
  * A kfunc that may return on another CPU would move its caller along. The continuation of
  * the queue "sys_slow" may sleep and is code of a syscall program, which has such kfuncs.
