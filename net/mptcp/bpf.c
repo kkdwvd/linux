@@ -71,10 +71,43 @@ __bpf_kfunc int bpf_sock_copy_sock_bind(struct bpf_sock_ops_kern *skops, s32 fir
 	return 0;
 }
 
+/**
+ * bpf_mptcp_push_by_executor - Leave the pushes of a connection's sends to the takes of its subflows
+ * @skops: the program's context, a subflow of an MPTCP connection
+ * @flags: 1 to leave them, 0 to stop
+ *
+ * Takes effect at the connection's next send. A send then does not push. It
+ * starts a take for each subflow that the scheduler picks, and the extension
+ * that is attached, a struct bpf_mptcp_take_ops, places the take at a BPF
+ * thread, which pushes the subflow's data, see net/mptcp/take.c. The sender
+ * pushes a subflow that the extension leaves to it, and every subflow while no
+ * extension is attached. A send whose copy is split (bpf_sock_copy_sock_bind())
+ * pushes by itself.
+ *
+ * Return: 0 on success, -EINVAL for flags other than 0 and 1, -EOPNOTSUPP if
+ * the socket is not a subflow of an MPTCP connection.
+ */
+__bpf_kfunc int bpf_mptcp_push_by_executor(struct bpf_sock_ops_kern *skops, u32 flags)
+{
+	struct mptcp_subflow_context *subflow;
+	struct sock *sk = skops->sk;
+
+	if (flags > 1)
+		return -EINVAL;
+	if (!sk || !sk_fullsock(sk) || !sk_is_tcp(sk) || !sk_is_mptcp(sk))
+		return -EOPNOTSUPP;
+	subflow = mptcp_subflow_ctx(sk);
+	if (!subflow || !subflow->conn)
+		return -EOPNOTSUPP;
+	mptcp_set_take(mptcp_sk(subflow->conn), flags);
+	return 0;
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(bpf_mptcp_sock_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_sock_copy_sock_bind)
+BTF_ID_FLAGS(func, bpf_mptcp_push_by_executor)
 BTF_KFUNCS_END(bpf_mptcp_sock_kfunc_ids)
 
 /* As the attachment of a bpf_sock_copy_ops: for a loader with CAP_NET_ADMIN

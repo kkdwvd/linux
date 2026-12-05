@@ -1813,7 +1813,13 @@ void __mptcp_push_pending(struct sock *sk, unsigned int flags)
 	}
 }
 
-static void __mptcp_subflow_push_pending(struct sock *sk, struct sock *ssk, bool first)
+/* The push in a subflow's context, compiled twice: as it is (@take false),
+ * and for the take of a subflow (@take true), see mptcp_subflow_take(). A take
+ * that finds another subflow scheduled lets the extension place the take of
+ * that subflow, see mptcp_take_enter().
+ */
+static __always_inline void subflow_push_pending(struct sock *sk, struct sock *ssk, bool first,
+						 const bool take)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	struct mptcp_sendmsg_info info = {
@@ -1857,8 +1863,11 @@ static void __mptcp_subflow_push_pending(struct sock *sk, struct sock *ssk, bool
 			if (READ_ONCE(subflow->scheduled)) {
 				xmit_ssk = mptcp_subflow_tcp_sock(subflow);
 				if (xmit_ssk != ssk) {
-					mptcp_subflow_delegate(subflow,
-							       MPTCP_DELEGATE_SEND);
+					if (!take || !mptcp_take_enter(subflow))
+						mptcp_subflow_delegate(subflow,
+								       MPTCP_DELEGATE_SEND);
+					else
+						mptcp_subflow_set_scheduled(subflow, false);
 					keep_pushing = false;
 				}
 			}
@@ -1880,6 +1889,129 @@ out:
 			mptcp_schedule_work(sk);
 	}
 }
+
+static void __mptcp_subflow_push_pending(struct sock *sk, struct sock *ssk, bool first)
+{
+	subflow_push_pending(sk, ssk, first, false);
+}
+
+#ifdef CONFIG_BPF_SYSCALL
+/* The data lock, for a send that leaves its push to takes. How long the send
+ * waited for a take that held the lock says whether they meet at the lock.
+ */
+static void mptcp_take_data_lock(struct sock *sk)
+{
+	u64 since;
+
+	if (spin_trylock_bh(&sk->sk_lock.slock))
+		return;
+	since = local_clock();
+	spin_lock_bh(&sk->sk_lock.slock);
+	MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_TAKELOCKWAIT);
+	MPTCP_ADD_STATS(sock_net(sk), MPTCP_MIB_TAKELOCKWAITNS, local_clock() - since);
+}
+
+/* Where the send of a connection that asked would push. Each subflow that the
+ * scheduler picked gets a take, and the extension places it, see
+ * mptcp_take_enter(). The owner pushes here, as a send does, if the extension
+ * left a subflow to it, and if there is no extension. Called by the msk's
+ * owner.
+ */
+static void mptcp_push_take(struct sock *sk, unsigned int flags)
+{
+	struct mptcp_sock *msk = mptcp_sk(sk);
+	struct mptcp_subflow_context *subflow;
+	bool here = false;
+
+	mptcp_take_data_lock(sk);
+	if (!mptcp_send_head(sk) || mptcp_sched_get_send(msk))
+		goto out;
+	mptcp_for_each_subflow(msk, subflow) {
+		if (!READ_ONCE(subflow->scheduled))
+			continue;
+		/* A take pushes the first chunk on its subflow unasked. */
+		if (mptcp_take_enter(subflow))
+			mptcp_subflow_set_scheduled(subflow, false);
+		else
+			here = true;
+	}
+out:
+	mptcp_data_unlock(sk);
+	if (here) {
+		MPTCP_INC_STATS(sock_net(sk), MPTCP_MIB_TAKEHERE);
+		__mptcp_push_pending(sk, flags);
+	}
+}
+
+/* Whether the msk's owner, if it has one, is the send that leaves its push to
+ * takes.
+ */
+static void mptcp_take_sending(struct sock *sk, bool sending)
+{
+	mptcp_data_lock(sk);
+	WRITE_ONCE(mptcp_sk(sk)->take_sending, sending);
+	mptcp_data_unlock(sk);
+}
+
+/**
+ * mptcp_subflow_take() - push a subflow's share of its connection's data
+ * @subflow: the subflow, whose take holds a reference to its socket
+ *
+ * Context: bottom halves off, in a read section of RCU. A BPF thread that
+ * called the continuation of the take, or the work that hands a take back.
+ * Does not sleep.
+ *
+ * Runs the push in the subflow's context, under the subflow's lock and the
+ * data lock, also while the connection's owner is the send that started the
+ * take: that send writes what a push reads under the data lock too. With any
+ * other owner, or the subflow owned, the push is left to the owner's release,
+ * as in the subflow's other pushes.
+ */
+void mptcp_subflow_take(struct mptcp_subflow_context *subflow)
+{
+	struct sock *ssk = mptcp_subflow_tcp_sock(subflow);
+	struct sock *sk = subflow->conn;
+
+	lockdep_assert_in_softirq();
+	bh_lock_sock_nested(ssk);
+	if (sock_owned_by_user(ssk)) {
+		/* The owner pushes when it lets go of the subflow, see
+		 * tcp_release_cb_override(). It lets go after this, so the
+		 * action needs no place on the list of delegated actions.
+		 */
+		MPTCP_INC_STATS(sock_net(ssk), MPTCP_MIB_TAKEDEFERRED);
+		set_bit(MPTCP_DELEGATE_SEND, (unsigned long *)&subflow->delegated_status);
+	} else if (!subflow->closing) {
+		/* The subflow is in its connection, and it stays there while
+		 * its lock is held here. A subflow that is closing left after
+		 * the take ended, see mptcp_take_cancel(): its connection may
+		 * be gone, and whoever closed it gave its data to the others.
+		 */
+		mptcp_data_lock(sk);
+		if (!sock_owned_by_user(sk) || READ_ONCE(mptcp_sk(sk)->take_sending)) {
+			MPTCP_INC_STATS(sock_net(ssk), MPTCP_MIB_TAKERUN);
+			subflow_push_pending(sk, ssk, true, true);
+		} else {
+			MPTCP_INC_STATS(sock_net(ssk), MPTCP_MIB_TAKEDEFERRED);
+			__set_bit(MPTCP_PUSH_PENDING, &mptcp_sk(sk)->cb_flags);
+		}
+		mptcp_data_unlock(sk);
+	}
+	bh_unlock_sock(ssk);
+}
+#else
+static void mptcp_take_data_lock(struct sock *sk)
+{
+}
+
+static void mptcp_push_take(struct sock *sk, unsigned int flags)
+{
+}
+
+static void mptcp_take_sending(struct sock *sk, bool sending)
+{
+}
+#endif
 
 static int mptcp_disconnect(struct sock *sk, int flags);
 
@@ -1992,11 +2124,16 @@ static void mptcp_rps_record_subflows(const struct mptcp_sock *msk)
 	}
 }
 
-/* The send, compiled twice: as it is (@split false), and with the copy of a
- * large send split into pieces that BPF threads copy, for the sockets that ask
- * for it (see mptcp_set_copy() and net/core/sock_copy.c). The pieces are
- * copied before every push and before the socket's lock is let go of, so that
- * nothing reads the data planned and not copied.
+/* The send, compiled twice: as it is (@split false), and for the sockets that
+ * ask for a split (@split true). Such a socket has the copy of a large send
+ * split into pieces that BPF threads copy (see mptcp_set_copy() and
+ * net/core/sock_copy.c), or it leaves the push of a send's data to the takes
+ * of its subflows, which an extension places at BPF threads (see
+ * mptcp_set_take() and net/mptcp/take.c). The pieces are copied before every
+ * push and before the socket's lock is let go of, so that nothing reads the
+ * data planned and not copied. A send that leaves the push to takes writes
+ * what their pushes read under the data lock, because they push while it owns
+ * the socket.
  */
 static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len,
 					   const bool split)
@@ -2006,6 +2143,7 @@ static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, 
 	struct sock_copy *copy = NULL;
 	struct page_frag *pfrag;
 	size_t copied = 0;
+	bool take = false;
 	int ret = 0;
 	long timeo;
 
@@ -2042,8 +2180,13 @@ static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, 
 		goto do_error;
 
 	pfrag = sk_page_frag(sk);
-	if (split)
+	if (split) {
 		copy = sock_copy_begin(READ_ONCE(msk->copy), &msg->msg_iter, &copy_stats);
+		/* A send whose copy is split publishes nothing before its run. */
+		take = !copy && READ_ONCE(msk->take);
+		if (take)
+			mptcp_take_sending(sk, true);
+	}
 
 	while (msg_data_left(msg)) {
 		int total_ts, frag_truesize = 0;
@@ -2091,6 +2234,9 @@ static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, 
 		if (ret)
 			goto do_error;
 
+		if (split && take)
+			mptcp_take_data_lock(sk);
+
 		/* data successfully copied into the write queue */
 		sk_forward_alloc_add(sk, -total_ts);
 		copied += psize;
@@ -2108,7 +2254,12 @@ static __always_inline int __mptcp_sendmsg(struct sock *sk, struct msghdr *msg, 
 			list_add_tail(&dfrag->list, &msk->rtx_queue);
 			if (!msk->first_pending)
 				msk->first_pending = dfrag;
+		} else if (split && take && !msk->first_pending) {
+			/* Its takes sent all of the frag since it was looked up. */
+			msk->first_pending = dfrag;
 		}
+		if (split && take)
+			mptcp_data_unlock(sk);
 		pr_debug("msk=%p dfrag at seq=%llu len=%u sent=%u new=%d\n", msk,
 			 dfrag->data_seq, dfrag->data_len, dfrag->already_sent,
 			 !dfrag_collapsed);
@@ -2119,8 +2270,14 @@ wait_for_memory:
 		sk_set_nospace(sk);
 		if (split && copy)
 			sock_copy_run(copy);
-		__mptcp_push_pending(sk, msg->msg_flags);
+		if (split && take)
+			mptcp_push_take(sk, msg->msg_flags);
+		else
+			__mptcp_push_pending(sk, msg->msg_flags);
 		ret = sk_stream_wait_memory(sk, &timeo);
+		/* Its release of the socket ended the takes' leave. */
+		if (split && take)
+			mptcp_take_sending(sk, true);
 		if (ret)
 			goto do_error;
 	}
@@ -2135,7 +2292,10 @@ wait_for_memory:
 		}
 		if (split && copy)
 			sock_copy_run(copy);
-		__mptcp_push_pending(sk, msg->msg_flags);
+		if (split && take)
+			mptcp_push_take(sk, msg->msg_flags);
+		else
+			__mptcp_push_pending(sk, msg->msg_flags);
 	}
 
 out:
@@ -2680,6 +2840,9 @@ static void __mptcp_close_ssk(struct sock *sk, struct sock *ssk,
 	struct mptcp_sock *msk = mptcp_sk(sk);
 	bool dispose_it, need_push = false;
 	int fwd_remaining;
+
+	/* A take of the subflow uses its context, and reads the msk. */
+	mptcp_take_cancel(subflow);
 
 	/* Do not pass RX data to the msk, even if the subflow socket is not
 	 * going to be freed (i.e. even for the first subflow on graceful
@@ -3871,8 +4034,16 @@ void __mptcp_check_push(struct sock *sk, struct sock *ssk)
 				      BIT(MPTCP_RETRANSMIT) | \
 				      BIT(MPTCP_FLUSH_JOIN_LIST))
 
-/* processes deferred events and flush wmem */
-static void mptcp_release_cb(struct sock *sk)
+/* processes deferred events and flush wmem
+ *
+ * Compiled twice: as it is (@split false), and for the sockets that ask for a
+ * split (@split true). There a socket that leaves its pushes to takes starts
+ * the takes of what is pending, last, and lets them push while it does so, see
+ * mptcp_push_take(). Under the data lock, at the top of each round, the leave
+ * ends: no take is pushing then, and none pushes while the round's other
+ * actions run, or after the release.
+ */
+static __always_inline void release_cb(struct sock *sk, const bool split)
 	__must_hold(&sk->sk_lock.slock)
 {
 	struct mptcp_sock *msk = mptcp_sk(sk);
@@ -3881,8 +4052,12 @@ static void mptcp_release_cb(struct sock *sk)
 	for (;;) {
 		unsigned long flags = (msk->cb_flags & MPTCP_FLAGS_PROCESS_CTX_NEED);
 		struct list_head join_list, skbs;
-		bool spool_bl;
+		bool spool_bl, take = false;
 
+		if (split) {
+			WRITE_ONCE(msk->take_sending, 0);
+			take = READ_ONCE(msk->take);
+		}
 		spool_bl = mptcp_can_spool_backlog(sk, &skbs);
 		if (!flags && !spool_bl)
 			break;
@@ -3902,7 +4077,7 @@ static void mptcp_release_cb(struct sock *sk)
 
 		if (flags & BIT(MPTCP_FLUSH_JOIN_LIST))
 			__mptcp_flush_join_list(sk, &join_list);
-		if (flags & BIT(MPTCP_PUSH_PENDING))
+		if ((flags & BIT(MPTCP_PUSH_PENDING)) && !(split && take))
 			__mptcp_push_pending(sk, 0);
 		if (flags & BIT(MPTCP_RETRANSMIT))
 			__mptcp_retrans(sk);
@@ -3910,6 +4085,10 @@ static void mptcp_release_cb(struct sock *sk)
 			/* notify ack seq update */
 			mptcp_cleanup_rbuf(msk, 0);
 			sk->sk_data_ready(sk);
+		}
+		if (split && take && (flags & BIT(MPTCP_PUSH_PENDING))) {
+			mptcp_take_sending(sk, true);
+			mptcp_push_take(sk, 0);
 		}
 
 		cond_resched();
@@ -3933,6 +4112,20 @@ static void mptcp_release_cb(struct sock *sk)
 			__mptcp_sync_sndbuf(sk);
 	}
 }
+
+static void mptcp_release_cb(struct sock *sk)
+	__must_hold(&sk->sk_lock.slock)
+{
+	release_cb(sk, false);
+}
+
+#ifdef CONFIG_BPF_SYSCALL
+static void mptcp_release_cb_split(struct sock *sk)
+	__must_hold(&sk->sk_lock.slock)
+{
+	release_cb(sk, true);
+}
+#endif
 
 /* MP_JOIN client subflow must wait for 4th ack before sending any data:
  * TCP can't schedule delack timer before the subflow is fully established.
@@ -4285,7 +4478,9 @@ out:
 }
 
 #ifdef CONFIG_BPF_SYSCALL
-/* mptcp_prot with the send that splits its copy, see mptcp_set_copy(). */
+/* mptcp_prot with the send and the release callback that split, see
+ * mptcp_set_copy() and mptcp_set_take().
+ */
 static struct proto mptcp_copy_prot;
 #endif
 
@@ -4889,6 +5084,7 @@ void __init mptcp_proto_init(void)
 #ifdef CONFIG_BPF_SYSCALL
 	mptcp_copy_prot = mptcp_prot;
 	mptcp_copy_prot.sendmsg = mptcp_sendmsg_split;
+	mptcp_copy_prot.release_cb = mptcp_release_cb_split;
 #endif
 
 	inet_register_protosw(&mptcp_protosw);
@@ -4967,42 +5163,74 @@ int __init mptcp_proto_v6_init(void)
 #ifdef CONFIG_BPF_SYSCALL
 	mptcp_v6_copy_prot = mptcp_v6_prot;
 	mptcp_v6_copy_prot.sendmsg = mptcp_sendmsg_split;
+	mptcp_v6_copy_prot.release_cb = mptcp_release_cb_split;
 #endif
 	return 0;
 }
 #endif
 
 #ifdef CONFIG_BPF_SYSCALL
+static void mptcp_set_split(struct mptcp_sock *msk);
+
 /**
  * mptcp_set_copy() - split, or stop splitting, the copy of a connection's sends
  * @msk: the connection
  * @conf: SOCK_COPY_CONF() of its sends, or 0 for none
  *
  * A connection that asks for a split has the protocol it was made with in
- * every respect but its send, which is the one that splits the copy; one that
- * asks for nothing has the protocol it was made with, and runs the send as
- * compiled.
+ * every respect but its send and its release callback, which are the ones
+ * that split, see mptcp_set_split(). One that never asked has the protocol it
+ * was made with, and runs them as compiled.
  */
 void mptcp_set_copy(struct mptcp_sock *msk, u32 conf)
 {
+	WRITE_ONCE(msk->copy, conf);
+	mptcp_set_split(msk);
+}
+
+/**
+ * mptcp_set_take() - leave, or stop leaving, the pushes of a connection's
+ * sends to the takes of its subflows
+ * @msk: the connection
+ * @take: whether to
+ *
+ * A send of a connection that asks does not push. It starts a take for each
+ * subflow that the scheduler picks, and the extension that is attached places
+ * the take at a BPF thread, which pushes the subflow's data, see
+ * net/mptcp/take.c. The sender does not take the lock of such a subflow. It
+ * pushes a subflow that the extension leaves to it, as before.
+ */
+void mptcp_set_take(struct mptcp_sock *msk, bool take)
+{
+	WRITE_ONCE(msk->take, take);
+	mptcp_set_split(msk);
+}
+
+/* Give a connection that asks for a split the protocol that splits.
+ *
+ * A connection keeps that protocol when it stops asking. A send of it may be
+ * on its way then, and the release callback of the protocol ends what such a
+ * send began, see take_sending. With nothing asked for, the send and the
+ * release callback of the protocol do what the native ones do.
+ */
+static void mptcp_set_split(struct mptcp_sock *msk)
+{
 	struct sock *sk = (struct sock *)msk;
-	struct proto *prot = sk->sk_prot_creator, *native, *split;
+	struct proto *prot = sk->sk_prot_creator, *split;
 
 	/* A connection accepted from a listener that asked is made with the
 	 * protocol that splits.
 	 */
 	if (prot == &mptcp_prot || prot == &mptcp_copy_prot) {
-		native = &mptcp_prot;
 		split = &mptcp_copy_prot;
 #if IS_ENABLED(CONFIG_MPTCP_IPV6)
 	} else if (prot == &mptcp_v6_prot || prot == &mptcp_v6_copy_prot) {
-		native = &mptcp_v6_prot;
 		split = &mptcp_v6_copy_prot;
 #endif
 	} else {
 		return;
 	}
-	WRITE_ONCE(msk->copy, conf);
-	WRITE_ONCE(sk->sk_prot, conf ? split : native);
+	if (READ_ONCE(msk->copy) || READ_ONCE(msk->take))
+		WRITE_ONCE(sk->sk_prot, split);
 }
 #endif
