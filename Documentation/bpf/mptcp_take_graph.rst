@@ -166,8 +166,8 @@ kfunc                                    Kind      Nodes             Context
 A program queue that syscall programs resume with bottom halves off. The
 keeper of the kernel keeps it, see "The keeper of a queue" in
 Documentation/bpf/computation_graph.rst. It has ``MPTCP_TAKE_QUEUES``
-instances, 256, and a program names one by its index. Which thread serves an
-instance is state of the extension. The queue ``xmit`` of the TCP push has 256
+instances, 256, and a program names one by its index. The extension chooses
+the thread that serves an instance. The queue ``xmit`` of the TCP push has 256
 instances as well. So an extension that places both can give the take of a
 subflow the index of the ``xmit`` instance of its socket, which is the label
 ``tcp_sock::bpf_tx_queue`` minus one, and have one thread serve both.
@@ -182,6 +182,14 @@ subflow the index of the ``xmit`` instance of its socket, which is the label
   still pending then. The instance takes no take after that, until a program
   asks it for one again with ``bpf_mptcp_take_dequeue()``. A take that is
   suspended into it meanwhile is handed back at once.
+- Server: the BPF kthread whose body last found the instance empty, see "The
+  keeper of a queue". A thread that asks until nothing is left before it
+  parks is the server of its instance. When that body ends, the kernel takes
+  back the takes that are pending in the instance at once, and the instance
+  takes no take until a program asks it again, as after a lease. So a server
+  that ends costs a connection no wait. The lease is for a thread that lives
+  and does not ask, and for one that ends and never found the instance empty.
+  An extension that ends a thread writes nothing for this.
 
 A queue that programs resume wants a destroy function in the second slot of
 every frame. The kernel does not call the one of a take: it pushes for such a
