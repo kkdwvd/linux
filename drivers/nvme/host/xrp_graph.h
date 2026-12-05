@@ -40,8 +40,8 @@
  * in softirq when the request ended with no completion: a reset, a removal or a timeout.
  * They get no block then. Both queues take an invocation back with its destroy function when
  * they cannot take a suspension: the command cannot be issued, the address is not that of a
- * block, the chain has made NVME_XRP_MAX_HOPS reads, or the read before it failed. The
- * request then completes like one that no program has.
+ * block, the chain has made NVME_XRP_MAX_HOPS reads, the read before it failed, or the
+ * program is going away. The request then completes like one that no program has.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graph, see scripts/Makefile.computation_graph.
