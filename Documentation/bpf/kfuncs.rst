@@ -1348,6 +1348,18 @@ it uses and that can hold a parked frame all belong to one of them. With the
 maps of two it could move a frame of one program into a map of the other, where
 the kernel does not look when the first program goes.
 
+libbpf binds the programs of one object by itself. The source names the other
+program on the function of the bound one, with ``__coro_prog()`` of
+``bpf_helpers.h``, once for each program, and ``bpf_object__load()`` loads the
+named programs first::
+
+        SEC("syscall")
+        __coro_prog(entry)
+        int serve(void *ctx)
+
+``bpf_program__set_coro_prog_fd()`` and ``bpf_program__set_coro_prog_fds()``
+bind a program to programs of another object or of another process.
+
 No frame keeps its program loaded. When the last reference of the program that
 parks is gone, the kernel calls the destroy function of every frame that is
 still parked, before anything of the program is freed. For that a map which
