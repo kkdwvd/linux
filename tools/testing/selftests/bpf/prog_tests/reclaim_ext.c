@@ -9,6 +9,7 @@
  * other CPU where a subtest keeps the child running.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
@@ -23,7 +24,7 @@
 #define MB (1024UL * 1024)
 #define CHILD_SIZE (64 * MB)
 #define THP_SIZE (2 * MB)
-#define ZRAM_SIZE (256 * MB)
+#define ZRAM_SIZE (1024 * MB)
 #define ZSWAP_ENABLED "/sys/module/zswap/parameters/enabled"
 
 /* Mirror the kernel's enums in linux/bpf_reclaim.h. */
@@ -98,8 +99,14 @@ static bool swap_setup(void)
 		return false;
 	zram_id = atoi(buf);
 	snprintf(zram_dev, sizeof(zram_dev), "/dev/zram%d", zram_id);
+	/* A measurement may ask for another compressor than the default of the kernel. */
+	if (getenv("RECLAIM_EXT_COMP")) {
+		snprintf(buf, sizeof(buf), "/sys/block/zram%d/comp_algorithm", zram_id);
+		if (!ASSERT_OK(write_file(buf, getenv("RECLAIM_EXT_COMP")), "zram compressor"))
+			return false;
+	}
 	snprintf(buf, sizeof(buf), "/sys/block/zram%d/disksize", zram_id);
-	if (!ASSERT_OK(write_file(buf, "256M"), "zram disksize"))
+	if (!ASSERT_OK(write_file(buf, "1024M"), "zram disksize"))
 		return false;
 	hdr = calloc(1, page_size);
 	if (!ASSERT_OK_PTR(hdr, "swap header"))
@@ -248,8 +255,23 @@ struct child {
 
 enum {
 	CHILD_PAGEOUT = 'p', CHILD_TOUCH = 't', CHILD_LOOP = 'l', CHILD_STRESS = 's',
-	CHILD_SPIN = 'r',
+	CHILD_SPIN = 'r', CHILD_WORK = 'w',
 };
+
+/*
+ * What the test and the workers of a child share: the work that each worker has done, and
+ * whether the workers touch the memory that is reclaimed.
+ */
+#define MAX_WORKERS 15
+struct work_shared {
+	volatile __u64 ops[MAX_WORKERS];
+	volatile __u64 touches[MAX_WORKERS];
+	volatile __u64 touch_ns[MAX_WORKERS];
+	volatile __u64 touch_max_ns[MAX_WORKERS];
+	volatile int warm_us;
+	volatile size_t warm_size;
+};
+static struct work_shared *work;
 
 static void fill(__u64 *w, size_t size)
 {
@@ -299,6 +321,72 @@ static void *spinner(void *arg)
 	return NULL;
 }
 
+/*
+ * A worker of the child: a thread on a CPU of its own that runs without a pause. It adds to
+ * random words of a buffer of its own, which is locked in memory, so its work is what a
+ * flush of its TLB costs it and nothing of it is reclaimed. With work->warm_us set, it also
+ * writes to a random page of the first work->warm_size bytes of the memory of the child
+ * every so many microseconds: a page that reclaim took comes back with a fault, and a
+ * folio that reclaim holds locked makes the worker wait.
+ */
+#define WORK_HOT (8 * MB)
+
+struct worker_arg {
+	int idx;
+	char *p;
+	size_t size;
+};
+
+static __u64 now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static void *worker(void *arg)
+{
+	struct worker_arg *a = arg;
+	__u64 x = 0x9e3779b97f4a7c15ULL * (a->idx + 1), ops = 0, touches = 0, due = now_ns();
+	size_t words = WORK_HOT / sizeof(__u64), pages;
+	__u64 *hot, t0, t1, spent = 0, slowest = 0;
+	int i;
+
+	pin(1 + a->idx);
+	hot = mmap(NULL, WORK_HOT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (hot == MAP_FAILED || mlock(hot, WORK_HOT))
+		_exit(1);
+	for (;;) {
+		for (i = 0; i < 1024; i++) {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			hot[x % words]++;
+		}
+		ops += 1024;
+		work->ops[a->idx] = ops;
+		if (!work->warm_us) {
+			spent = slowest = 0;
+			continue;
+		}
+		t0 = now_ns();
+		if (t0 < due)
+			continue;
+		pages = (work->warm_size && work->warm_size < a->size ? work->warm_size : a->size) /
+			page_size;
+		((volatile char *)a->p)[(x >> 20) % pages * page_size]++;
+		t1 = now_ns();
+		spent += t1 - t0;
+		if (t1 - t0 > slowest)
+			work->touch_max_ns[a->idx] = slowest = t1 - t0;
+		work->touch_ns[a->idx] = spent;
+		work->touches[a->idx] = ++touches;
+		due = t1 + work->warm_us * 1000ULL;
+	}
+	return NULL;
+}
+
 /* The CPU that the next child runs on. */
 static int child_cpu = 1;
 
@@ -332,6 +420,18 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 			if (pthread_create(&t, NULL, spinner, NULL))
 				_exit(1);
 			break;
+		case CHILD_WORK: {
+			/* A worker on every CPU but that of the test. */
+			static struct worker_arg args[MAX_WORKERS];
+			int i;
+
+			for (i = 0; i < nr_cpus - 1 && i < MAX_WORKERS; i++) {
+				args[i] = (struct worker_arg){ i, p, size };
+				if (pthread_create(&t, NULL, worker, &args[i]))
+					_exit(1);
+			}
+			break;
+		}
 		case CHILD_LOOP:
 			for (;;) {
 				madvise(p, size, MADV_PAGEOUT);
@@ -929,8 +1029,9 @@ static void scan_one(__u32 list, int k, const char *name)
 	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
 	ASSERT_GT(d.v[S_PGSTEAL], CHILD_SIZE / page_size / 2, name);
 	/* A batch has what the list has, up to k. */
+	/* The list of the LRU has 32 folios, or 64 with MGLRU. */
 	if (!list)
-		ASSERT_LE(per_flush, 32, name);
+		ASSERT_LE(per_flush, 64, name);
 	else
 		ASSERT_GE(per_flush, (list < k ? list : k) / 2, name);
 	ASSERT_LE(per_flush, k, name);
@@ -1257,6 +1358,252 @@ static void test_refused(void)
 }
 
 /*
+ * What the size of the staged batch (K) and of the list of the scan (S) cost and gain, with
+ * one task that reclaims and a child whose workers run on the other CPUs:
+ *
+ * - the megabytes that the task reclaims for each second, and for each second of its CPU;
+ * - the TLB shootdown interrupts of the guest for each megabyte;
+ * - the work of the workers while they are reclaimed from, against their work before;
+ * - the folios that waited for each flush, which is the batch in effect, and the folios
+ *   that stage (c) lost after the flush.
+ *
+ * The task makes requests to scan with lists of S folios, with an extension whose frames
+ * wait for the flush of a batch of K, and whose continuations write. Without an extension
+ * the kernel flushes once for each folio. Cold: the workers do not touch what is reclaimed.
+ * Warm: each worker writes to a random page of it every RECLAIM_EXT_WARM_US microseconds,
+ * or of its first RECLAIM_EXT_WARM_MB megabytes if that is set. A run ends when it has
+ * reclaimed the memory once, or RECLAIM_EXT_TARGET_MB megabytes if that is set: memory
+ * that the workers bring back can be reclaimed many times over.
+ *
+ * By default this runs a few sizes on little memory, as a test that the knobs work.
+ * RECLAIM_EXT_BATCH=full runs K in {1, 8, 32, 64, 128, 256, 512} by S in {0, 128, 256,
+ * 512}, and no extension by the same S, cold and warm, on RECLAIM_EXT_MB megabytes,
+ * RECLAIM_EXT_ROUNDS times each, and writes a line for each run to the file
+ * RECLAIM_EXT_OUT. RECLAIM_EXT_LOADS=cold or warm runs one of the two. RECLAIM_EXT_COMP
+ * names the compressor of the swap. It is a measurement on a kernel that was built for one,
+ * and a default kernel is not. It takes minutes, so it needs test_progs -w 0: the watchdog
+ * of test_progs interrupts a subtest after two minutes.
+ */
+static long long tlb_shootdowns(void)
+{
+	static char buf[65536];
+	long long sum = 0;
+	char *line, *tok;
+	ssize_t n, len = 0;
+	int fd;
+
+	fd = open("/proc/interrupts", O_RDONLY);
+	if (fd < 0)
+		return -1;
+	/* A read gives a part of the file. */
+	while (len < sizeof(buf) - 1 && (n = read(fd, buf + len, sizeof(buf) - 1 - len)) > 0)
+		len += n;
+	close(fd);
+	if (!len)
+		return -1;
+	buf[len] = 0;
+	line = strstr(buf, "TLB:");
+	if (!line)
+		return -1;
+	line += 4;
+	*strchrnul(line, '\n') = 0;
+	for (tok = strtok(line, " "); tok && isdigit(*tok); tok = strtok(NULL, " "))
+		sum += atoll(tok);
+	return sum;
+}
+
+static __u64 work_sum(volatile __u64 *v)
+{
+	__u64 sum = 0;
+	int i;
+
+	for (i = 0; i < MAX_WORKERS; i++)
+		sum += v[i];
+	return sum;
+}
+
+static double thread_cpu(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static __u64 work_max(volatile __u64 *v)
+{
+	__u64 max = 0;
+	int i;
+
+	for (i = 0; i < MAX_WORKERS; i++)
+		max = v[i] > max ? v[i] : max;
+	return max;
+}
+
+struct batch_run {
+	double mb, secs, cpu, ipis, work_pct, k_eff, touch_us, touch_max_us;
+	__u64 touches, gathered, flushes, lost_lock, lost_mapped, lost_kept, resumed;
+};
+
+static size_t batch_warm_size, batch_target;
+
+static bool batch_one(bool ext, int k, __u32 list, int warm_us, size_t size, struct batch_run *r)
+{
+	struct scan_args args = { .list = list, .swappiness = -1 };
+	__u64 target = (batch_target ?: size) / page_size, done = 0, ops0, ops1, t0, t1, tch0, tns0;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	long long ipis0, ipis1;
+	double base, during, cpu0;
+	struct child c;
+	bool ok = false;
+	int i, idle = 0;
+
+	memset(r, 0, sizeof(*r));
+	counts_reset(MODE_GATHER_WRITE);
+	skel->bss->gather_k = k;
+	memset(work, 0, sizeof(*work));
+	if (!child_start(&c, size, false) || !child_do(&c, CHILD_WORK))
+		goto out;
+	if (ext) {
+		link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_gather);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	/* The work of the workers before they are reclaimed from. */
+	usleep(100 * 1000);
+	work->warm_size = batch_warm_size;
+	work->warm_us = warm_us;
+	ops0 = work_sum(work->ops);
+	t0 = now_ns();
+	usleep(200 * 1000);
+	base = (work_sum(work->ops) - ops0) * 1e9 / (now_ns() - t0);
+
+	ipis0 = tlb_shootdowns();
+	tch0 = work_sum(work->touches);
+	tns0 = work_sum(work->touch_ns);
+	memset((void *)work->touch_max_ns, 0, sizeof(work->touch_max_ns));
+	ops0 = work_sum(work->ops);
+	cpu0 = thread_cpu();
+	t0 = now_ns();
+	for (i = 0; i < 65536 && done < target && idle < 3; i++) {
+		args.nr_pages = target - done;
+		if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, "scan"))
+			goto out;
+		done += skel->bss->scan_reclaimed;
+		idle = skel->bss->scan_reclaimed ? 0 : idle + 1;
+	}
+	t1 = now_ns();
+	r->cpu = thread_cpu() - cpu0;
+	ops1 = work_sum(work->ops);
+	ipis1 = tlb_shootdowns();
+	r->touches = work_sum(work->touches) - tch0;
+	r->touch_us = r->touches ? (work_sum(work->touch_ns) - tns0) / 1e3 / r->touches : 0;
+	r->touch_max_us = work_max(work->touch_max_ns) / 1e3;
+	r->secs = (t1 - t0) / 1e9;
+	r->mb = done * (double)page_size / MB;
+	during = (ops1 - ops0) / r->secs;
+	r->work_pct = base > 0 ? 100 * during / base : 0;
+	r->ipis = r->mb > 0 ? (ipis1 - ipis0) / r->mb : 0;
+	if (ext) {
+		st = ext_stats();
+		r->gathered = st->gathered;
+		r->flushes = st->flushes_full + st->flushes_end + st->flushes_early + st->flushed;
+		r->k_eff = r->flushes ? (double)r->gathered / r->flushes : 0;
+		r->lost_lock = st->relock_failed;
+		r->lost_mapped = st->relock_mapped;
+		r->lost_kept = st->relock_kept;
+		r->resumed = st->resumed;
+	}
+	ok = r->mb > 0;
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	return ok;
+}
+
+static void batch_line(FILE *f, const char *load, bool ext, int k, __u32 list, int round,
+		       const struct batch_run *r)
+{
+	fprintf(f, "%s\t%s\t%d\t%u\t%d\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.2f\t%llu\t%llu\t"
+		"%llu\t%llu\t%llu\t%llu\t%llu\t%.1f\t%.0f\n", load, ext ? "ext" : "none",
+		ext ? k : 1, list, round, r->mb, r->mb / r->secs, r->cpu > 0 ? r->mb / r->cpu : 0,
+		r->ipis, r->work_pct, r->k_eff, r->gathered, r->flushes, r->resumed, r->lost_lock,
+		r->lost_mapped, r->lost_kept, r->touches, r->touch_us, r->touch_max_us);
+	fflush(f);
+}
+
+static void test_batch_cost(void)
+{
+	static const int ks[] = { 1, 8, 32, 64, 128, 256, 512 };
+	static const __u32 lists[] = { 0, 128, 256, 512 };
+	bool full = getenv("RECLAIM_EXT_BATCH") && !strcmp(getenv("RECLAIM_EXT_BATCH"), "full");
+	int rounds = getenv("RECLAIM_EXT_ROUNDS") ? atoi(getenv("RECLAIM_EXT_ROUNDS")) : 1;
+	int warm_us = getenv("RECLAIM_EXT_WARM_US") ? atoi(getenv("RECLAIM_EXT_WARM_US")) : 400;
+	size_t size = (getenv("RECLAIM_EXT_MB") ? atoi(getenv("RECLAIM_EXT_MB")) : 32) * MB;
+	FILE *f = getenv("RECLAIM_EXT_OUT") ? fopen(getenv("RECLAIM_EXT_OUT"), "w") : NULL;
+	const char *loads = getenv("RECLAIM_EXT_LOADS");
+	struct batch_run r;
+	int warm, round, i, j;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	work = mmap(NULL, sizeof(*work), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS,
+		    -1, 0);
+	if (!ASSERT_NEQ(work, MAP_FAILED, "mmap"))
+		return;
+	if (!f)
+		f = stderr;
+	fprintf(f, "load\text\tK\tS\tround\tMB\tMB/s\tMB/cpu-s\tIPIs/MB\twork%%\tK_eff\t"
+		"gathered\tflushes\tresumed\tlost_lock\tlost_mapped\tlost_kept\ttouches\t"
+		"touch_us\ttouch_max_us\n");
+	if (getenv("RECLAIM_EXT_WARM_MB"))
+		batch_warm_size = atoi(getenv("RECLAIM_EXT_WARM_MB")) * MB;
+	if (getenv("RECLAIM_EXT_TARGET_MB"))
+		batch_target = atoi(getenv("RECLAIM_EXT_TARGET_MB")) * MB;
+	for (warm = 0; warm < (full ? 2 : 1); warm++) {
+		const char *load = warm ? "warm" : "cold";
+
+		if (full && loads && strcmp(loads, load))
+			continue;
+		for (round = 0; round < rounds; round++) {
+			for (j = 0; j < (full ? ARRAY_SIZE(lists) : 1); j++)
+				if (ASSERT_TRUE(batch_one(false, 1, lists[j], warm ? warm_us : 0, size,
+							  &r), load))
+					batch_line(f, load, false, 1, lists[j], round, &r);
+			if (!full) {
+				/* The knobs work: larger batches with a larger K and S. */
+				double k64, k256;
+
+				if (!ASSERT_TRUE(batch_one(true, 64, 0, 0, size, &r), "K 64"))
+					break;
+				batch_line(f, load, true, 64, 0, round, &r);
+				k64 = r.k_eff;
+				if (!ASSERT_TRUE(batch_one(true, 256, 256, 0, size, &r), "K 256"))
+					break;
+				batch_line(f, load, true, 256, 256, round, &r);
+				k256 = r.k_eff;
+				ASSERT_GT(k64, 8, "batch in effect, K 64");
+				ASSERT_GT(k256, k64, "batch in effect, K 256 and S 256");
+				continue;
+			}
+			for (j = 0; j < ARRAY_SIZE(lists); j++)
+				for (i = 0; i < ARRAY_SIZE(ks); i++)
+					if (ASSERT_TRUE(batch_one(true, ks[i], lists[j],
+								  warm ? warm_us : 0, size, &r),
+							load))
+						batch_line(f, load, true, ks[i], lists[j], round, &r);
+		}
+	}
+	if (f != stderr)
+		fclose(f);
+	munmap(work, sizeof(*work));
+	work = NULL;
+}
+
+/*
  * What a folio costs the scanning task: the time of the writer of memory.reclaim for each
  * page that was reclaimed. Without an extension, with the null extension directly and
  * through its struct_ops member, with a flush for each folio, and with a folio() that
@@ -1393,6 +1740,8 @@ void serial_test_reclaim_ext(void)
 		test_refused();
 	if (test__start_subtest("cost"))
 		test_cost();
+	if (test__start_subtest("batch_cost"))
+		test_batch_cost();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
