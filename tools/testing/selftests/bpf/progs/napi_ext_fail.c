@@ -2,7 +2,8 @@
 /*
  * Programs that the verifier does not load because they leave the computation graph of the
  * path "napi", see net/core/napi_graph.h. Each struct_ops program has a map of its own, so
- * that the programs load one at a time. See prog_tests/napi_ext.c.
+ * that the programs load one at a time. One program is loaded: it shows what a destroy
+ * function may do for both queues. See prog_tests/napi_ext.c.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -14,6 +15,9 @@
 extern void *bpf_coro_frame_alloc_napi(__u64 size, struct napi_struct *napi) __ksym;
 extern void *bpf_coro_frame_alloc(__u64 size, void *ctx) __ksym;
 extern void bpf_napi_enqueue_softirq(void *frame) __ksym;
+extern bool bpf_napi_enqueue_thread(void *frame) __ksym;
+extern struct bpf_napi_cont *bpf_napi_dequeue(__u32 napi_id) __ksym;
+extern void bpf_napi_drop(struct bpf_napi_cont *cont) __ksym;
 extern void bpf_napi_poll_native(struct napi_struct *napi) __ksym;
 extern void bpf_napi_poll_at(struct napi_struct *napi, __u32 where) __ksym;
 extern int bpf_napi_poll_run(struct napi_struct *napi) __ksym;
@@ -344,9 +348,223 @@ void BPF_PROG(destroy_polls, struct napi_struct *napi, __u32 reason)
 }
 EXT(destroy_polls);
 
+/* The destroy function that follows the graph at every node: it hands the poll back. */
+static __noinline __used void destroy_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_napi_poll_native((struct napi_struct *)f[2]);
+}
+
+/* The frame of a poll for the queue "thread", or NULL with the invocation ended */
+static __always_inline __u64 *thread_frame_of(struct napi_struct *napi, void *resume)
+{
+	__u64 *f = frame_of(napi, resume);
+
+	if (f)
+		f[1] = (__u64)destroy_fn;
+	return f;
+}
+
 /*
- * The kfuncs are registered for XDP programs, which is the type that a continuation is
- * verified as. An XDP program has no invocation of the path, and holds no NAPI.
+ * The queue "thread" declines where no thread takes the poll. The NAPI is the program's
+ * then, and the entry returns with it.
+ */
+SEC("struct_ops/schedule")
+__failure __msg("Unreleased reference")
+void BPF_PROG(thread_ignored, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = thread_frame_of(napi, poll_fn);
+
+	if (f)
+		bpf_napi_enqueue_thread(f);
+}
+EXT(thread_ignored);
+
+/* Programs resume the frames of the queue "thread", so each has a destroy function. */
+SEC("struct_ops/schedule")
+__failure __msg("parked coro_frame has no destroy function in its second slot")
+void BPF_PROG(thread_no_destroy, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = frame_of(napi, poll_fn);
+
+	if (f && !bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_no_destroy);
+
+/* The queue "thread" keeps a frame in the NAPI. A frame of the program is not there. */
+SEC("struct_ops/schedule")
+__failure __msg("deferred coro_frame is not in memory of a host for the kernel to keep it in")
+void BPF_PROG(thread_cached, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = bpf_coro_frame_alloc(32, NULL);
+
+	if (!f) {
+		bpf_napi_poll_native(napi);
+		return;
+	}
+	f[0] = (__u64)poll_fn;
+	f[1] = (__u64)destroy_fn;
+	f[2] = (__u64)napi;
+	f[3] = 0;
+	if (!bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_cached);
+
+/* The continuation that a thread calls returns with the invocation. */
+SEC("struct_ops/schedule")
+__failure __msg("Unreleased reference")
+void BPF_PROG(thread_cont_keeps, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = thread_frame_of(napi, no_poll_fn);
+
+	if (f && !bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_cont_keeps);
+
+/* The destroy function returns with the invocation. A program can call it. */
+SEC("struct_ops/schedule")
+__failure __msg("Unreleased reference")
+void BPF_PROG(thread_destroy_keeps, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = frame_of(napi, poll_fn);
+
+	if (!f)
+		return;
+	f[1] = (__u64)no_poll_fn;
+	if (!bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_destroy_keeps);
+
+/*
+ * A program calls the destroy function of a frame of the queue "thread" in place of the
+ * continuation, so the function is checked at "due". It may poll there, see
+ * progs/napi_ext.c. It cannot name a queue for the poll: softirq or a thread has got to the
+ * NAPI, and bpf_napi_poll_at() has no edge from "due".
+ */
+static __noinline __used void destroy_places_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_napi_poll_at((struct napi_struct *)f[2], BPF_NAPI_SOFTIRQ);
+}
+
+SEC("struct_ops/schedule")
+__failure
+__msg("kfunc bpf_napi_poll_at cannot be called while the invocation is at node due of path napi")
+void BPF_PROG(thread_destroy_places, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = frame_of(napi, poll_fn);
+
+	if (!f)
+		return;
+	f[1] = (__u64)destroy_places_fn;
+	if (!bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_destroy_places);
+
+/*
+ * The destroy function that polls is for the queue "thread" alone. Where that queue
+ * declines and the frame goes to the queue "softirq" as it is, the function is checked at
+ * "owed" as well.
+ */
+SEC("struct_ops/schedule")
+__failure
+__msg("kfunc bpf_napi_poll_run cannot be called while the invocation is at node owed of path napi")
+void BPF_PROG(thread_destroy_polls_declined, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = frame_of(napi, poll_fn);
+
+	if (!f)
+		return;
+	f[1] = (__u64)destroy_polls_fn;
+	if (!bpf_napi_enqueue_thread(f))
+		bpf_napi_enqueue_softirq(f);
+}
+EXT(thread_destroy_polls_declined);
+
+/*
+ * One destroy function serves both queues if it hands the poll back: that end has an edge
+ * from every node. This is the frame of a coroutine that a compiler made, whose destroy
+ * function does not know which queue took the frame.
+ */
+SEC("struct_ops/schedule")
+__success
+void BPF_PROG(thread_destroy_hands_back, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = thread_frame_of(napi, poll_fn);
+
+	if (f && !bpf_napi_enqueue_thread(f))
+		bpf_napi_enqueue_softirq(f);
+}
+EXT(thread_destroy_hands_back);
+
+/* The continuation suspends the poll for a thread once more. No edge leaves "due" for a queue. */
+static __noinline __used void thread_again_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	if (!bpf_napi_enqueue_thread(frame))
+		bpf_napi_poll_native((struct napi_struct *)f[2]);
+}
+
+SEC("struct_ops/schedule")
+__failure
+__msg("kfunc bpf_napi_enqueue_thread cannot suspend the invocation at node due of path napi")
+void BPF_PROG(thread_cont_enqueues, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = thread_frame_of(napi, thread_again_fn);
+
+	if (f && !bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_cont_enqueues);
+
+/*
+ * The continuation that a thread calls polls the NAPI natively. That kfunc sleeps, and a
+ * continuation of the queue "thread" runs with bottom halves off.
+ */
+static __noinline __used void thread_sleeps_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_napi_poll(1, 0);
+	bpf_napi_poll_run((struct napi_struct *)f[2]);
+}
+
+SEC("struct_ops/schedule")
+__failure __msg("program must be sleepable to call sleepable kfunc bpf_napi_poll")
+void BPF_PROG(thread_cont_sleeps, struct napi_struct *napi, __u32 reason)
+{
+	__u64 *f = thread_frame_of(napi, thread_sleeps_fn);
+
+	if (f && !bpf_napi_enqueue_thread(f))
+		bpf_napi_poll_native(napi);
+}
+EXT(thread_cont_sleeps);
+
+/* Syscall programs serve the queue "thread". The entry is none, and has no kfunc for it. */
+SEC("struct_ops/schedule")
+__failure __msg("calling kernel function bpf_napi_dequeue is not allowed")
+void BPF_PROG(entry_dequeues, struct napi_struct *napi, __u32 reason)
+{
+	struct bpf_napi_cont *cont = bpf_napi_dequeue(napi->napi_id);
+
+	if (cont)
+		bpf_napi_drop(cont);
+	bpf_napi_poll_native(napi);
+}
+EXT(entry_dequeues);
+
+/*
+ * The kfuncs are registered for XDP programs and for syscall programs, which are the types
+ * that a continuation is verified as. An XDP program has no invocation of the path, and
+ * holds no NAPI. See progs/napi_ext_thread_fail.c for syscall programs.
  */
 SEC("xdp")
 __failure __msg("release function bpf_napi_poll_run expects referenced PTR_TO_BTF_ID passed to R1")
