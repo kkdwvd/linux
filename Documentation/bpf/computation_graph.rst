@@ -257,7 +257,9 @@ to, and ``coro_prog_fds`` with ``coro_prog_cnt`` names up to 8. The program
 holds each of them for as long as it is loaded. So one program can serve the
 continuations of several programs, for example the program that a thread of
 an executor runs. The dequeue kfunc gives it no continuation of a program
-that it is not bound to.
+that it is not bound to. With libbpf the source of a program names the
+programs of its object that it is bound to, with ``__coro_prog()``, and the
+object loads them first.
 
 A queue with ``BPF_COMPUTE_Q_SLEEPS`` is served where code may sleep. The
 resume functions of its continuations are verified as code that may sleep,

@@ -393,9 +393,13 @@ LIBBPF_API void bpf_program__set_ifindex(struct bpf_program *prog,
  * program loaded for as long as this one is, and lets this one use the maps
  * that hold the frames.
  *
- * The other program is loaded already, so a program of the same object has
- * the load strategy BPF_PROG_LOAD_STRATEGY_MANUAL and is loaded with
- * bpf_program__load() once the object is.
+ * The other program is loaded already: it is a program of another object or
+ * of another process. A program of the same object is named in the source of
+ * the BPF program instead, with **__coro_prog()** of bpf_helpers.h, and
+ * **bpf_object__load()** loads it first and binds the program to it. The
+ * program is bound to the programs that its source names and to those that
+ * are set here. A program that the source names and that is not to be loaded
+ * is left out.
  *
  * @param prog BPF program to bind, which is not loaded yet
  * @param coro_prog_fd file descriptor of the program to bind it to, 0 for
