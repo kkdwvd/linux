@@ -380,3 +380,42 @@ int assign_sock(struct bpf_sock_ops *skops)
 	__sync_fetch_and_add(&assigned, 1);
 	return 1;
 }
+
+/*
+ * The pushes of the socket of the test that the keeper gave back out of the queue "xmit", by
+ * cause: the tracepoint of kernel/bpf/coro_queue.c. The test attaches the program where it
+ * asks why a push came back.
+ */
+__u64 back_lease, back_close, back_server, back_other;
+
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(given_back, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char path[] = "tcp_tx";
+	const struct tcp_bpf_tx_ext *ext;
+	char graph[8];
+
+	/* Other paths have queues of their own, and the keeper says the same for them. */
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0 ||
+	    bpf_strncmp(graph, sizeof(path), path))
+		return 0;
+	/* The link is in what its socket lends the path. */
+	ext = container_of(link, struct tcp_bpf_tx_ext, link);
+	if (BPF_CORE_READ(ext, sk, __sk_common.skc_num) != port)
+		return 0;
+	switch (cause) {
+	case BPF_CORO_QUEUE_LEASE:
+		__sync_fetch_and_add(&back_lease, 1);
+		break;
+	case BPF_CORO_QUEUE_CLOSE:
+		__sync_fetch_and_add(&back_close, 1);
+		break;
+	case BPF_CORO_QUEUE_SERVER:
+		__sync_fetch_and_add(&back_server, 1);
+		break;
+	default:
+		__sync_fetch_and_add(&back_other, 1);
+	}
+	return 0;
+}

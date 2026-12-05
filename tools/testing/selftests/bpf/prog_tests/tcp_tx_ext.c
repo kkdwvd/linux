@@ -342,6 +342,59 @@ out:
 }
 
 /*
+ * The executor ends with a push pending in its queue. The keeper gives the push back then,
+ * with the cause "server", and the kernel pushes: the data does not wait for its lease, which
+ * is a second. The tracepoint of the keeper says why the push came back. The queue takes no
+ * push from then on, as after a lease, until a program asks it for a continuation again.
+ */
+static void test_server(void)
+{
+	__u64 resumed = skel->bss->resumed, enqueued = skel->bss->enqueued;
+	__u64 lease, ended;
+	struct bpf_link *back;
+
+	back = bpf_program__attach(skel->progs.given_back);
+	if (!ASSERT_OK_PTR(back, "attach given_back"))
+		return;
+	/* The thread asks the queue, finds nothing and parks. The entry gives it no wake. */
+	if (!start_executor())
+		goto out;
+	lease = skel->bss->back_lease;
+	ended = skel->bss->back_server;
+	set_mode(MODE_ENQUEUE, CONT_PUSH);
+	if (send_byte()) {
+		run(skel->progs.stop_executor);
+		goto out;
+	}
+	ASSERT_FALSE(arrives(1, 200), "waits");
+	ASSERT_EQ(run(skel->progs.stop_executor), 0, "stop_executor");
+	/* The lease of the push has more than half a second left. */
+	ASSERT_TRUE(arrives(1, 500), "arrives at the end of the executor");
+	ASSERT_EQ(skel->bss->back_server, ended + 1, "given back for the end of the executor");
+	ASSERT_EQ(skel->bss->back_lease, lease, "given back for the lease");
+	ASSERT_EQ(skel->bss->resumed, resumed, "resumed");
+
+	/* The entry suspends as before, and the queue hands the push back at once. */
+	if (send_byte())
+		goto out;
+	ASSERT_TRUE(arrives(1, 300), "arrives while stalled");
+	ASSERT_EQ(skel->bss->enqueued, enqueued + 2, "enqueued");
+	ASSERT_EQ(skel->bss->back_server, ended + 1, "given back, stalled");
+
+	/* A program looks at the queue. It finds nothing, and the queue is in service again. */
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 0, "take_resume, empty");
+	if (send_byte())
+		goto out;
+	ASSERT_FALSE(arrives(1, 300), "waits again");
+	ASSERT_EQ(run_queue(skel->progs.take_resume, QUEUE), 1, "take_resume");
+	ASSERT_TRUE(arrives(1, 300), "arrives");
+	ASSERT_EQ(skel->bss->resumed, resumed + 1, "resumed after the stall");
+out:
+	set_mode(MODE_INLINE, CONT_PUSH);
+	bpf_link__destroy(back);
+}
+
+/*
  * The extension is detached with a push pending. The kernel takes the push back and
  * pushes. Sockets with a label push for themselves after that: no thread serves the xmit
  * queue of net/ipv4/tcp_bpf_tx.c.
@@ -394,6 +447,7 @@ static const struct {
 	{ "lease", test_lease },
 	{ "owned", test_owned },
 	{ "throw", test_throw },
+	{ "server", test_server },
 };
 
 /*
