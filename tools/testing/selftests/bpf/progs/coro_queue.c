@@ -754,3 +754,10 @@ int queue_stalled(void *ctx)
 {
 	return bpf_testmod_item_stalled(queue, key);
 }
+
+/* The number of items that wait in the instance of @queue for @key, read under its lock. */
+SEC("syscall")
+int queue_look(void *ctx)
+{
+	return bpf_testmod_item_look(queue, key);
+}

@@ -151,6 +151,14 @@ static int stalled(struct coro_queue *skel, __u32 queue, __u32 key)
 	return run(skel->progs.queue_stalled);
 }
 
+/* The same number, read under the lock of the instance. */
+static int look(struct coro_queue *skel, __u32 queue, __u32 key)
+{
+	skel->bss->queue = queue;
+	skel->bss->key = key;
+	return run(skel->progs.queue_look);
+}
+
 /* For how long the oldest item in the batch of @key has waited, in ns. */
 static __u64 batch_age(struct coro_queue *skel, __u32 key)
 {
@@ -1190,6 +1198,7 @@ static void test_back(struct coro_queue *skel)
  * What the module reads of an instance. The age of a batch is the time for which its oldest
  * item has waited, and 0 if it has none: it drops when that item leaves. An instance is
  * stalled from the end of its server until a program asks it, or until the module opens it.
+ * A look under the lock of an instance finds the items that wait in it.
  */
 static void test_reads(struct coro_queue *skel)
 {
@@ -1197,6 +1206,7 @@ static void test_reads(struct coro_queue *skel)
 
 	ASSERT_EQ(batch_age(skel, 0), 0, "age empty");
 	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled empty");
+	ASSERT_EQ(look(skel, BATCH, 0), 0, "look empty");
 	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 0), "run_item"))
 		return;
 	usleep(AGE_GAP_MS * 1000);
@@ -1206,13 +1216,19 @@ static void test_reads(struct coro_queue *skel)
 	ASSERT_GE(age, AGE_GAP_NS, "age of the oldest");
 	ASSERT_LT(age, ITEM_LOAN_MS * 1000000ULL, "age below the lease");
 	ASSERT_EQ(batch_age(skel, 1), 0, "age other key");
+	ASSERT_EQ(look(skel, BATCH, 0), 2, "look");
+	ASSERT_EQ(look(skel, BATCH, 1), 0, "look other key");
+	ASSERT_EQ(look(skel, SHELF, 0), 0, "look other queue");
+	ASSERT_EQ(look(skel, 3, 0), -EINVAL, "look no such queue");
 	/* The oldest item leaves, and the age is that of the item that came later. */
 	ASSERT_EQ(take(skel, skel->progs.take_batch_aged, 0), 0, "take_batch_aged");
 	ASSERT_GE(skel->bss->age_before, age, "age before");
 	ASSERT_GT(skel->bss->age_after, 0, "age after");
 	ASSERT_LE(skel->bss->age_after + AGE_GAP_NS / 2, skel->bss->age_before, "age dropped");
+	ASSERT_EQ(look(skel, BATCH, 0), 1, "look after one left");
 	ASSERT_EQ(take(skel, skel->progs.take_batch_aged, 0), 0, "take_batch_aged last");
 	ASSERT_EQ(skel->bss->age_after, 0, "age after the last");
+	ASSERT_EQ(look(skel, BATCH, 0), 0, "look after the last");
 	ASSERT_EQ(item_result(skel, 0), DONE, "result");
 	ASSERT_EQ(item_result(skel, 1), DONE, "result later");
 
