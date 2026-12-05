@@ -83,9 +83,36 @@ static inline void bpf_coro_frames_free(struct bpf_prog *prog)
 {
 }
 
+/*
+ * What the code of a queue calls on a frame, so that it builds without an #ifdef. No program
+ * runs, so no frame is suspended and none of them is reached with one.
+ */
+static inline struct bpf_prog *bpf_coro_frame_prog(void *frame)
+{
+	return NULL;
+}
+
 static inline bool bpf_coro_run(void *frame)
 {
 	return false;
+}
+
+static inline bool bpf_coro_keep(void *frame)
+{
+	return false;
+}
+
+static inline bool bpf_coro_destroy(void *frame)
+{
+	return false;
+}
+
+static inline void bpf_coro_destroy_later(void *frame, struct llist_head *list)
+{
+}
+
+static inline void bpf_coro_destroy_list(struct llist_head *list)
+{
 }
 
 static inline bool bpf_coro_is_parked_dtor(void (*dtor)(void *))
