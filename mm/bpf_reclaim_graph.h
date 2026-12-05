@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The computation graphs of reclaim: the path of a folio, and the path of a request to scan.
+ * The computation graphs of reclaim: the path of a folio, the path of a request to scan, and
+ * the path of a piece of a large folio.
  *
  * The path "reclaim_folio" is the way of one anonymous folio from its unmap to its end.
  * shrink_folio_list() works in three stages. Stage (a) locks a folio, decides, adds it to
@@ -44,6 +45,10 @@
  *	- bpf_reclaim_enqueue() suspends the frame of the folio into the queue "exec" of a
  *	  key, in the scanning task only. An executor takes the continuation out and calls
  *	  it at "ready". It declines if the queue of the key does not take the folio.
+ *	- bpf_reclaim_write_cut() is bpf_reclaim_write() with the store of a large folio
+ *	  in zswap cut into pieces, in the scanning task only. Each piece is an invocation
+ *	  of the path "reclaim_piece". The kfunc returns when every piece is stored, with
+ *	  the folio at "written", see below.
  *	- bpf_reclaim_finish() gives the folio to the kernel's own path, as above.
  *	- bpf_reclaim_keep() puts the folio back on the LRU.
  *
@@ -88,6 +93,32 @@
  * folio that a program suspended runs code of the program once more: its continuation, or
  * its destroy function. The destroy function runs only where the kernel takes a folio back,
  * and a folio that its code ends pays nothing for it.
+ *
+ * The cut. A large folio is stored in zswap page by page, 512 pages for a folio of 2 MB,
+ * and the folio stays locked for that long. bpf_reclaim_write_cut() lets several tasks
+ * store ranges of the pages at the same time. It is the write of the folio, an edge from
+ * "ready" to "written", so a folio is cut after its flush: in folio() after
+ * bpf_reclaim_flush(), or in a continuation that waited in "gather". A large folio is
+ * unmapped and flushed once, like every folio of the staged batch, and its pieces are work
+ * after the flush. The kfunc does what pageout() does before the store, cuts the pages into
+ * pieces, and enters bpf_reclaim_ops.piece() for each. Then it joins them. The scanning
+ * task stores the pieces that were left to it, takes back and stores those that still wait
+ * in a queue, and waits for those that executors have in their hands. Then the store and
+ * the write end as pageout() ends them. Only the scanning task cuts: the join is its own,
+ * and the folio does not leave the task while pieces are open.
+ *
+ * The pieces borrow the lock of their folio, because they are stored under it. Pieces are
+ * open inside bpf_reclaim_write_cut() and nowhere else. So the kfunc is their join, and no
+ * other edge that releases the lock has a piece to wait for. A folio that is not cut pays
+ * nothing for the pieces: its edges and its end run the code that they run without them.
+ *
+ * Pieces are for zswap alone. The swap device takes a folio as one write. The kfunc writes
+ * a folio whole, as bpf_reclaim_write() does, if the folio has fewer than two pieces of
+ * BPF_RECLAIM_PIECE_MIN pages, if zswap is off, if the extension has no piece(), or if no
+ * record is free. A folio that zswap does not take goes to the device whole as well: before
+ * any piece if zswap refuses the folio at the start, at the join if the store of a piece
+ * fails. zswap takes every page of a folio or none, so the first piece that fails makes
+ * the others give up, and the join undoes what was stored.
  *
  * The staged batch and its stages are those of the series [1] [2]. A larger batch keeps more
  * folios locked for longer [3]. Earlier work batches the flush for a fixed number of folios
@@ -154,6 +185,58 @@
  * the code of the frame, so it is there. The destroy function ends the request. For a
  * request that the keeper takes back while it waits, no code of the program runs: the frame
  * is in the request and holds nothing else, and the keeper has let go of its program.
+ *
+ * The path "reclaim_piece" is one piece of a folio that bpf_reclaim_write_cut() cut: a range
+ * of its pages. The kernel enters bpf_reclaim_ops.piece() for each piece, inside the kfunc,
+ * in the scanning task. The piece is the invocation. It borrows the lock of its folio: the
+ * folio is locked, unmapped and flushed, in the swap cache, and its store in zswap has
+ * begun.
+ *
+ * cut
+ *	Where piece() gets the piece. Nobody is chosen to store it.
+ *	- bpf_coro_frame_alloc_piece() gives the frame of the piece, in the piece.
+ *	- bpf_reclaim_piece_enqueue() suspends the frame into the queue "pieces" of a key.
+ *	  An executor takes the continuation out and calls it at "handed". It declines if
+ *	  the queue of the key does not take the piece, and the code goes on at "cut".
+ *	- bpf_reclaim_piece_leave() ends the piece and leaves it to the scanning task,
+ *	  which stores it at the join. This is the share of the scanning task that the
+ *	  extension chooses.
+ *
+ * handed
+ *	An executor took the piece out of the queue, and its continuation runs.
+ *	- bpf_reclaim_piece_run() stores the range in zswap, in the executor, and ends the
+ *	  piece. It sleeps.
+ *	- bpf_reclaim_piece_leave() ends the piece and gives it back to the scanning task.
+ *
+ * The queue "pieces" is the way of a piece to another task. The keeper keeps it, with one
+ * instance for each key from 0 to BPF_RECLAIM_KEYS - 1, beside the instances of "exec". An
+ * executor is a task that runs a syscall program which is bound to piece(). In a round it
+ * takes continuations out with bpf_reclaim_piece_dequeue() and calls them, or gives them
+ * back with bpf_reclaim_piece_drop(). The kernel wakes nobody: piece() wakes its executor.
+ * An instance takes 64 pieces, two folios at the finest cut. A piece that finds it full is
+ * declined, because a piece behind that many would be taken back before an executor came
+ * to it.
+ *
+ * The join of the folio bounds the wait of a piece. The lock is lent, so its lease runs
+ * from the join and the keeper sets no timer for it. The scanning task does not wait for a
+ * piece that is pending: it stores its own share first, then it takes back the pieces that
+ * are still in a queue, one at a time, the last one cut first, and stores each. So a piece
+ * waits no longer than the scanning task has other pieces of the folio to store, far below
+ * the 20 ms of the lease. The task sleeps only for the pieces that executors have in their
+ * hands. A piece that an executor drops or leaves goes back to the scanning task. So does a
+ * piece that waits when the BPF kthread that served its key ends: the keeper gives it back at
+ * once, and the queue of that key takes no piece until an executor serves it again. All of
+ * these are the drop of the queue, which completes the piece: the scanning task stores it.
+ *
+ * The frame of a piece is in the piece and holds nothing else, which the verifier checks. So
+ * the kernel ends a piece that comes back from the queue without code of the program, as the
+ * keeper does for every frame in its host. The frame has a destroy function all the same,
+ * because programs call the continuations of the queue: an executor calls it in place of the
+ * continuation. It is verified at "handed" as code that does not sleep, so it ends the piece
+ * with bpf_reclaim_piece_leave(). The kernel does not run it for a piece that it takes back.
+ * That piece never took the edge and is at "cut", where the function is not verified, and
+ * the join is inside a kfunc, where the kernel destroys no frame. The folio differs here: the
+ * edge into "exec" stays at "ready", and its scan joins outside any program.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graphs, see scripts/Makefile.computation_graph.
@@ -272,6 +355,12 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 	BPF_COMPUTE_READ("bpf_reclaim_nr_pages"),
 	BPF_COMPUTE_READ("bpf_reclaim_cgroup_id"),
 	BPF_COMPUTE_READ("bpf_coro_frame_alloc_folio"),
+	/*
+	 * The write with its store cut into pieces, which are invocations of "reclaim_piece".
+	 * The kfunc is their join. Only the scanning task cuts, so the join is its own.
+	 */
+	BPF_COMPUTE_OP("bpf_reclaim_write_cut", F_READY, F_WRITTEN, .rel = BIT(F_LOCK),
+		       .ctx = RECLAIM_SCANNER),
 };
 
 static const struct bpf_compute_entry reclaim_folio_entries[] = {
@@ -286,6 +375,14 @@ static const char *const reclaim_folio_kfuncs[] = {
 	"bpf_reclaim_round_begin",
 	"bpf_reclaim_round_end",
 	"bpf_reclaim_stat",
+};
+
+static const struct bpf_compute_spawn reclaim_folio_spawns[] = {
+	/*
+	 * The kernel opens the pieces of a folio inside the write that cuts it, and joins them
+	 * there. They are stored under the lock of the folio, which the write releases.
+	 */
+	BPF_COMPUTE_SPAWN("reclaim_piece", "bpf_reclaim_write_cut", .borrows = BIT(F_LOCK)),
 };
 
 static struct bpf_computation_graph reclaim_folio_graph = {
@@ -303,6 +400,7 @@ static struct bpf_computation_graph reclaim_folio_graph = {
 	BPF_COMPUTE_EDGES(reclaim_folio_edges),
 	BPF_COMPUTE_ENTRIES(reclaim_folio_entries),
 	BPF_COMPUTE_KFUNCS(reclaim_folio_kfuncs),
+	BPF_COMPUTE_SPAWNS(reclaim_folio_spawns),
 };
 
 /* nodes of "reclaim_scan" */
@@ -400,7 +498,82 @@ static struct bpf_computation_graph reclaim_scan_graph = {
 	BPF_COMPUTE_KEY(reclaim_scan),
 };
 
-/* The child path first. */
-#define BPF_COMPUTATION_GRAPHS &reclaim_folio_graph, &reclaim_scan_graph
+/* nodes of "reclaim_piece" */
+enum {
+	P_CUT,		/* piece() gets the piece here, in the scanning task */
+	P_HANDED,	/* resumed by an executor */
+};
+
+/* resources of "reclaim_piece" */
+enum {
+	P_LOCK,
+};
+
+/* queues of "reclaim_piece" */
+enum {
+	P_Q_PIECES,
+};
+
+static const char *const reclaim_piece_nodes[] = {
+	[P_CUT] = "cut",
+	[P_HANDED] = "handed",
+};
+
+static const struct bpf_compute_resource reclaim_piece_res[] = {
+	/* The lock of the folio, which lends it. The lease runs from the join of the folio. */
+	[P_LOCK] = BPF_COMPUTE_RESOURCE("lock", 20 * RECLAIM_MS, .borrowed = true),
+};
+
+static const struct bpf_compute_queue reclaim_piece_queues[] = {
+	/*
+	 * The executors: one instance for each key. An instance takes 64 pieces, which is two
+	 * folios at the finest cut. Syscall programs serve it, in a task, where the store
+	 * sleeps.
+	 */
+	[P_Q_PIECES] = BPF_COMPUTE_PROG_QUEUE("pieces", RECLAIM_TASK, BPF_PROG_TYPE_SYSCALL,
+			"bpf_reclaim_piece_cont",
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 64,
+			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
+};
+
+static const struct bpf_compute_edge reclaim_piece_edges[] = {
+	/* To an executor, which stores the range. */
+	BPF_COMPUTE_ENQ("bpf_reclaim_piece_enqueue", P_CUT, P_HANDED, P_Q_PIECES,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_reclaim_piece_dequeue", P_Q_PIECES, .ctx = RECLAIM_TASK),
+	BPF_COMPUTE_DROP("bpf_reclaim_piece_drop", P_Q_PIECES),
+	/* The store of the range in zswap, in the executor. It sleeps. */
+	BPF_COMPUTE_END("bpf_reclaim_piece_run", P_HANDED, .ctx = RECLAIM_TASK),
+	/* The scanning task stores the piece, at the join of the folio. */
+	BPF_COMPUTE_END("bpf_reclaim_piece_leave", BPF_COMPUTE_ANY),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_piece"),
+};
+
+static const struct bpf_compute_entry reclaim_piece_entries[] = {
+	/* The scanning task, inside bpf_reclaim_write_cut(). */
+	BPF_COMPUTE_ENTRY("bpf_reclaim_ops", "piece", P_CUT, RECLAIM_SCANNER),
+};
+
+/* The kfunc of the pieces that takes no piece: their counters. */
+static const char *const reclaim_piece_kfuncs[] = {
+	"bpf_reclaim_piece_stat",
+};
+
+static struct bpf_computation_graph reclaim_piece_graph = {
+	.name = "reclaim_piece",
+	.obj = "bpf_reclaim_piece",
+	/* A program of the path stores pages of the folios of every memcg, under their locks. */
+	.capability = CAP_SYS_ADMIN,
+	.held = BIT(P_LOCK),
+	BPF_COMPUTE_NODES(reclaim_piece_nodes),
+	BPF_COMPUTE_RESOURCES(reclaim_piece_res),
+	BPF_COMPUTE_QUEUES(reclaim_piece_queues),
+	BPF_COMPUTE_EDGES(reclaim_piece_edges),
+	BPF_COMPUTE_ENTRIES(reclaim_piece_entries),
+	BPF_COMPUTE_KFUNCS(reclaim_piece_kfuncs),
+};
+
+/* A child path comes before the path that opens it. */
+#define BPF_COMPUTATION_GRAPHS &reclaim_piece_graph, &reclaim_folio_graph, &reclaim_scan_graph
 
 #endif /* _MM_BPF_RECLAIM_GRAPH_H */
