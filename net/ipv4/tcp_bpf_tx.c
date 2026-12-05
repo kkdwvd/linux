@@ -63,8 +63,6 @@
  * are served at once and later xmit work stays with its senders.
  */
 
-#define TCP_BPF_TX_QUEUES	256
-
 /* How long sockets may wait on a queue without a poll of it. */
 #define TCP_BPF_TX_STALL	HZ
 
@@ -151,6 +149,26 @@ static struct sock *tcp_bpf_tx_dequeue(struct tcp_bpf_tx_queue *q)
 	return (struct sock *)tp;
 }
 
+/*
+ * Transmit what @sk has pending and drop the reference of whoever held the push. The
+ * caller has bottom halves off.
+ */
+void tcp_bpf_tx_push_bh(struct sock *sk)
+{
+	bh_lock_sock(sk);
+	if (!sock_owned_by_user(sk)) {
+		tcp_push_pending_frames_now(sk, tcp_current_mss(sk), tcp_sk(sk)->bpf_tx_nonagle);
+	} else if (!test_and_set_bit(TCP_TSQ_DEFERRED, &sk->sk_tsq_flags)) {
+		/*
+		 * The owner writes when it releases the socket, see tcp_release_cb(), which
+		 * also drops this reference.
+		 */
+		sock_hold(sk);
+	}
+	bh_unlock_sock(sk);
+	sock_put(sk);
+}
+
 /* Transmit what @sk has pending and drop the queue's reference. */
 static void tcp_bpf_tx_xmit(struct sock *sk)
 {
@@ -162,18 +180,8 @@ static void tcp_bpf_tx_xmit(struct sock *sk)
 	smp_mb__after_atomic();
 
 	local_bh_disable();
-	bh_lock_sock(sk);
-	if (!sock_owned_by_user(sk)) {
-		tcp_push_pending_frames_now(sk, tcp_current_mss(sk), tcp_sk(sk)->bpf_tx_nonagle);
-	} else if (!test_and_set_bit(TCP_TSQ_DEFERRED, &sk->sk_tsq_flags)) {
-		/* The owner writes when it releases the socket, see
-		 * tcp_release_cb(), which also drops this reference.
-		 */
-		sock_hold(sk);
-	}
-	bh_unlock_sock(sk);
+	tcp_bpf_tx_push_bh(sk);
 	local_bh_enable();
-	sock_put(sk);
 }
 
 static bool tcp_bpf_tx_stalled(struct tcp_bpf_tx_queue *q)
