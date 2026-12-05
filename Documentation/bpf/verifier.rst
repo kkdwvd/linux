@@ -201,6 +201,16 @@ have to be released. A release makes all copies of the pointer unusable.
 
 Some dynptrs have no reference and need no release. They count as held too.
 
+RCU sections and preempt sections nest. A program has at most
+``BPF_MAX_SECTION_DEPTH`` (16) of them open at a time, over all its functions
+that are on the stack: each one counts in the preempt count or is a held lock
+of lockdep, and neither has room for many. A state counts the sections of a
+function and of the static functions that it calls. A global function is checked
+without its callers, so ``check_section_depth()`` adds what the callers hold at
+the call, after the pass. The target of a tail call opens sections of its own,
+so a function that makes a tail call is called in no section. An extension
+starts with what the callers of the function that it replaces hold.
+
 The check of one insn
 =====================
 
