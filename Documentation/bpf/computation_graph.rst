@@ -915,7 +915,10 @@ One object.
   ``bpf_coro_queue_take_back()`` takes one invocation back by its object, if
   it is still pending. The caller ends it in its own context, and no
   callback follows. This is for an opener at its join, and for a completion
-  that finds its request waiting. It works for a frame in a host.
+  that finds its request waiting. It works for a frame in a host. The
+  caller passes the link of the object and no instance: the link has the
+  instance that it waits in, so an object keeps no record of its own of
+  where its invocation went.
 
 A busy object.
   ``bpf_coro_link_idle()`` tells whether the keeper has an invocation of an

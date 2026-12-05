@@ -963,28 +963,43 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_taken);
 
 /**
  * bpf_coro_queue_take_back - take one invocation back by its object
- * @inst: the instance that the invocation was suspended into
  * @link: the link in the object, whose frame is in the object
  *
  * For the kernel code that wants one object back now: an opener at its join, or a
  * completion that finds its request waiting.
  *
- * Returns true if the invocation was pending in @inst. The caller has the object again and
- * ends it itself, in its own context: no callback follows. Returns false if it was not
- * pending there: a program has it, it ended, or the keeper is giving it back.
+ * Returns true if the invocation was pending, in whichever instance. The caller has the
+ * object again and ends it itself, in its own context: no callback follows. Returns false if
+ * it was not pending: a program has it, it ended, or the keeper is giving it back.
+ *
+ * The caller names no instance: the link has the one that it is in, and the lock of that
+ * instance protects the link. A continuation may suspend the invocation again while the call
+ * runs, into another instance too, and the call finds it there or finds that the program
+ * still has it. The caller keeps the instances alive that the object can wait in.
  *
  * Only for a frame in a host. A frame with a destroy function is destroyed in the context
  * of the queue, which the caller may not be in.
  *
  * Any context in which a raw spinlock can be taken.
  */
-bool bpf_coro_queue_take_back(struct bpf_coro_instance *inst, struct bpf_coro_link *link)
+bool bpf_coro_queue_take_back(struct bpf_coro_link *link)
 {
+	struct bpf_coro_instance *inst;
 	unsigned long flags;
 	bool pending;
 
-	raw_spin_lock_irqsave(&inst->lock, flags);
-	pending = READ_ONCE(link->inst) == inst && link->state == CORO_LINK_PENDING &&
+	for (;;) {
+		inst = READ_ONCE(link->inst);
+		/* Idle: it ended, or it never waited. */
+		if (!inst)
+			return false;
+		raw_spin_lock_irqsave(&inst->lock, flags);
+		/* Only the holder of this lock takes the link out of @inst. */
+		if (likely(READ_ONCE(link->inst) == inst))
+			break;
+		raw_spin_unlock_irqrestore(&inst->lock, flags);
+	}
+	pending = link->state == CORO_LINK_PENDING &&
 		  !WARN_ON_ONCE(link->flags & CORO_LINK_DESTROY);
 	if (pending) {
 		list_del(&link->node);

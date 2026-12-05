@@ -196,7 +196,7 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 bool bpf_coro_queue_done(struct bpf_coro_link *link);
 void bpf_coro_queue_drop(struct bpf_coro_link *link);
 struct bpf_coro_link *bpf_coro_queue_taken(struct bpf_coro_queue *q, void *frame);
-bool bpf_coro_queue_take_back(struct bpf_coro_instance *inst, struct bpf_coro_link *link);
+bool bpf_coro_queue_take_back(struct bpf_coro_link *link);
 bool bpf_coro_queue_fold(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 			 void (*fold)(struct bpf_coro_link *link, void *arg), void *arg);
 u64 bpf_coro_instance_age(struct bpf_coro_instance *inst);
