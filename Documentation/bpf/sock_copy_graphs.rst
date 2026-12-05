@@ -65,7 +65,14 @@ send has bytes to copy. A program reads the label of the socket in
 ``copy->planned - copy->done``.
 
 Without ``run()`` the kernel cuts ``copy->nr`` pieces besides the piece of
-the sender. With no extension the sender copies all bytes.
+the sender. With no extension the sender copies all bytes, through the pages
+that it pins.
+
+Each graph names a static key, see "Static key" in
+Documentation/bpf/computation_graph.rst. While both keys are off, no program
+that takes part in a path is loaded: no member, no program whose threads
+serve a queue, no sockops program that asks. A send of a socket that asked
+before begins no split then, and copies as a send of any other socket.
 
 1.2 Nodes
 ---------
