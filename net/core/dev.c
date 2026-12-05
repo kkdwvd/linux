@@ -8072,11 +8072,14 @@ int napi_bpf_poll_owned(struct napi_struct *napi)
  *
  * Return: 0 on success, -EBUSY if @napi is in the kernel's threaded mode,
  * -EOPNOTSUPP if it cannot be polled by a thread, -ESRCH if @task is not a BPF
- * kthread, or one whose callback has returned or that is being stopped.
+ * kthread, or one whose callback has returned or that is being stopped,
+ * -ENOMEM if the first bind of @napi finds no memory for what it keeps for a
+ * thread.
  */
 int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task)
 {
 	struct task_struct *old = napi->thread;
+	int err;
 
 	netdev_assert_locked(napi->dev);
 
@@ -8086,6 +8089,10 @@ int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task)
 		return -EBUSY;
 	if (!bpf_kthread_alive(task))
 		return -ESRCH;
+	/* Before anything changes: the first bind of a NAPI allocates. */
+	err = napi_ext_bind_alloc(napi);
+	if (err)
+		return err;
 
 	if (old != task) {
 		if (!refcount_inc_not_zero(&task->rcu_users))
@@ -8694,6 +8701,8 @@ void netif_napi_add_weight_locked(struct net_device *dev,
 	hrtimer_setup(&napi->timer, napi_watchdog, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED);
 #ifdef CONFIG_BPF_SYSCALL
 	timer_setup(&napi->bpf_timer, napi_bpf_watchdog, 0);
+	/* Nothing for a BPF thread until the first bind, see napi_ext_bind_alloc(). */
+	napi->bpf_thread = NULL;
 #endif
 	gro_init(&napi->gro);
 	napi->skb = NULL;
@@ -8844,6 +8853,7 @@ void __netif_napi_del_locked(struct napi_struct *napi)
 
 	list_del_rcu(&napi->dev_list);
 	napi_free_frags(napi);
+	napi_ext_del(napi);
 
 	gro_cleanup(&napi->gro);
 

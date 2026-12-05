@@ -181,11 +181,14 @@ the code that runs.
 1.5 The queue ``thread``
 ------------------------
 
-A queue that syscall programs resume. Each NAPI has an instance of it, in
-``napi_struct::bpf_thread``, and the keeper of the kernel keeps it, see "The
-keeper of a queue" in Documentation/bpf/computation_graph.rst. Its context is
-bottom halves off. The continuation has no network context:
-``bpf_napi_poll_run()`` sets one up.
+A queue that syscall programs resume. Each NAPI that was bound has an
+instance of it, and the keeper of the kernel keeps it, see "The keeper of a
+queue" in Documentation/bpf/computation_graph.rst. The first
+``bpf_napi_bind()`` of a NAPI allocates the instance, and
+``napi_struct::bpf_thread`` points to it until the NAPI goes: a NAPI that no
+program binds has the pointer and no more. That bind can fail with
+``-ENOMEM``. Its context is bottom halves off. The continuation has no
+network context: ``bpf_napi_poll_run()`` sets one up.
 
 - Capacity 1, for each NAPI, and full is fold, as for the queue ``softirq``:
   ``NAPI_STATE_SCHED`` lets one poll be pending for a NAPI.

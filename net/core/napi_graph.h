@@ -100,7 +100,7 @@ static const struct bpf_compute_queue napi_queues[] = {
 	[NAPI_Q_SOFTIRQ] = BPF_COMPUTE_KERNEL_QUEUE("softirq", BPF_COMPUTE_CTX_ATOMIC,
 						    NAPI_Q_POLICY),
 	/*
-	 * napi_struct::bpf_thread. A syscall program resumes with bottom halves off. It has
+	 * napi_bpf_thread::inst. A syscall program resumes with bottom halves off. It has
 	 * no network context: bpf_napi_poll_run() sets one up around the driver's poll.
 	 */
 	[NAPI_Q_THREAD] = BPF_COMPUTE_PROG_QUEUE("thread", BPF_COMPUTE_CTX_BH_OFF,

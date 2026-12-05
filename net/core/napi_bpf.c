@@ -50,7 +50,8 @@ __bpf_kfunc_start_defs();
  * Return: 0 on success, -EINVAL if @flags is not 0, -ENOENT if no NAPI has
  * this ID, -ESRCH if @task is not a BPF kthread, or one whose callback has
  * returned or that is being stopped, -EBUSY if the NAPI is in the kernel's
- * threaded mode, -EOPNOTSUPP if it cannot be polled by a thread.
+ * threaded mode, -EOPNOTSUPP if it cannot be polled by a thread, -ENOMEM if
+ * the first bind of the NAPI finds no memory for its queue "thread".
  */
 __bpf_kfunc int bpf_napi_bind(u32 napi_id, struct task_struct *task, u64 flags)
 {
@@ -251,9 +252,10 @@ late_initcall(bpf_napi_kfunc_init);
  * thread of the kernel does it: the network context and the work of softirq around the
  * driver's poll.
  * - The keeper. The kernel side of the queue is the keeper of <linux/bpf_coro_queue.h>,
- *   with one instance for each NAPI, napi_struct::bpf_thread. The NAPI has no mark while
- *   its poll waits there: the instance says that it does. The instance is open while the
- *   NAPI is bound.
+ *   with one instance for each NAPI that was bound, see struct napi_bpf_thread. The first
+ *   bind of a NAPI allocates it, and napi_struct::bpf_thread points to it until the NAPI
+ *   goes. The NAPI has no mark while its poll waits there: the instance says that it does.
+ *   The instance is open while the NAPI is bound.
  * - Capacity and fold. As for softirq: NAPI_STATE_SCHED lets one poll be pending for a
  *   NAPI, and a schedule in between sets NAPI_STATE_MISSED.
  * - Declining. The kfunc returns false where no thread takes the poll: the NAPI is not
@@ -490,7 +492,7 @@ static void napi_ext_hand_back(struct napi_struct *napi)
 static void napi_ext_thread_drop(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				 enum bpf_coro_queue_cause cause)
 {
-	struct napi_struct *napi = container_of(link, struct napi_struct, bpf_thread_link);
+	struct napi_struct *napi = container_of(link, struct napi_bpf_thread, link)->napi;
 
 	if (cause == BPF_CORO_QUEUE_LEASE && net_ratelimit())
 		netdev_warn(napi->dev, "NAPI %u not served by a BPF thread, back to softirq\n",
@@ -509,12 +511,34 @@ static struct bpf_coro_queue napi_thread_queue = {
 };
 
 /*
+ * A NAPI is about to be bound to a BPF kthread, with the lock of its device. The first bind
+ * of a NAPI allocates its queue "thread", see struct napi_bpf_thread. The instance of the
+ * queue is empty, and takes no poll before the NAPI is bound: see napi_bpf_thread_takes().
+ * Returns 0, or -ENOMEM.
+ */
+int napi_ext_bind_alloc(struct napi_struct *napi)
+{
+	struct napi_bpf_thread *t;
+
+	if (napi->bpf_thread)
+		return 0;
+	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	bpf_coro_instance_init(&t->inst, &napi_thread_queue);
+	t->napi = napi;
+	/* A schedule and a thread may read the pointer now. They find the memory set up. */
+	smp_store_release(&napi->bpf_thread, t);
+	return 0;
+}
+
+/*
  * A NAPI is bound to a BPF kthread, or bound again, with the lock of its device. Its queue
  * "thread" takes polls from here on. A queue that stalled is served again.
  */
 void napi_ext_bind(struct napi_struct *napi)
 {
-	bpf_coro_instance_open(&napi->bpf_thread);
+	bpf_coro_instance_open(&napi->bpf_thread->inst);
 }
 
 /*
@@ -526,7 +550,7 @@ void napi_ext_bind(struct napi_struct *napi)
  */
 void napi_ext_unbind(struct napi_struct *napi)
 {
-	bpf_coro_instance_close(&napi->bpf_thread);
+	bpf_coro_instance_close(&napi->bpf_thread->inst);
 }
 
 /*
@@ -535,11 +559,28 @@ void napi_ext_unbind(struct napi_struct *napi)
  */
 static bool napi_ext_take_back(struct napi_struct *napi)
 {
-	if (!napi_ext_waits(napi) ||
-	    !bpf_coro_queue_take_back(&napi->bpf_thread_link))
+	struct napi_bpf_thread *t = napi->bpf_thread;
+
+	/* With the lock of the device. A NAPI that was never bound has no queue. */
+	if (!t || !bpf_coro_instance_pending(&t->inst) || !bpf_coro_queue_take_back(&t->link))
 		return false;
 	napi_bpf_forget_work(napi);
 	return true;
+}
+
+/*
+ * A program ends the poll of @napi that it took out of the queue "thread". Returns true if
+ * the keeper has let go of the poll: the caller goes on with the NAPI.
+ *
+ * The pointer is not tested. The poll came out of the queue, so the NAPI was bound and has
+ * its queue. An unbind waits for the continuation that the program holds, and a NAPI is
+ * deleted behind its unbind, so nothing clears the pointer before the keeper lets go here.
+ */
+static bool napi_ext_thread_done(struct napi_struct *napi)
+{
+	struct napi_bpf_thread *t = READ_ONCE(napi->bpf_thread);
+
+	return bpf_coro_queue_done(&t->link);
 }
 
 /*
@@ -549,8 +590,6 @@ static bool napi_ext_take_back(struct napi_struct *napi)
 void napi_ext_add(struct napi_struct *napi)
 {
 	napi->bpf_poll_gen = 0;
-	memset(&napi->bpf_thread_link, 0, sizeof(napi->bpf_thread_link));
-	bpf_coro_instance_init(&napi->bpf_thread, &napi_thread_queue);
 	if (napi->dev == READ_ONCE(napi_ext_dev))
 		set_bit(NAPI_STATE_EXT, &napi->state);
 	else
@@ -558,6 +597,27 @@ void napi_ext_add(struct napi_struct *napi)
 	/* A node with no frames, and with the extension that its device has */
 	napi->bpf_held = 0;
 	WRITE_ONCE(napi->bpf_rx, napi->dev == READ_ONCE(rx_ext_dev));
+}
+
+/*
+ * A NAPI goes away, with the lock of its device. It was disabled, which unbinds it first:
+ * the unbind closed the queue "thread" and waited for the kfuncs that had a poll of it. No
+ * schedule of the NAPI runs after the disable, so no kfunc puts a poll into the queue. The
+ * close here finds nothing, and leaves the timer and the work of the instance idle.
+ *
+ * bpf_napi_dequeue() and bpf_napi_poll() find the NAPI by its ID in a read section of RCU,
+ * and may still look at the queue. So the memory is freed behind a grace period, as the
+ * memory of the NAPI is.
+ */
+void napi_ext_del(struct napi_struct *napi)
+{
+	struct napi_bpf_thread *t = napi->bpf_thread;
+
+	if (!t)
+		return;
+	WRITE_ONCE(napi->bpf_thread, NULL);
+	bpf_coro_instance_close(&t->inst);
+	kfree_rcu(t, rcu);
 }
 
 /* Where napi_ext_place() puts a poll */
@@ -676,10 +736,19 @@ __bpf_kfunc bool bpf_napi_enqueue_thread(void *frame__coro_offer)
 	struct napi_struct *napi = bpf_coro_frame_host(frame__coro_offer, struct napi_struct,
 						       bpf_poll_frame);
 	struct napi_ext_cpu *cur = this_cpu_ptr(&napi_ext_cpu);
+	struct napi_bpf_thread *t;
 	bool marked;
 
 	if (!napi_bpf_thread_takes(napi))
 		return false;
+	/*
+	 * The pointer is not tested. The NAPI is bound. Its first bind stored the pointer and
+	 * then, behind a full barrier, the bits that napi_bpf_thread_takes() tests. smp_rmb()
+	 * orders the two loads here in the same way. Only the deletion of the NAPI clears the
+	 * pointer, and no NAPI is deleted while the caller owns its poll.
+	 */
+	smp_rmb();
+	t = READ_ONCE(napi->bpf_thread);
 	/*
 	 * A thread that polled the NAPI natively has it marked as its own until its poll is
 	 * over. The poll that waits in the queue has no mark, and the mark goes first: a
@@ -687,8 +756,7 @@ __bpf_kfunc bool bpf_napi_enqueue_thread(void *frame__coro_offer)
 	 */
 	marked = cur->reason == BPF_NAPI_REPOLL &&
 		 test_and_clear_bit(NAPI_STATE_SCHED_THREADED, &napi->state);
-	if (bpf_coro_queue_enqueue_hosted(&napi->bpf_thread, &napi->bpf_thread_link,
-					  frame__coro_offer, 0,
+	if (bpf_coro_queue_enqueue_hosted(&t->inst, &t->link, frame__coro_offer, 0,
 					  bpf_coro_frame_prog(frame__coro_offer))) {
 		if (marked)
 			set_bit(NAPI_STATE_SCHED_THREADED, &napi->state);
@@ -717,12 +785,15 @@ __bpf_kfunc bool bpf_napi_enqueue_thread(void *frame__coro_offer)
 __bpf_kfunc struct bpf_napi_cont *bpf_napi_dequeue(u32 napi_id, struct bpf_prog_aux *aux)
 {
 	struct bpf_coro_link *link = NULL;
+	struct napi_bpf_thread *t;
 	struct napi_struct *napi;
 
 	rcu_read_lock();
 	napi = napi_by_id(napi_id);
-	if (napi)
-		link = bpf_coro_queue_dequeue(&napi->bpf_thread, aux);
+	/* A NAPI that was never bound has no queue. */
+	t = napi ? READ_ONCE(napi->bpf_thread) : NULL;
+	if (t)
+		link = bpf_coro_queue_dequeue(&t->inst, aux);
 	rcu_read_unlock();
 	/*
 	 * The handle is the frame, in the NAPI. The queue is open while the NAPI is bound, and
@@ -749,7 +820,7 @@ __bpf_kfunc void bpf_napi_drop(struct bpf_napi_cont *cont)
 	 * end an invocation by such a section, see bpf_coro_queue_synchronize().
 	 */
 	guard(rcu)();
-	if (bpf_coro_queue_done(&napi->bpf_thread_link)) {
+	if (napi_ext_thread_done(napi)) {
 		napi_bpf_leave_work(napi, -1);
 		napi_ext_hand_back(napi);
 	}
@@ -793,7 +864,7 @@ __bpf_kfunc void bpf_napi_poll_native(struct napi_struct *napi)
 		return;
 	}
 	/* At "due": a thread took the poll out of the queue "thread". */
-	if (bpf_coro_queue_done(&napi->bpf_thread_link)) {
+	if (napi_ext_thread_done(napi)) {
 		napi_bpf_leave_work(napi, -1);
 		napi_ext_hand_back(napi);
 	}
@@ -826,7 +897,7 @@ __bpf_kfunc int bpf_napi_poll_run(struct napi_struct *napi)
 		 * hands before the driver is entered. An unbind waits for this kfunc all the
 		 * same, see napi_ext_unbind().
 		 */
-		if (!bpf_coro_queue_done(&napi->bpf_thread_link))
+		if (!napi_ext_thread_done(napi))
 			return 0;
 		napi_bpf_claim_owned(napi);
 		return napi_bpf_poll_owned(napi);

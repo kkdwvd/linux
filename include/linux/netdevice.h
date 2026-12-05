@@ -33,7 +33,6 @@
 #include <linux/percpu.h>
 #include <linux/rculist.h>
 #include <linux/workqueue.h>
-#include <linux/bpf_coro_queue.h>
 #include <linux/dynamic_queue_limits.h>
 
 #include <net/net_namespace.h>
@@ -446,20 +445,21 @@ struct napi_struct {
 	 * @bpf_rx: An extension is the path of the packets that arrive at this NAPI.
 	 * @bpf_held: The node of this NAPI holds packets with suspended frames. The value
 	 * names the attachment of the frames, and 0 means none.
-	 * @bpf_thread: The queue "thread" of this NAPI: a poll that waits with a frame for
-	 * the BPF kthread that the NAPI is bound to. The keeper of <linux/bpf_coro_queue.h>
-	 * keeps it.
-	 * @bpf_thread_link: The place of that poll in @bpf_thread.
 	 * @bpf_thread_work: What the last poll did that a continuation ran on the thread of
 	 * this NAPI, for the next napi_bpf_poll() of that thread. See napi_bpf_leave_work().
+	 * It is here and not behind @bpf_thread: that call reads it for every poll of a
+	 * thread, also where no extension is attached.
+	 * @bpf_thread: The queue "thread" of this NAPI, where a poll waits with a frame for
+	 * the BPF kthread that the NAPI is bound to. The first bind of the NAPI allocates it,
+	 * and it is NULL in a NAPI that was never bound. See struct napi_bpf_thread in
+	 * net/core/dev.h.
 	 */
 	u32			bpf_poll_gen;
 	u32			bpf_rx;
 	u32			bpf_held;
 	u64			bpf_poll_frame[BPF_NAPI_POLL_WORDS];
 	atomic64_t		bpf_thread_work;
-	struct bpf_coro_link	bpf_thread_link;
-	struct bpf_coro_instance bpf_thread;
+	struct napi_bpf_thread	*bpf_thread;
 #endif
 };
 

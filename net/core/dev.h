@@ -2,6 +2,7 @@
 #ifndef _NET_CORE_DEV_H
 #define _NET_CORE_DEV_H
 
+#include <linux/bpf_coro_queue.h>
 #include <linux/cleanup.h>
 #include <linux/types.h>
 #include <linux/rwsem.h>
@@ -404,6 +405,36 @@ void napi_bpf_leave_work(struct napi_struct *napi, int work);
 void napi_schedule_local(struct napi_struct *napi);
 void napi_schedule_native(struct napi_struct *napi);
 
+/*
+ * The queue "thread" of a NAPI, for the BPF kthread that the NAPI is bound to. The first bind
+ * of the NAPI allocates it, see napi_ext_bind_alloc(), so a NAPI that is never bound pays for
+ * a pointer. It stays through an unbind and a new bind, and goes with the NAPI, see
+ * napi_ext_del().
+ *
+ * napi_struct::bpf_thread is NULL until the first bind. That bind sets it before the bits
+ * that say that the NAPI is bound, see napi_bpf_bind_locked(). Only the deletion of the NAPI
+ * clears it, behind the unbind, and the memory is freed a grace period later.
+ *
+ * So two readers need no test. One owns a poll of a NAPI and has seen the bits: the NAPI is
+ * not deleted under it, and it orders its load of the bits before its load of the pointer
+ * with smp_rmb(). The other holds a poll that it took out of the queue: the unbind waits for
+ * it. A reader that has only a read section of RCU, or the lock of the device, tests the
+ * pointer: the NAPI may never have been bound, and without the lock it may be deleted
+ * meanwhile.
+ *
+ * @inst: The queue "thread" of the NAPI: a poll that waits with a frame for the thread. The
+ * keeper of <linux/bpf_coro_queue.h> keeps it.
+ * @link: The place of that poll in @inst.
+ * @napi: The NAPI.
+ * @rcu: Frees the memory.
+ */
+struct napi_bpf_thread {
+	struct bpf_coro_instance inst;
+	struct bpf_coro_link link;
+	struct napi_struct *napi;
+	struct rcu_head rcu;
+};
+
 /* The kernel took @napi, or a poll of it, from its thread: no turn of the thread has a result. */
 static inline void napi_bpf_forget_work(struct napi_struct *napi)
 {
@@ -467,6 +498,8 @@ DECLARE_STATIC_KEY_FALSE(napi_poll_hook_key);
 int napi_ext_enter(struct napi_struct *napi, u32 reason);
 int napi_ext_poll(struct napi_struct *napi);
 void napi_ext_add(struct napi_struct *napi);
+void napi_ext_del(struct napi_struct *napi);
+int napi_ext_bind_alloc(struct napi_struct *napi);
 void napi_ext_bind(struct napi_struct *napi);
 void napi_ext_unbind(struct napi_struct *napi);
 
@@ -494,10 +527,16 @@ static inline bool napi_ext_has_poll(const struct napi_struct *napi)
 	return static_branch_unlikely(&napi_ext_key) && napi->bpf_poll_gen;
 }
 
-/* Does a poll of @napi wait in the queue "thread" with a frame? A snapshot. */
+/*
+ * Does a poll of @napi wait in the queue "thread" with a frame? A snapshot. The callers found
+ * the NAPI by its ID in a read section of RCU, or have the lock of its device, so the pointer
+ * is tested: see struct napi_bpf_thread.
+ */
 static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
-	return bpf_coro_instance_pending(&napi->bpf_thread);
+	const struct napi_bpf_thread *t = READ_ONCE(napi->bpf_thread);
+
+	return t && bpf_coro_instance_pending(&t->inst);
 }
 #else
 static inline int napi_ext_enter(struct napi_struct *napi, u32 reason)
@@ -517,6 +556,15 @@ static inline int napi_ext_poll(struct napi_struct *napi)
 
 static inline void napi_ext_add(struct napi_struct *napi)
 {
+}
+
+static inline void napi_ext_del(struct napi_struct *napi)
+{
+}
+
+static inline int napi_ext_bind_alloc(struct napi_struct *napi)
+{
+	return 0;
 }
 
 static inline bool napi_ext_has_poll(const struct napi_struct *napi)
