@@ -205,7 +205,11 @@ The kernel takes a chain back, with the destroy function of its frame, when:
   function.
 - ``bpf_xrp_resubmit()`` suspends into a chain that cannot go on, see above.
   The function runs in the completion.
-- The program is going away when it suspends.
+- The program is going away when the chain suspends for the first time. From
+  then on the chain holds the program until it ends: the first suspension
+  takes a reference, each later frame takes it over from the run that
+  suspends it, and the driver puts it after the last run. A read takes and
+  puts nothing, see ``bpf_coro_keep_held()``.
 - ``read_xrp()`` returns while the frame waits: a reset or a removal ended
   the request, and no completion of the driver came. The function runs in the
   task of the caller.
@@ -347,5 +351,7 @@ hand, from ``read_xrp()``, from a syscall program and from XDP.
   destroy function that runs.
 - ``bpf_xrp_bh()`` is for a chain that a program started. The chain of a
   ``read_xrp()`` ends in the completion, and its caller goes on.
-- The driver takes and puts a reference of the program at each read of a
-  chain, see ``bpf_coro_keep()``.
+- The frames of a chain are those of one program, the one that the chain
+  holds. The driver destroys a frame of another program that is suspended
+  with the request. No program does that today: the request is with the code
+  of the frame that held it.

@@ -1826,8 +1826,11 @@ static const struct nvme_ctrl_ops nvme_pci_ctrl_ops;
  * The driver follows the rules for frames in the queues of a computation graph, see
  * kernel/bpf/coro.c:
  *
- * - Each kfunc that suspends calls bpf_coro_keep(), and the driver puts the program after
- *   each run.
+ * - A chain holds its program once, from its first suspension to its end. The first
+ *   suspension calls bpf_coro_keep(). Each later one is in a run of the chain, and its
+ *   frame takes over the reference that the chain holds for the run, with
+ *   bpf_coro_keep_held(): a read takes and puts nothing. The driver puts the program after
+ *   the last run, see nvme_xrp_over().
  * - The driver resumes a frame that waits for a read once: with the block, or with none if
  *   the read failed or the request ended with no completion.
  * - The driver destroys a frame that suspends into a chain which cannot go on. The destroy
@@ -1867,19 +1870,32 @@ static void nvme_xrp_req_put(struct bpf_xrp_req *req)
 }
 
 /*
+ * The chain of @req is over. Put the program that the chain held for its last run. There is
+ * none if no frame of the chain was resumed, or if the kernel destroyed the frame that had
+ * the reference.
+ */
+static void nvme_xrp_over(struct bpf_xrp_req *req)
+{
+	if (req->prog) {
+		bpf_prog_put(req->prog);
+		req->prog = NULL;
+	}
+}
+
+/*
  * Resume @frame, which waited in a queue of @req. @block is what the read brought in, NULL
  * if there is none. The caller is outside any program, in the context of the queue.
+ *
+ * The frame had the reference on req->prog, and the chain holds it for the run now. A frame
+ * that the run suspends takes it over, see nvme_xrp_suspend(). If the run suspends none,
+ * the chain is over, and nvme_xrp_over() puts the program.
  */
 static void nvme_xrp_run(struct bpf_xrp_req *req, void *frame, const void *block)
 {
-	struct bpf_prog *prog = bpf_coro_frame_prog(frame);
-
 	req->block = block;
 	req->state = XRP_REQ_RUNS;
 	bpf_coro_run(frame);
 	req->block = NULL;
-	/* bpf_coro_keep() took this reference when the frame was suspended. */
-	bpf_prog_put(prog);
 }
 
 /*
@@ -1889,6 +1905,9 @@ static void nvme_xrp_run(struct bpf_xrp_req *req, void *frame, const void *block
  */
 static void nvme_xrp_take_back(struct bpf_xrp_req *req, void *frame)
 {
+	/* A frame that is not doomed has the reference on req->prog, which bpf_coro_destroy() puts. */
+	if (!req->doomed)
+		req->prog = NULL;
 	bpf_coro_destroy(frame);
 	/* The verifier lets no destroy function return with the invocation. */
 	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
@@ -1926,6 +1945,7 @@ static void nvme_xrp_bh_serve(struct bpf_xrp_req *req)
 	}
 	/* The verifier lets no code return with the invocation. */
 	WARN_ON_ONCE(req->state != XRP_REQ_OVER);
+	nvme_xrp_over(req);
 	nvme_xrp_req_put(req);
 }
 
@@ -1981,12 +2001,39 @@ static void nvme_xrp_dev_free(struct work_struct *work)
 }
 
 /*
+ * nvme_xrp_suspend() for a frame that cannot take over a reference of the chain. Out of
+ * line: it happens once in a chain of read_xrp(), at its first suspension.
+ */
+static noinline void nvme_xrp_keep(struct bpf_xrp_req *req, void *frame)
+{
+	bool kept = bpf_coro_keep(frame);
+
+	if (kept && !req->prog) {
+		req->prog = bpf_coro_frame_prog(frame);
+		return;
+	}
+	/*
+	 * The program is going away. Or the chain holds a program for this run and the frame
+	 * is one of another program, with a reference of its own. The request is with the code
+	 * of the frame that held it, so no program does that today. The driver destroys such
+	 * a frame, which gives up what bpf_coro_keep() took, and still puts req->prog.
+	 */
+	req->doomed = true;
+}
+
+/*
  * A program suspends @frame in a run of @req. The driver acts on @state when the run is
  * over, see nvme_xrp_go_on() and nvme_xrp_bh_serve().
+ *
+ * A chain that has req->prog is in a run of the driver here: the driver resumed a frame of
+ * the chain, holds req->prog for the run, and puts nothing before the run is over. A frame
+ * of that program takes the reference over. The request goes with the frame, so a run
+ * suspends one frame with it, and the reference moves once.
  */
 static void nvme_xrp_suspend(struct bpf_xrp_req *req, void *frame, u8 state)
 {
-	req->doomed = !bpf_coro_keep(frame);
+	if (unlikely(!req->prog) || unlikely(!bpf_coro_keep_held(frame, req->prog)))
+		nvme_xrp_keep(req, frame);
 	req->frame = frame;
 	req->state = state;
 }
@@ -2175,11 +2222,17 @@ __bpf_kfunc void bpf_xrp_submit(struct bpf_xrp_req *req, u64 addr, void *frame__
 		goto take_back;
 	rq->__sector = addr >> SECTOR_SHIFT;
 	rq->bio->bi_iter.bi_sector = rq->__sector;
-	/* A request that has started can end at any time, and its end looks for the frame. */
+	/*
+	 * A request that has started can end at any time, and its end looks for the frame. The
+	 * chain holds the program from here on: the frame has the reference that
+	 * bpf_coro_keep() took.
+	 */
 	req->frame = frame__coro_suspend;
+	req->prog = bpf_coro_frame_prog(frame__coro_suspend);
 	req->state = XRP_REQ_WAITS;
 	if (nvme_prep_rq(rq)) {
 		req->frame = NULL;
+		req->prog = NULL;
 		req->state = XRP_REQ_NEW;
 		goto take_back;
 	}
@@ -2403,6 +2456,7 @@ static bool nvme_xrp_go_on(struct bpf_xrp_req *req, struct nvme_ns *ns, bool fai
 		break;
 	case XRP_REQ_BH:
 		/* The request ends now. nvme_xrp_end_io() hands the frame to softirq. */
+		return false;
 	case XRP_REQ_OVER:
 		break;
 	default:
@@ -2410,6 +2464,7 @@ static bool nvme_xrp_go_on(struct bpf_xrp_req *req, struct nvme_ns *ns, bool fai
 		WARN_ON_ONCE(1);
 		req->state = XRP_REQ_OVER;
 	}
+	nvme_xrp_over(req);
 	return false;
 }
 
