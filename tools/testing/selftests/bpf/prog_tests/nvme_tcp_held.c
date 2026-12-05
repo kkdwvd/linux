@@ -25,6 +25,8 @@
  *   thread that parks without the look sleeps on its requests.
  * - unwound: the kernel unwinds such a thread while it has a continuation in its hands. The
  *   landing pad drops the continuation, and the kernel sends the request.
+ * - thrown: the kernel unwinds arrive() while it has the request in its hands, with the frame
+ *   of the request and without. The landing pad sends the request.
  * - drops: a program drops a continuation, or calls the destroy function of its frame. The
  *   kernel takes requests back at a detach, a block timeout, a reset and a deletion of the
  *   controller, and a queue that stops waits for a program that has a continuation in its
@@ -410,6 +412,7 @@ static void reset_counts(int mode)
 	b->others = 0;
 	b->held = 0;
 	b->declined = 0;
+	b->thrown_at_arrive = 0;
 	memset(b->no_frame, 0, sizeof(b->no_frame));
 	b->resumed = 0;
 	b->reheld = 0;
@@ -1168,6 +1171,38 @@ out:
 	bpf_link__destroy(link);
 }
 
+/*
+ * The kernel unwinds arrive() while it has the request in its hands: the program throws,
+ * before it asked for the frame of the request and after. The landing pad sends the request,
+ * and the task that dispatches it queues it as if the program had sent it. The extension
+ * stays attached, and holds the next request.
+ */
+static void subtest_thrown(void)
+{
+	static const int modes[] = { MODE_THROW, MODE_THROW_FRAME };
+	struct nvme_tcp_held__bss *b = skel->bss;
+	struct bpf_link *link = attach();
+	struct io one;
+	int i;
+
+	if (!link)
+		return;
+	for (i = 0; i < ARRAY_SIZE(modes); i++) {
+		reset_counts(modes[i]);
+		ASSERT_OK(io_run(true, REGION_A + 4, 4, 0xc + i), "writes that arrive() throws with");
+		ASSERT_OK(io_run(false, REGION_A + 4, 4, 0xc + i), "reads that arrive() throws with");
+		ASSERT_EQ(b->thrown_at_arrive, 8, "thrown");
+		ASSERT_EQ(b->held, 0, "none held by an arrive() that throws");
+		ASSERT_EQ(count_held(), 0, "none waits");
+	}
+	reset_counts(MODE_HOLD);
+	io_start(&one, false, REGION_B, 0xb);
+	ASSERT_TRUE(wait_held(1), "held after the throws");
+	ASSERT_EQ(resume_held(~0U), 1, "resume after the throws");
+	ASSERT_OK(io_join(&one, 1), "read after the throws");
+	bpf_link__destroy(link);
+}
+
 /* Load @prog bound to arrive(), whose coroutine frames it calls. */
 static int load_bound(struct bpf_program *prog)
 {
@@ -1295,6 +1330,10 @@ void test_nvme_tcp_held(void)
 	if (test__start_subtest("unwound")) {
 		subtest_unwound(&executor);
 		ASSERT_EQ(in_flight(), 0, "in flight after unwound");
+	}
+	if (test__start_subtest("thrown")) {
+		subtest_thrown();
+		ASSERT_EQ(in_flight(), 0, "in flight after thrown");
 	}
 	/* last: it deletes the controller */
 	if (test__start_subtest("drops"))
