@@ -7,6 +7,7 @@
  * or drop them. See prog_tests/coro_queue.c.
  */
 #include <vmlinux.h>
+#include <errno.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include "bpf_misc.h"
@@ -518,4 +519,128 @@ SEC("syscall")
 int take_back_item(void *ctx)
 {
 	return bpf_testmod_item_take_back(item_id);
+}
+
+/*
+ * BPF kthreads that serve a batch. The body of a thread asks the batch of its key for an
+ * item, so the keeper knows the thread as the server of that instance. When the body ends,
+ * the keeper gives back what waits there. The test tells a thread when to ask and how to end.
+ */
+#define NR_SERVERS	2
+/* What the body of a thread returns when it ends on its own, and what it throws. */
+#define SERVER_RET	7
+#define SERVER_THROWN	9
+/* A thread looks at what the test wants this often. */
+#define SERVER_PARK_NS	(1000 * 1000ULL)
+
+/* How the body of a thread ends when the test tells it to. */
+enum {
+	END_RETURN = 1,		/* it returns */
+	END_THROW,		/* it throws, and the kernel unwinds it */
+	END_CLOSE,		/* it has the queues closed, and returns at once */
+};
+
+struct server_slot {
+	struct task_struct __kptr *task;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, NR_SERVERS);
+	__type(key, __u32);
+	__type(value, struct server_slot);
+} servers SEC(".maps");
+
+/* The context of start_server() and stop_server(). */
+struct server_args {
+	__u32 idx;
+};
+
+/* The key whose batch each thread serves. */
+__u32 server_key[NR_SERVERS];
+/* The test sets this, and the thread asks its batch once and clears it. */
+__u32 server_ask[NR_SERVERS];
+__u32 server_end[NR_SERVERS];
+
+static int serve_batch(__u64 arg)
+{
+	struct bpf_testmod_item_in_batch *cont;
+	__u32 idx = arg;
+
+	if (idx >= NR_SERVERS)
+		return -EINVAL;
+	bpf_repeat(BPF_MAX_LOOPS) {
+		/* The test may stop the thread as soon as it has said how the body ends. */
+		if (server_end[idx] == END_RETURN)
+			return SERVER_RET;
+		if (server_end[idx] == END_THROW)
+			bpf_throw(SERVER_THROWN);
+		if (server_end[idx] == END_CLOSE) {
+			bpf_testmod_item_close_async();
+			return SERVER_RET;
+		}
+		if (bpf_kthread_should_stop())
+			return 0;
+		if (server_ask[idx]) {
+			cont = bpf_testmod_item_batch_next(server_key[idx]);
+			if (cont) {
+				bpf_rcu_read_lock();
+				coro_resume(cont);
+				bpf_rcu_read_unlock();
+			}
+			server_ask[idx] = 0;
+		}
+		bpf_task_park(SERVER_PARK_NS, 0);
+	}
+	return -ETIME;
+}
+
+/*
+ * Create and start a thread. The test binds this program to the member start(): the body of
+ * the thread is code of this program, and it calls the frames of start().
+ */
+SEC("syscall")
+int start_server(struct server_args *args)
+{
+	struct server_slot *slot;
+	struct task_struct *task;
+	__u32 idx = args->idx;
+	int ret;
+
+	slot = bpf_map_lookup_elem(&servers, &idx);
+	if (!slot)
+		return -ENOENT;
+	task = bpf_kthread_create(serve_batch, idx, 0);
+	if (!task)
+		return -EAGAIN;
+	ret = bpf_kthread_start(task, 0);
+	if (ret) {
+		bpf_kthread_stop(task, 0);
+		bpf_task_release(task);
+		return ret;
+	}
+	task = bpf_kptr_xchg(&slot->task, task);
+	if (task)
+		bpf_task_release(task);
+	return 0;
+}
+
+/* Stop a thread and wait for it. Returns what its body returned. */
+SEC("syscall")
+int stop_server(struct server_args *args)
+{
+	struct server_slot *slot;
+	struct task_struct *task;
+	__u32 idx = args->idx;
+	int ret;
+
+	slot = bpf_map_lookup_elem(&servers, &idx);
+	if (!slot)
+		return -ENOENT;
+	task = bpf_kptr_xchg(&slot->task, NULL);
+	if (!task)
+		return -ESRCH;
+	ret = bpf_kthread_stop(task, 0);
+	bpf_task_release(task);
+	return ret;
 }
