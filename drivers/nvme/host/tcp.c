@@ -4663,6 +4663,36 @@ __bpf_kfunc int bpf_nvme_tcp_held(u32 ctrl, u32 qid)
 	return ret;
 }
 
+/**
+ * bpf_nvme_tcp_held_age - How long the oldest request of the queue "held" has waited
+ * @ctrl: the instance of the controller that the extension is attached to
+ * @qid: the I/O queue
+ *
+ * For a thread that bounds the wait of a request below the lease. It takes requests out while
+ * the age is above its bound, and it parks for no longer than the bound less the age. The age
+ * is that of the request that waits longest, at whatever level, and it counts from the last
+ * hold of that request.
+ *
+ * The kfunc takes the lock of the queue "held" unless the queue is empty, so it is not for the
+ * path of every request. The thread that serves the queue calls it once in a pass over the
+ * queue. arrive() cannot call it: the kfunc is for syscall programs only.
+ *
+ * Return: the time in ns since that hold, 1 at least. 0 if no request waits, also when no
+ * extension is attached to the controller or it has no such I/O queue.
+ */
+__bpf_kfunc u64 bpf_nvme_tcp_held_age(u32 ctrl, u32 qid)
+{
+	struct bpf_coro_instance *inst;
+	u64 age = 0;
+
+	rcu_read_lock();
+	inst = nvme_tcp_held_of(ctrl, qid);
+	if (inst)
+		age = bpf_coro_instance_age(inst);
+	rcu_read_unlock();
+	return age;
+}
+
 __bpf_kfunc_end_defs();
 
 /*
@@ -4684,6 +4714,20 @@ static const struct btf_kfunc_id_set nvme_tcp_ext_kfunc_set = {
 };
 
 /*
+ * What only the thread that serves a queue calls: the kfunc takes the lock of an instance, and
+ * arrive() has every request. So it is not registered for struct_ops programs. A function of a
+ * frame is code of a syscall program, and the thread calls it.
+ */
+BTF_KFUNCS_START(nvme_tcp_serve_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_nvme_tcp_held_age)
+BTF_KFUNCS_END(nvme_tcp_serve_kfunc_ids)
+
+static const struct btf_kfunc_id_set nvme_tcp_serve_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &nvme_tcp_serve_kfunc_ids,
+};
+
+/*
  * The graph comes first: no program must get a request before the verifier knows the graph,
  * and the keeper reads the rules of the queue "held" from the registered graph. The driver
  * works without the extension, so a failure here only says so.
@@ -4700,6 +4744,7 @@ static void __init nvme_tcp_ext_init(void)
 	err = err ?: bpf_coro_queue_init(&nvme_tcp_held_queue);
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &nvme_tcp_ext_kfunc_set);
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_tcp_ext_kfunc_set);
+	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_tcp_serve_kfunc_set);
 	err = err ?: register_bpf_struct_ops(&bpf_bpf_nvme_tcp_ops, bpf_nvme_tcp_ops);
 	if (err)
 		pr_warn("no struct_ops for the requests of a controller (%d)\n", err);

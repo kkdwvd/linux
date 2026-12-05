@@ -161,6 +161,23 @@ kfunc                      Kind             Nodes          Context
   have not run out. Returns ``-ENOENT`` if no extension is attached to the
   controller, or if it has no such I/O queue.
 
+``u64 bpf_nvme_tcp_held_age(u32 ctrl, u32 qid)``
+  No edge either. Returns how long the oldest request of the queue ``held`` of
+  that I/O queue has waited, in ns and 1 at least: the request that waits
+  longest, at whatever level, since its last hold. Returns 0 if no request
+  waits, also when no extension is attached to the controller or it has no
+  such I/O queue.
+
+  The kfunc is for a thread that bounds the wait of a request below the
+  lease. The thread takes requests out while the age is above its bound, and
+  it parks for no longer than the bound less the age. Lower levels leave
+  first, so the oldest request may leave after others.
+
+  The kfunc takes the lock of the queue ``held`` unless the queue is empty.
+  The thread that serves the queue calls it once in a pass over the queue.
+  It is not for the path of every request: the kfunc is registered for
+  syscall programs only, and ``arrive()`` cannot call it.
+
 1.4 The queue ``held``
 ----------------------
 
@@ -420,8 +437,9 @@ The park has a timeout, because a hold wakes nobody.
 
 The kfuncs of the path are registered for struct_ops programs, which the entry
 is, and for syscall programs, which a function of a frame is verified as and a
-thread that takes a continuation out is. They have no filter. The graph tells
-the programs apart:
+thread that takes a continuation out is. ``bpf_nvme_tcp_held_age()`` is
+registered for syscall programs only. They have no filter. The graph tells the
+programs apart:
 
 - ``arrive()`` sends the request or holds it on every path. After a hold that
   the queue took, the program has no request and no frame.
@@ -452,7 +470,8 @@ As on every path, no program of this one makes a tail call.
 - A frame has 64 bytes, and only a plain read or write of a queue without an
   elevator has one. Every other request goes when it arrives.
 - The bounds of ``held`` are fixed: 256 requests for each I/O queue, 4 levels
-  and a lease of 1 s. A shorter bound is a timer of the extension.
+  and a lease of 1 s. A shorter bound is a park of the thread that serves the
+  queue, with a timeout that it takes from ``bpf_nvme_tcp_held_age()``.
 - No code of the extension runs for a request that the kernel takes back or
   that a program drops. A count that the extension keeps where it sends
   misses these.
