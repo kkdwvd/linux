@@ -155,7 +155,7 @@ static bool is_folio_zero_filled(struct folio *folio)
 	return true;
 }
 
-static void swap_zeromap_folio_set(struct folio *folio)
+static __always_inline void swap_zeromap_folio_set(struct folio *folio)
 {
 	struct obj_cgroup *objcg = get_obj_cgroup_from_folio(folio);
 	int nr_pages = folio_nr_pages(folio);
@@ -253,6 +253,67 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
 out_unlock:
 	folio_unlock(folio);
 	return ret;
+}
+
+/*
+ * swap_writeout() for a folio whose pages are stored in zswap in pieces (mm/bpf_reclaim.c),
+ * in two parts around the store, written out beside swap_writeout() so that it stays as it
+ * is: swap_writeout_begin() up to zswap_store(), swap_writeout_end() after it.
+ */
+
+/**
+ * swap_writeout_begin - swap_writeout() up to zswap_store()
+ * @folio: the folio, as swap_writeout() has it
+ *
+ * Return: 1 to store the folio. Otherwise what swap_writeout() returns, with the folio done
+ * with as it leaves it: no write needed or the folio left dirty, and unlocked.
+ */
+int swap_writeout_begin(struct folio *folio)
+{
+	int ret = 0;
+
+	if (folio_free_swap(folio))
+		goto out_unlock;
+	ret = arch_prepare_to_swap(folio);
+	if (ret) {
+		folio_mark_dirty(folio);
+		goto out_unlock;
+	}
+	if (is_folio_zero_filled(folio)) {
+		swap_zeromap_folio_set(folio);
+		goto out_unlock;
+	}
+	swap_zeromap_folio_clear(folio);
+	return 1;
+out_unlock:
+	folio_unlock(folio);
+	return ret;
+}
+
+/**
+ * swap_writeout_end - swap_writeout() after zswap_store()
+ * @ctx: the writes of the caller, which submits them
+ * @folio: the folio
+ * @stored: whether zswap stored it
+ *
+ * Return: what swap_writeout() returns.
+ */
+int swap_writeout_end(struct swap_io_ctx *ctx, struct folio *folio, bool stored)
+{
+	if (stored) {
+		count_mthp_stat(folio_order(folio), MTHP_STAT_ZSWPOUT);
+		folio_unlock(folio);
+		return 0;
+	}
+	rcu_read_lock();
+	if (!mem_cgroup_zswap_writeback_enabled(folio_memcg(folio))) {
+		rcu_read_unlock();
+		folio_mark_dirty(folio);
+		return AOP_WRITEPAGE_ACTIVATE;
+	}
+	rcu_read_unlock();
+	__swap_writeout(ctx, folio);
+	return 0;
 }
 
 #if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
