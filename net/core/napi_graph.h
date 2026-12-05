@@ -131,6 +131,8 @@ static const struct bpf_compute_entry napi_entries[] = {
 static struct bpf_computation_graph napi_graph = {
 	.name = "napi",
 	.obj = "napi_struct",
+	/* The extension gets the polls of every NAPI of its device, whoever owns the device. */
+	.capability = CAP_NET_ADMIN,
 	.held = BIT(NAPI_RES_SCHED),
 	BPF_COMPUTE_NODES(napi_nodes),
 	BPF_COMPUTE_RESOURCES(napi_res),
@@ -267,6 +269,8 @@ static const struct bpf_compute_entry rx_entries[] = {
 static struct bpf_computation_graph rx_graph = {
 	.name = "rx",
 	.obj = "sk_buff",
+	/* The extension gets every packet of its device. */
+	.capability = CAP_NET_ADMIN,
 	.held = BIT(RX_RES_PACKET),
 	BPF_COMPUTE_NODES(rx_nodes),
 	BPF_COMPUTE_RESOURCES(rx_res),
