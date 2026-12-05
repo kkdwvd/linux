@@ -29,6 +29,11 @@ extern struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
 						    __u32 list) __ksym;
 extern bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan) __ksym;
 extern void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan) __ksym;
+extern void *bpf_coro_frame_alloc_scan(__u64 size, struct bpf_reclaim_scan *scan) __ksym;
+extern bool bpf_reclaim_scan_enqueue(void *frame, struct bpf_reclaim_scan *scan,
+				     __u32 key) __ksym;
+extern struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont) __ksym;
 extern struct mem_cgroup *bpf_get_root_mem_cgroup(void) __ksym;
 extern void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
 
@@ -628,4 +633,220 @@ int round_no_sleep(void *ctx)
 	if (round)
 		bpf_reclaim_round_end(round);
 	return 0;
+}
+
+/*
+ * The member scan(), which the kernel enters with a request of its own, and the workers of
+ * the queue "scan". A case has folio() of case_flags, which leaves every folio to the kernel.
+ */
+#define SCAN_CASE(name, fn)						\
+	SEC(".struct_ops.link")						\
+	struct bpf_reclaim_ops name = {					\
+		.folio = (void *)flags, .scan = (void *)fn,		\
+	}
+
+/* The continuation in a worker runs the scan and ends the request. */
+static __noinline __used void scan_resume(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	if (bpf_reclaim_scan_run(scan))
+		sum += scan->nr_reclaimed;
+	bpf_reclaim_scan_done(scan);
+}
+
+static __noinline __used void scan_destroy(void *frame)
+{
+	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)((__u64 *)frame)[2]);
+}
+
+/* A frame of the request with the functions @resume and scan_destroy(), or NULL. */
+#define SCAN_FRAME(scan, size, resume)					\
+	({								\
+		__u64 *__f = bpf_coro_frame_alloc_scan(size, scan);	\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)scan_destroy;			\
+			__f[2] = (__u64)(scan);				\
+		}							\
+		__f;							\
+	})
+
+/* scan() gives the request to a worker, or runs its scan itself. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(ok_scan_queue, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_ok_scan_queue, ok_scan_queue);
+
+/* A scan() that may not sleep gives the request away or hands it back. */
+SEC("struct_ops/scan")
+void BPF_PROG(ok_scan_back, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_ok_scan_back, ok_scan_back);
+
+/* The largest frame that a request hosts. */
+SEC("struct_ops/scan")
+void BPF_PROG(ok_scan_room, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 64, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_ok_scan_room, ok_scan_room);
+
+/* And one that is larger. */
+SEC("struct_ops/scan")
+void BPF_PROG(scan_frame_fat, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 72, scan_resume);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_frame_fat, scan_frame_fat);
+
+/* The scan sleeps, and this scan() may not. */
+SEC("struct_ops/scan")
+void BPF_PROG(scan_run_no_sleep, struct bpf_reclaim_scan *scan)
+{
+	bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_run_no_sleep, scan_run_no_sleep);
+
+/* scan() returns with the request: it neither ended it nor gave it away. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_member_leak, struct bpf_reclaim_scan *scan)
+{
+	bpf_reclaim_scan_run(scan);
+}
+SCAN_CASE(case_scan_member_leak, scan_member_leak);
+
+/* A request goes to the workers before its scan, not after it. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_enqueue_scanned, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume);
+
+	if (bpf_reclaim_scan_run(scan) && f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_enqueue_scanned, scan_enqueue_scanned);
+
+/* scan() does not serve the queue. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_dequeue_in_scan, struct bpf_reclaim_scan *scan)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_scan_drop(cont);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_dequeue_in_scan, scan_dequeue_in_scan);
+
+/* A member of the struct_ops makes no request of its own. */
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_request_in_scan, struct bpf_reclaim_scan *scan)
+{
+	struct bpf_reclaim_scan *mine = request();
+
+	if (mine)
+		bpf_reclaim_scan_done(mine);
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_request_in_scan, scan_request_in_scan);
+
+/* The continuation in the worker returns with the request. */
+static __noinline __used void scan_resume_leak(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	bpf_reclaim_scan_run(scan);
+}
+
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_cont_leak, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = SCAN_FRAME(scan, 24, scan_resume_leak);
+
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return;
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_cont_leak, scan_cont_leak);
+
+/* The code of a folio ends its folio, not a request. */
+SEC("struct_ops/folio")
+void BPF_PROG(folio_scan_done, struct folio *folio, __u32 why)
+{
+	bpf_reclaim_scan_done((struct bpf_reclaim_scan *)folio);
+}
+CASE(case_folio_scan_done, folio_scan_done);
+
+/* A worker: it takes a continuation out and gives it back. */
+SEC("?syscall")
+int ok_worker(void *ctx)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_scan_drop(cont);
+	return 0;
+}
+
+/* The worker returns with a continuation that it neither called nor gave back. */
+SEC("?syscall")
+int worker_leak(void *ctx)
+{
+	bpf_reclaim_scan_dequeue(0);
+	return 0;
+}
+
+/* A program does not sleep with a continuation: here in a request of its own. */
+SEC("?syscall")
+int worker_sleeps(void *ctx)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(0);
+	struct bpf_reclaim_scan *scan = request();
+
+	if (scan)
+		bpf_reclaim_scan_done(scan);
+	if (cont)
+		bpf_reclaim_scan_drop(cont);
+	return 0;
+}
+
+/* A program gives a request of its own to the workers. */
+SEC("?syscall")
+int ok_post(void *ctx)
+{
+	struct bpf_reclaim_scan *scan = request();
+	__u64 *f;
+
+	if (!scan)
+		return 1;
+	f = SCAN_FRAME(scan, 24, scan_resume);
+	if (f && bpf_reclaim_scan_enqueue(f, scan, 0))
+		return 0;
+	bpf_reclaim_scan_done(scan);
+	return 2;
 }
