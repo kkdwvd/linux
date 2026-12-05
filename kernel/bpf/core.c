@@ -20,6 +20,7 @@
 #include <uapi/linux/btf.h>
 #include <linux/ctype.h>
 #include <linux/filter.h>
+#include <linux/bpf_coro.h>
 #include <linux/sched/signal.h>
 #include <linux/skbuff.h>
 #include <linux/static_call.h>
@@ -3620,6 +3621,8 @@ static void bpf_prog_free_deferred(struct work_struct *work)
 	if (aux->cgroup_atype != CGROUP_BPF_ATTACH_TYPE_INVALID)
 		bpf_cgroup_atype_put(aux->cgroup_atype);
 #endif
+	bpf_coro_prog_disown(aux->prog);
+	bpf_coro_frames_free(aux->prog);
 	bpf_free_used_maps(aux);
 	bpf_free_used_btfs(aux);
 	bpf_prog_disassoc_struct_ops(aux->prog);
@@ -3645,6 +3648,13 @@ void bpf_prog_free(struct bpf_prog *fp)
 
 	if (aux->dst_prog)
 		bpf_prog_put(aux->dst_prog);
+	/*
+	 * Code of this program that may sleep has ended. Where the grace period for that was
+	 * the only one, the rest of it may still be in a read section of RCU, and the release
+	 * of that program waits for those before anything else, see bpf_coro_prog_release().
+	 */
+	if (aux->coro_prog)
+		bpf_prog_put(aux->coro_prog);
 	bpf_token_put(aux->token);
 	INIT_WORK(&aux->work, bpf_prog_free_deferred);
 	/*
@@ -4202,7 +4212,8 @@ u64 bpf_check_timed_may_goto(struct bpf_timed_may_goto *p)
  * invocation of its own too, but it can interrupt an invocation of the prog on this cpu, or go on
  * next to one that is preempted. So its caller sets count and timestamp, and puts the old ones
  * back at the end. Not when another invocation has set them in the meantime: they are for that
- * one now.
+ * one now. The main prog of a prog that has async callbacks does the same in its insns, since it
+ * can interrupt one of them, see bpf_do_misc_fixups().
  * The caller has disabled migration.
  */
 void bpf_timed_may_goto_save(const struct bpf_prog *prog, struct bpf_timed_may_goto *saved)

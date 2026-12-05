@@ -58,6 +58,40 @@ static long now_ms(void)
 	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/*
+ * The prog runs every 10 ms for 1 s on the cpu of its bpf_wq callback, which spins until its time
+ * is up: each run interrupts it, as the prog would in softirq. The callback is unwound 250 ms after
+ * it began, not 250 ms after the last run.
+ */
+static void test_wq_interrupted(struct timed_may_goto_user *skel)
+{
+	__u64 ran;
+	long start;
+	int i;
+
+	if (!ASSERT_EQ(run_tc(skel->progs.wq_interrupted), 0, "start"))
+		return;
+	for (i = 0; i < 1000 && !READ_ONCE(skel->bss->interrupted_began); i++)
+		usleep(1000);
+	if (!ASSERT_NEQ(skel->bss->interrupted_began, 0, "began"))
+		return;
+	start = now_ms();
+	while (now_ms() - start < 1000) {
+		usleep(10000);
+		run_tc(skel->progs.wq_interrupted);
+	}
+	/* without preemption in the kernel the kworker has the cpu until it is unwound */
+	if (!skel->bss->interrupted_runs) {
+		test__skip();
+		return;
+	}
+	/* 250 ms after the last run at most, it is over */
+	usleep(500 * 1000);
+	ran = skel->bss->interrupted_seen - skel->bss->interrupted_began;
+	ASSERT_GE(skel->bss->interrupted_runs, 5, "runs on top of the callback");
+	ASSERT_LT(ran, 600 * 1000 * 1000ULL, "unwound when its own time was up");
+}
+
 static void test_timer_on_top(struct timed_may_goto_user *skel)
 {
 	long ms = now_ms();
@@ -235,6 +269,8 @@ void serial_test_timed_may_goto(void)
 
 	if (test__start_subtest("async"))
 		test_async(skel);
+	if (test__start_subtest("wq_interrupted"))
+		test_wq_interrupted(skel);
 	if (test__start_subtest("timer_on_top"))
 		test_timer_on_top(skel);
 	if (test__start_subtest("freplace"))
