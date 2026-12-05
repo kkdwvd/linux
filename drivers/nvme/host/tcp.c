@@ -32,6 +32,7 @@
 #include <linux/bpf_coro_queue.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
+#include <linux/notifier.h>
 #include <linux/sched/task.h>
 #include <linux/static_call.h>
 #include <linux/xarray.h>
@@ -198,7 +199,8 @@ struct nvme_tcp_queue {
 	 * The binding of the queue to a BPF thread, or NULL, see "The work of a queue on a BPF
 	 * thread". A kick reads it, behind nvme_tcp_exec_key and in a read section of RCU, and the
 	 * binding is freed after RCU. bpf_nvme_tcp_bind() sets it. An unbind and the free of the
-	 * queue clear it. Each of them holds nvme_tcp_exec_mutex.
+	 * queue clear it, and so does the work item that unbinds the queues of a thread whose body
+	 * is over. Each of them holds nvme_tcp_exec_mutex.
 	 *
 	 * A kick that races with an unbind finds the binding or finds none. If it finds the
 	 * binding, it marks the queue owed and wakes the thread. The thread runs no turn: the turns
@@ -206,6 +208,10 @@ struct nvme_tcp_queue {
 	 * period after it cleared the pointer, and io_work does what that kick asked for. If the
 	 * kick finds none, it queues io_work itself. A queue that stops keeps its binding until it
 	 * is freed. A kick marks it owed, and no turn runs for a queue that is not live.
+	 *
+	 * The body of the thread ends before its queues are unbound. A kick in between finds the
+	 * binding. It marks the queue owed and wakes a thread that runs no more turns, or it
+	 * queues io_work if the task exits by then. The unbind queues io_work for the first.
 	 *
 	 * The pointer has the eight bytes that tls_err and its padding had, and tls_err has the
 	 * padding after recv_ddgst. So no other field moved, and the queue has the size that it had.
@@ -3570,16 +3576,17 @@ static struct nvmf_transport_ops nvme_tcp_transport = {
  * A turn is work of the kernel. No code of an extension runs in it, and it takes no request
  * from a program, so the kfuncs here are not edges of the graph in tcp_graph.h.
  *
- * The queue goes back to io_work when it is unbound and when it is freed. The binding ends
- * before the socket of the queue goes. A queue that stops takes no new turn, and the stop
- * waits for a turn that is under way, see nvme_tcp_bpf_stop_queue(). While the thread exits,
- * a kick queues io_work. A turn and the end of the binding exclude each other through the
- * mutex of the binding. io_work that was queued before the binding, or by an R2T, runs beside
- * a turn as it runs beside a poll of a poll queue: it sends under send_mutex and receives
- * under the lock of the socket.
+ * The queue goes back to io_work when it is unbound, when it is freed, and when the body of
+ * its thread ends, see nvme_tcp_exec_thread_end(). The binding ends before the socket of the
+ * queue goes. A queue that stops takes no new turn, and the stop waits for a turn that is
+ * under way, see nvme_tcp_bpf_stop_queue(). While the thread exits, a kick queues io_work. A
+ * turn and the end of the binding exclude each other through the mutex of the binding. io_work
+ * that was queued before the binding, or by an R2T, runs beside a turn as it runs beside a
+ * poll of a poll queue: it sends under send_mutex and receives under the lock of the socket.
  */
 enum {
 	NVME_TCP_EXEC_OWED,		/* a kick came since the last turn began */
+	NVME_TCP_EXEC_ENDED,		/* the body of the thread is over, the binding goes */
 };
 
 /* What bpf_nvme_tcp_round() returns for a turn that ran. */
@@ -3590,11 +3597,13 @@ enum bpf_nvme_tcp_round {
 
 struct nvme_tcp_exec {
 	struct nvme_tcp_queue	*queue;		/* NULL once its turns have ended, under @lock */
+	struct nvme_tcp_queue	*unbound;	/* @queue, for the unbind that ended the turns */
 	struct task_struct	*task;		/* the thread, a reference is held */
 	unsigned long		flags;
 	unsigned long		id;		/* in nvme_tcp_exec_ids */
 	struct mutex		lock;		/* a turn, against the end of the binding */
 	refcount_t		ref;		/* the binding, and each turn */
+	struct list_head	ended;		/* in nvme_tcp_exec_ended_work() */
 	struct rcu_head		rcu;
 };
 
@@ -3660,6 +3669,112 @@ static void nvme_tcp_exec_end(struct nvme_tcp_exec *exec)
 	static_branch_dec(&nvme_tcp_exec_key);
 	nvme_tcp_exec_put(exec);
 }
+
+/*
+ * The first half of an unbind: end the turns of the binding, and take it out of the array and
+ * out of its queue. With nvme_tcp_exec_mutex held, which also keeps the queue: a queue that is
+ * freed looks for its binding under the mutex first.
+ *
+ * The turns end while the queue still has the binding. A queue that stops waits for a turn
+ * that is under way through the binding that it finds, see nvme_tcp_exec_wait(). So a binding
+ * that it does not find has no turn. A kick that found the binding has marked the queue owed
+ * a grace period after this.
+ */
+static void nvme_tcp_exec_unlist(struct nvme_tcp_exec *exec)
+{
+	exec->unbound = exec->queue;
+	mutex_lock(&exec->lock);
+	exec->queue = NULL;
+	mutex_unlock(&exec->lock);
+	xa_erase(&nvme_tcp_exec_ids, exec->id);
+	RCU_INIT_POINTER(exec->unbound->exec, NULL);
+}
+
+/*
+ * The second half of an unbind: io_work has the work of the queue again, and the binding
+ * ends. With nvme_tcp_exec_mutex held, a grace period after nvme_tcp_exec_unlist().
+ */
+static void nvme_tcp_exec_give_back(struct nvme_tcp_exec *exec)
+{
+	struct nvme_tcp_queue *queue = exec->unbound;
+
+	/*
+	 * io_work runs once, whether the queue is owed or not: a round that found the binding
+	 * after its turns had ended took the mark and ran no turn. A queue that has stopped keeps
+	 * its binding until it is freed, and its io_work must not run again: the stop cancelled
+	 * it, under queue_lock.
+	 */
+	mutex_lock(&queue->queue_lock);
+	if (test_bit(NVME_TCP_Q_LIVE, &queue->flags))
+		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
+	mutex_unlock(&queue->queue_lock);
+	static_branch_dec(&nvme_tcp_exec_key);
+	nvme_tcp_exec_put(exec);
+}
+
+/*
+ * Unbind the queues of the threads whose body is over. One grace period serves all of them: a
+ * thread may end with every queue of a controller bound to it.
+ */
+static void nvme_tcp_exec_ended_work(struct work_struct *work)
+{
+	struct nvme_tcp_exec *exec, *next;
+	unsigned long id;
+	LIST_HEAD(ended);
+
+	mutex_lock(&nvme_tcp_exec_mutex);
+	xa_for_each(&nvme_tcp_exec_ids, id, exec) {
+		if (!test_bit(NVME_TCP_EXEC_ENDED, &exec->flags))
+			continue;
+		nvme_tcp_exec_unlist(exec);
+		list_add_tail(&exec->ended, &ended);
+	}
+	if (!list_empty(&ended)) {
+		synchronize_rcu();
+		list_for_each_entry_safe(exec, next, &ended, ended)
+			nvme_tcp_exec_give_back(exec);
+	}
+	mutex_unlock(&nvme_tcp_exec_mutex);
+}
+
+static DECLARE_WORK(nvme_tcp_exec_ended, nvme_tcp_exec_ended_work);
+
+/*
+ * The body of a BPF kernel thread is over: it returned, or the kernel unwound it. Nobody runs
+ * the turns of the queues that are bound to the thread from now on. Their work would wait for
+ * the exit of the task, after which a kick queues io_work, and what was owed by then would
+ * wait for the next kick. So the binding ends with the body, as an unbind ends it.
+ *
+ * The thread itself calls this, in a read section of RCU, and an unbind sleeps. So the
+ * bindings are marked here, and a work item unbinds them. It runs on the workqueue of
+ * io_work: memory reclaim may wait for the queue. A kick in between marks the queue owed, and
+ * the unbind queues io_work. The mark is on the binding and not on the queue, so a new
+ * binding of the same queue is never taken for one of the thread that ended.
+ *
+ * A task that is no BPF kernel thread has no body that ends. A queue that is bound to one has
+ * its io_work once the task exits, and its binding until an unbind.
+ */
+static int nvme_tcp_exec_thread_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct task_struct *task = data;
+	struct nvme_tcp_exec *exec;
+	bool ended = false;
+	unsigned long id;
+
+	xa_for_each(&nvme_tcp_exec_ids, id, exec) {
+		if (exec->task != task)
+			continue;
+		set_bit(NVME_TCP_EXEC_ENDED, &exec->flags);
+		ended = true;
+	}
+	if (ended)
+		queue_work(nvme_tcp_wq, &nvme_tcp_exec_ended);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block nvme_tcp_exec_end_nb = {
+	.notifier_call = nvme_tcp_exec_thread_end,
+};
 
 static noinline void nvme_tcp_exec_stop(struct nvme_tcp_queue *queue)
 {
@@ -3779,9 +3894,14 @@ __bpf_kfunc_start_defs();
  *
  * From now on, where the driver would queue the io_work of the queue, it marks the queue owed
  * and wakes @task. @task runs the work with bpf_nvme_tcp_round(). The task that dispatches a
- * request still sends in line where it would. The binding ends with bpf_nvme_tcp_unbind() and
- * when the queue is freed. While @task exits, the driver queues io_work as before. A queue
- * with TLS cannot be bound.
+ * request still sends in line where it would. A queue with TLS cannot be bound.
+ *
+ * The binding ends with bpf_nvme_tcp_unbind() and when the queue is freed. If @task is a BPF
+ * kernel thread, it also ends when the body of the thread ends, however it ends. The kernel
+ * does what an unbind does then, soon after the end and without a call of the program: io_work
+ * has the work of the queue again, and a later bpf_nvme_tcp_unbind() finds no binding. A
+ * thread whose body is over when it is bound runs no turn, and its binding stays. While a
+ * task that a queue is bound to exits, and after that, the driver queues io_work as before.
  *
  * The driver does not wake @task for what @task itself makes owed, outside of an interrupt: a
  * turn of it, a continuation or a destroy function that it called and that sent a request, and
@@ -3883,12 +4003,12 @@ unlock:
  *
  * io_work is queued, for what the queue was owed. A turn that is under way ends first.
  *
- * Return: 0, or -ENOENT if the queue is not bound.
+ * Return: 0, or -ENOENT if the queue is not bound: also once the queue was freed, and once
+ * the body of the BPF kernel thread that it was bound to is over.
  */
 __bpf_kfunc int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)
 {
 	struct nvme_tcp_exec *exec;
-	struct nvme_tcp_queue *queue;
 
 	mutex_lock(&nvme_tcp_exec_mutex);
 	exec = xa_load(&nvme_tcp_exec_ids, nvme_tcp_exec_id(ctrl, qid));
@@ -3896,31 +4016,10 @@ __bpf_kfunc int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)
 		mutex_unlock(&nvme_tcp_exec_mutex);
 		return -ENOENT;
 	}
-	queue = exec->queue;
-	/*
-	 * The turns end while the queue still has the binding. A queue that stops waits for a
-	 * turn that is under way through the binding that it finds, see nvme_tcp_exec_wait(). So
-	 * a binding that it does not find has no turn.
-	 */
-	mutex_lock(&exec->lock);
-	exec->queue = NULL;
-	mutex_unlock(&exec->lock);
-	xa_erase(&nvme_tcp_exec_ids, exec->id);
-	RCU_INIT_POINTER(queue->exec, NULL);
+	nvme_tcp_exec_unlist(exec);
 	/* A kick that found the binding marks the queue owed before this returns. */
 	synchronize_rcu();
-	/*
-	 * io_work runs once, whether the queue is owed or not: a round that found the binding
-	 * after its turns had ended took the mark and ran no turn. A queue that has stopped keeps
-	 * its binding until it is freed, and its io_work must not run again: the stop cancelled
-	 * it, under queue_lock.
-	 */
-	mutex_lock(&queue->queue_lock);
-	if (test_bit(NVME_TCP_Q_LIVE, &queue->flags))
-		queue_work_on(queue->io_cpu, nvme_tcp_wq, &queue->io_work);
-	mutex_unlock(&queue->queue_lock);
-	static_branch_dec(&nvme_tcp_exec_key);
-	nvme_tcp_exec_put(exec);
+	nvme_tcp_exec_give_back(exec);
 	mutex_unlock(&nvme_tcp_exec_mutex);
 	return 0;
 }
@@ -4020,14 +4119,19 @@ static void __init nvme_tcp_exec_init(void)
 {
 	if (register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &nvme_tcp_exec_kfunc_set))
 		pr_warn("no BPF threads for queues: the kfuncs did not register\n");
+	bpf_kthread_end_notifier_register(&nvme_tcp_exec_end_nb);
 }
 
 /*
- * The controllers are gone, and every binding went with its queue. A binding is freed after
- * RCU by a function of this module, so the code of the module stays until the last one is.
+ * The controllers are gone, and every binding went with its queue. No thread calls the
+ * notifier once it is unregistered, and the work item finds no binding. A binding is freed
+ * after RCU by a function of this module, so the code of the module stays until the last one
+ * is.
  */
 static void __exit nvme_tcp_exec_exit(void)
 {
+	bpf_kthread_end_notifier_unregister(&nvme_tcp_exec_end_nb);
+	cancel_work_sync(&nvme_tcp_exec_ended);
 	rcu_barrier();
 }
 
