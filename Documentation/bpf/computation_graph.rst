@@ -291,7 +291,9 @@ If a continuation is cancelled, for example because it throws, the body that
 called it is cancelled too, and the thread ends. The invocation has ended by
 then: the landing pad of the continuation ended it. ``bpf_kthread_stop()``
 returns ``-ECANCELED`` for such a thread. The thread serves nothing after
-that, so a program creates a new one.
+that, so a program creates a new one. If the keeper keeps the queue, it
+gives back what waits for a thread whose body has ended, see "The server"
+in 3.3.
 
 2.4 Edges
 ---------
@@ -707,7 +709,8 @@ The lease.
   the lease: its lease runs from the join of the opener.
 
 Taking back.
-  The keeper takes a pending invocation back when its lease runs out and
+  The keeper takes a pending invocation back when its lease runs out, when
+  the thread that serves its instance ends, see "The server" below, and
   when its instance is closed. It ends an invocation the same way when a
   program drops the handle, and when ``bpf_coro_queue_enqueue()`` cannot let
   it wait. In each case the keeper runs the destroy function of the frame,
@@ -778,6 +781,28 @@ Letting go.
   then. For a queue that sleeps the wait is for every program that may
   sleep, so no program waits that way, and no code that holds a lock that
   such a program needs.
+
+The server.
+  An instance remembers the BPF kthread whose body asked it for a
+  continuation last. That thread is the server of the instance. When its
+  body ends, nobody asks any more: the body returned, the thread was
+  stopped, or the kernel unwound the body after an exception or a
+  cancellation. The keeper then takes back what is pending in the instance
+  at once, with ``BPF_CORO_QUEUE_SERVER``, and the instance is stalled like
+  one whose lease ran out. So no invocation waits for its lease in a queue
+  that nobody serves, and the instance takes the next one when a program
+  asks it again, like a new thread. The thread does this where its body
+  ends, and not where its task exits: the task of a thread that returned
+  stays until ``bpf_kthread_stop()``. The keeper learns the server by
+  itself, from the dequeue. A path has no kfunc that binds a thread, and
+  writes nothing for this. If several threads ask one instance in turn, the
+  last one is the server, and the end of another one changes nothing. A
+  task that is not a BPF kthread is never the server, like the thread of a
+  loader that runs a syscall program: nothing tells the keeper when such a
+  task stops asking, and the lease covers what it leaves behind. A thread
+  holds no continuation when its body has ended: the verifier lets no
+  program end with one, and the landing pad of a body that is unwound
+  drops it.
 
 All functions except ``bpf_coro_instance_close()`` and
 ``bpf_coro_queue_synchronize()`` can be called from process context, from

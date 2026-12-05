@@ -39,6 +39,7 @@ struct bpf_computation_graph;
 struct bpf_coro_instance;
 struct bpf_prog;
 struct bpf_prog_aux;
+struct task_struct;
 
 /* A queue has this many levels at most, see @levels of struct bpf_compute_queue. */
 #define BPF_CORO_QUEUE_LEVELS	4
@@ -57,6 +58,8 @@ enum bpf_coro_queue_cause {
 	 * bpf_coro_queue_enqueue().
 	 */
 	BPF_CORO_QUEUE_REFUSED,
+	/* The BPF kthread that served the instance ended while the invocation was pending. */
+	BPF_CORO_QUEUE_SERVER,
 };
 
 /**
@@ -142,12 +145,18 @@ struct bpf_coro_queue {
  * @out: the links that are not pending and not idle: a program holds a handle to them, or
  *	the keeper is giving them back. bpf_coro_instance_close() waits until there is none.
  * @closed: the instance takes no invocation
- * @stalled: a lease ran out. The instance takes no invocation until a program asks it for
- *	a continuation again.
+ * @stalled: a lease ran out, or the thread that served the instance ended. The instance takes
+ *	no invocation until a program asks it for a continuation again.
  * @armed: @timer is running
  * @handed: a program took a continuation out since the last close. The kfunc that takes
  *	the invocation from the program may still run when the instance has stopped counting
  *	it, and the next close waits for it.
+ * @listed: the instance is on the list of the instances that have had a server, by @served.
+ *	It is from its first server until the next close.
+ * @server: the BPF kthread that serves the instance: the one whose body asked it for a
+ *	continuation last. NULL if none did since the last close, and when that thread has
+ *	ended. The pointer is compared with current and never followed.
+ * @served: the place of the instance on that list
  * @timer: runs out when the first lease does
  * @work: gives the links on @back back to the subsystem
  * @closer: the task that waits in bpf_coro_instance_close()
@@ -165,6 +174,9 @@ struct bpf_coro_instance {
 	bool stalled;
 	bool armed;
 	bool handed;
+	bool listed;
+	struct task_struct *server;
+	struct list_head served;
 	struct hrtimer timer;
 	struct work_struct work;
 	struct rcuwait closer;
