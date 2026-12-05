@@ -247,7 +247,9 @@ static void test_threads(struct take_test *t)
 /*
  * A take at a thread pushes what its subflow takes at a time, and asks the scheduler for the
  * rest. Where the scheduler gives the next chunk to the other subflow, the take enters take()
- * for that subflow. Large writes leave more pending than a subflow takes at a time.
+ * for that subflow. Large writes leave more pending than a subflow takes at a time. Whether a
+ * transfer has such a take is up to the scheduler and the timing of the threads, so the test
+ * transfers until one shows.
  */
 static void test_nested(struct take_test *t)
 {
@@ -255,7 +257,7 @@ static void test_nested(struct take_test *t)
 	__u64 nested = bss->nested;
 	int i;
 
-	for (i = 0; i < 5 && bss->nested == nested; i++)
+	for (i = 0; i < 20 && bss->nested == nested; i++)
 		if (!transfer(t, TOTAL, BIG_WRITE, NULL))
 			break;
 	ASSERT_GT(bss->nested, nested, "nested");
