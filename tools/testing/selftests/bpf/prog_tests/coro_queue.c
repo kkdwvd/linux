@@ -919,16 +919,25 @@ static bool server_asks(struct coro_queue *skel, __u32 idx)
 	return !skel->bss->server_ask[idx];
 }
 
-/*
- * Start the thread @idx for the batch of @key. It has asked the batch once when this returns,
- * so it is the server of that instance.
- */
-static bool start_server(struct coro_queue *skel, __u32 idx, __u32 key)
+/* Start the thread @idx for the batch of @key. It has not asked the batch yet. */
+static bool create_server(struct coro_queue *skel, __u32 idx, __u32 key)
 {
 	skel->bss->server_key[idx] = key;
 	skel->bss->server_end[idx] = 0;
 	skel->bss->server_ask[idx] = 0;
-	if (!ASSERT_OK(run_server(skel->progs.start_server, idx), "start_server"))
+	return ASSERT_OK(run_server(skel->progs.start_server, idx), "start_server");
+}
+
+/*
+ * Start the thread @idx for the batch of @key, which is empty. The thread has asked the batch
+ * once when this returns, and found nothing, as an executor does before it sleeps. The server
+ * of an instance is the thread that found it empty last, so the thread serves the batch before
+ * the test puts an item there.
+ */
+static bool start_server(struct coro_queue *skel, __u32 idx, __u32 key)
+{
+	if (!ASSERT_EQ(waiting(skel, BATCH, key), 0, "empty for its server") ||
+	    !create_server(skel, idx, key))
 		return false;
 	return ASSERT_TRUE(server_asks(skel, idx), "server_asks");
 }
@@ -1044,9 +1053,10 @@ static void test_server_throws(struct coro_queue *skel)
 }
 
 /*
- * Two threads ask one batch. The one that asked last is its server, and the end of the other
- * one changes nothing: the item waits on, and the batch takes the next one. A task that is
- * not a BPF kthread asks too, like this test, and the server stays what it was.
+ * Two threads ask one batch, and each finds it empty. The one that did last is its server, and
+ * the end of the other one changes nothing: the item waits on, and the batch takes the next
+ * one. A task that is not a BPF kthread asks too, like this test, and the server stays what it
+ * was.
  */
 static void test_server_other(struct coro_queue *skel)
 {
@@ -1075,6 +1085,75 @@ stop:
 	skel->bss->server_end[1] = END_RETURN;
 	ASSERT_EQ(stop_server(skel, 1), SERVER_RET, "stop_server second");
 out:
+	take(skel, skel->progs.take_batch, 0);
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
+/*
+ * A dequeue that returns an item does not look at the server, so a thread that takes items out
+ * and never finds its batch empty is not the server. When its body ends, what waits in the
+ * batch waits for the lease.
+ *
+ * The thread that found the batch empty before is the server meanwhile, also when it asks no
+ * more. When its body ends, the keeper gives back what waits and stalls the batch, though the
+ * other thread lives. That thread asks again and finds nothing: the stall is over, and it
+ * serves the batch.
+ */
+static void test_server_busy(struct coro_queue *skel)
+{
+	bool first = false, second = false;
+	__u64 start = now_ms();
+
+	/* Two items wait. A thread takes the first one out, and does not see the batch empty. */
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 0), "run_item") ||
+	    !ASSERT_OK(run_item(skel, WAY_BATCH, 1), "run_item for the lease"))
+		goto out;
+	first = create_server(skel, 0, 0);
+	if (!first || !ASSERT_TRUE(server_asks(skel, 0), "server_asks"))
+		goto out;
+	ASSERT_EQ(item_result(skel, 0), DONE, "result taken");
+	/* Its body ends. The keeper leaves the other item, and the lease takes it back. */
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	first = false;
+	ASSERT_EQ(wait_result(skel, 1), HANDED_BACK | BPF_TESTMOD_ITEM_LEASE, "result at the lease");
+	ASSERT_GE(now_ms() - start, ITEM_LOAN_MS - 1, "not before the lease ran out");
+
+	/* A thread finds the batch empty. Another one then takes an item out, and is no server. */
+	first = start_server(skel, 0, 0);
+	if (!first ||
+	    !ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 2), "run_item busy") ||
+	    !ASSERT_OK(run_item(skel, WAY_BATCH, 3), "run_item for the server"))
+		goto out;
+	second = create_server(skel, 1, 0);
+	if (!second || !ASSERT_TRUE(server_asks(skel, 1), "server_asks busy"))
+		goto out;
+	ASSERT_EQ(item_result(skel, 2), DONE, "result taken busy");
+	/* The server ends. The keeper gives back what waits, though the other thread lives. */
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(wait_result(skel, 3), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER, "result");
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server of the server");
+	first = false;
+	ASSERT_EQ(stalled(skel, BATCH, 0), 1, "stalled");
+	/* The other thread asks, and finds nothing. The stall is over, and it is the server. */
+	ASSERT_TRUE(server_asks(skel, 1), "server_asks empty");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled served");
+	if (ASSERT_OK(run_item(skel, WAY_BATCH, 4), "run_item served")) {
+		ASSERT_EQ(waiting(skel, BATCH, 0), 1, "waiting served");
+		skel->bss->server_end[1] = END_RETURN;
+		ASSERT_EQ(wait_result(skel, 4), HANDED_BACK | BPF_TESTMOD_ITEM_SERVER,
+			  "result of the new server");
+	}
+out:
+	if (first) {
+		skel->bss->server_end[0] = END_RETURN;
+		ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server first");
+	}
+	if (second) {
+		skel->bss->server_end[1] = END_RETURN;
+		ASSERT_EQ(stop_server(skel, 1), SERVER_RET, "stop_server second");
+	}
+	take(skel, skel->progs.take_batch, 0);
 	take(skel, skel->progs.take_batch, 0);
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
@@ -1414,6 +1493,8 @@ void test_coro_queue(void)
 		test_server_throws(skel);
 	if (test__start_subtest("server_other"))
 		test_server_other(skel);
+	if (test__start_subtest("server_busy"))
+		test_server_busy(skel);
 	if (test__start_subtest("server_close"))
 		test_server_close(skel);
 	if (test__start_subtest("close_many"))
