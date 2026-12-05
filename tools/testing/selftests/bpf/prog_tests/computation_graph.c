@@ -7,9 +7,12 @@
  * and test_kmods/bpf_testmod_graph.c.
  */
 #include <test_progs.h>
+#include "cap_helpers.h"
 #include "computation_graph.skel.h"
 #include "computation_graph_tail.skel.h"
 #include "computation_graph_tail_ext.skel.h"
+#include "computation_graph_cap.skel.h"
+#include "computation_graph_cap_ext.skel.h"
 #include "../test_kmods/bpf_testmod.h"
 
 static int run(struct bpf_program *prog)
@@ -623,6 +626,168 @@ out:
 	computation_graph_tail__destroy(skel);
 }
 
+static char cap_log[16 * 1024];
+
+/* Run @load without CAP_NET_ADMIN if @drop is set, and return what it returned. */
+static int without_net_admin(bool drop, int (*load)(void *arg), void *arg)
+{
+	__u64 caps = 0;
+	int err;
+
+	if (drop && !ASSERT_OK(cap_disable_effective(1ULL << CAP_NET_ADMIN, &caps),
+			       "drop CAP_NET_ADMIN"))
+		return 0;
+	err = load(arg);
+	if (drop)
+		ASSERT_OK(cap_enable_effective(caps, NULL), "restore CAP_NET_ADMIN");
+	return err;
+}
+
+static int load_cap_skel(void *arg)
+{
+	return computation_graph_cap__load(arg);
+}
+
+/*
+ * Load the program @name of progs/computation_graph_cap.c alone, bound to the program
+ * @owner if that is a descriptor. If @msg is set, the loader has no CAP_NET_ADMIN, and the
+ * load fails with -EPERM and @msg in the log.
+ */
+static struct computation_graph_cap *load_cap_prog(const char *name, int owner, bool drop,
+						   const char *msg)
+{
+	struct computation_graph_cap *skel = computation_graph_cap__open();
+	struct bpf_program *prog, *other;
+	int err;
+
+	if (!ASSERT_OK_PTR(skel, "open"))
+		return NULL;
+	prog = bpf_object__find_program_by_name(skel->obj, name);
+	if (!ASSERT_OK_PTR(prog, name))
+		goto err;
+	bpf_object__for_each_program(other, skel->obj)
+		bpf_program__set_autoload(other, other == prog);
+	/* The member is loaded with its map. */
+	bpf_map__set_autocreate(skel->maps.cap_ops, prog == skel->progs.cap_server);
+	cap_log[0] = '\0';
+	bpf_program__set_log_buf(prog, cap_log, sizeof(cap_log));
+	if (owner > 0 && !ASSERT_OK(bpf_program__set_coro_prog_fd(prog, owner), "set_coro_prog_fd"))
+		goto err;
+	err = without_net_admin(drop, load_cap_skel, skel);
+	if (!msg) {
+		if (ASSERT_OK(err, name))
+			return skel;
+		fprintf(stderr, "%s\n", cap_log);
+	} else if (ASSERT_EQ(err, -EPERM, name)) {
+		ASSERT_HAS_SUBSTR(cap_log, msg, "log");
+	}
+err:
+	computation_graph_cap__destroy(skel);
+	return NULL;
+}
+
+static int load_cap_ext(void *arg)
+{
+	return computation_graph_cap_ext__load(arg);
+}
+
+/* Load the extension program for cap_global() of @target, like load_cap_prog(). */
+static struct computation_graph_cap_ext *load_cap_ext_for(struct bpf_program *target, bool drop,
+							  const char *msg)
+{
+	struct computation_graph_cap_ext *ext = computation_graph_cap_ext__open();
+	int err;
+
+	if (!ASSERT_OK_PTR(ext, "open the extension"))
+		return NULL;
+	cap_log[0] = '\0';
+	bpf_program__set_log_buf(ext->progs.cap_ext, cap_log, sizeof(cap_log));
+	if (!ASSERT_OK(bpf_program__set_attach_target(ext->progs.cap_ext, bpf_program__fd(target),
+						      "cap_global"), "set_attach_target"))
+		goto err;
+	err = without_net_admin(drop, load_cap_ext, ext);
+	if (!msg) {
+		if (ASSERT_OK(err, "load the extension"))
+			return ext;
+		fprintf(stderr, "%s\n", cap_log);
+	} else if (ASSERT_EQ(err, -EPERM, "load the extension")) {
+		ASSERT_HAS_SUBSTR(cap_log, msg, "log");
+	}
+err:
+	computation_graph_cap_ext__destroy(ext);
+	return NULL;
+}
+
+struct cap_attach {
+	struct bpf_program *ext, *target;
+	struct bpf_link *link;
+};
+
+static int attach_cap_ext(void *arg)
+{
+	struct cap_attach *a = arg;
+
+	a->link = bpf_program__attach_freplace(a->ext, bpf_program__fd(a->target), "cap_global");
+	return libbpf_get_error(a->link);
+}
+
+/*
+ * The path "testmod_job" states CAP_NET_ADMIN. A program that takes part in the path is
+ * loaded only by a task that has the capability: a server of the path, a program that calls
+ * a kfunc of it, a program that is bound to one of these, and an extension of one. An
+ * extension is asked again where it is attached to another program. A program that takes no
+ * part is loaded without the capability.
+ */
+static void test_capability(void)
+{
+	struct computation_graph_cap *server, *opens = NULL, *none = NULL, *skel;
+	struct computation_graph_cap_ext *ext;
+	struct cap_attach attach = {};
+	int owner;
+
+	load_cap_prog("cap_server", 0, true,
+		      "the program is an entry of path testmod_job, which needs capability 12");
+	load_cap_prog("cap_opens", 0, true,
+		      "the program calls a kfunc of path testmod_job, which needs capability 12");
+	skel = load_cap_prog("cap_none", 0, true, NULL);
+	computation_graph_cap__destroy(skel);
+
+	server = load_cap_prog("cap_server", 0, false, NULL);
+	if (!server)
+		return;
+	owner = bpf_program__fd(server->progs.cap_server);
+	load_cap_prog("cap_bound", owner, true,
+		      "the program is bound to a program of a path that needs capability 12");
+	skel = load_cap_prog("cap_bound", owner, false, NULL);
+	computation_graph_cap__destroy(skel);
+
+	opens = load_cap_prog("cap_opens", 0, false, NULL);
+	none = load_cap_prog("cap_none", 0, true, NULL);
+	if (!opens || !none)
+		goto out;
+	load_cap_ext_for(opens->progs.cap_opens, true,
+			 "Extension program needs capability 12, as a path of the original does");
+	ext = load_cap_ext_for(opens->progs.cap_opens, false, NULL);
+	computation_graph_cap_ext__destroy(ext);
+	/* An extension that was loaded for a program of no path is attached to one of the path. */
+	ext = load_cap_ext_for(none->progs.cap_none, true, NULL);
+	if (!ext)
+		goto out;
+	attach.ext = ext->progs.cap_ext;
+	attach.target = opens->progs.cap_opens;
+	if (!ASSERT_EQ(without_net_admin(true, attach_cap_ext, &attach), -EPERM,
+		       "attach without the capability"))
+		bpf_link__destroy(attach.link);
+	if (ASSERT_OK(without_net_admin(false, attach_cap_ext, &attach),
+		      "attach with the capability"))
+		bpf_link__destroy(attach.link);
+	computation_graph_cap_ext__destroy(ext);
+out:
+	computation_graph_cap__destroy(none);
+	computation_graph_cap__destroy(opens);
+	computation_graph_cap__destroy(server);
+}
+
 void test_computation_graph(void)
 {
 	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
@@ -694,6 +859,8 @@ void test_computation_graph(void)
 		test_region(skel);
 	if (test__start_subtest("tail_calls"))
 		test_tail_calls();
+	if (test__start_subtest("capability"))
+		test_capability();
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
