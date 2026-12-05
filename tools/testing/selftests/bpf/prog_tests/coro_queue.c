@@ -152,6 +152,23 @@ static int waiting(struct coro_queue *skel, __u32 queue, __u32 key)
 	return run(skel->progs.waiting);
 }
 
+/* Is the instance of @queue for @key stalled? */
+static int stalled(struct coro_queue *skel, __u32 queue, __u32 key)
+{
+	skel->bss->queue = queue;
+	skel->bss->key = key;
+	return run(skel->progs.queue_stalled);
+}
+
+/* For how long the oldest item in the batch of @key has waited, in ns. */
+static __u64 batch_age(struct coro_queue *skel, __u32 key)
+{
+	skel->bss->key = key;
+	skel->bss->age = ~0ULL;
+	run(skel->progs.batch_age);
+	return skel->bss->age;
+}
+
 /* Take an item out of @queue of @key, and call the destroy function of its frame. */
 static int destroy_next(struct coro_queue *skel, __u32 queue, __u32 key)
 {
@@ -576,6 +593,9 @@ static void test_lease(struct coro_queue *skel)
 	ASSERT_STREQ(skel->bss->back_queue, "batch", "back queue");
 	ASSERT_EQ(skel->bss->destroyed, destroyed + 1, "destroyed");
 	ASSERT_EQ(waiting(skel, BATCH, 0), 0, "waiting");
+	/* The module can tell this batch from one that is empty and takes items. */
+	ASSERT_EQ(stalled(skel, BATCH, 0), 1, "stalled");
+	ASSERT_EQ(stalled(skel, BATCH, 1), 0, "stalled other key");
 
 	/* The batch is stalled: the keeper refuses the next item. Another key is not. */
 	ASSERT_OK(run_item(skel, WAY_BATCH, 1), "run_item stalled");
@@ -587,6 +607,7 @@ static void test_lease(struct coro_queue *skel)
 
 	/* A program asks the batch for an item, and the stall is over. */
 	ASSERT_EQ(take(skel, skel->progs.take_batch, 0), 1, "take_batch empty");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled served");
 	ASSERT_OK(run_item(skel, WAY_BATCH, 2), "run_item served");
 	ASSERT_EQ(waiting(skel, BATCH, 0), 1, "waiting served");
 	ASSERT_EQ(take(skel, skel->progs.take_batch, 0), 0, "take_batch");
@@ -1045,11 +1066,66 @@ static void test_back(struct coro_queue *skel)
 	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
 }
 
+/* The time between two items of the test of the ages. */
+#define AGE_GAP_MS	100
+#define AGE_GAP_NS	(AGE_GAP_MS * 1000000ULL)
+
+/*
+ * What the module reads of an instance. The age of a batch is the time for which its oldest
+ * item has waited, and 0 if it has none: it drops when that item leaves. An instance is
+ * stalled from the end of its server until a program asks it, or until the module opens it.
+ */
+static void test_reads(struct coro_queue *skel)
+{
+	__u64 age;
+
+	ASSERT_EQ(batch_age(skel, 0), 0, "age empty");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled empty");
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH, 0), "run_item"))
+		return;
+	usleep(AGE_GAP_MS * 1000);
+	if (!ASSERT_OK(run_item(skel, WAY_BATCH_HOSTED, 1), "run_item later"))
+		goto out;
+	age = batch_age(skel, 0);
+	ASSERT_GE(age, AGE_GAP_NS, "age of the oldest");
+	ASSERT_LT(age, ITEM_LOAN_MS * 1000000ULL, "age below the lease");
+	ASSERT_EQ(batch_age(skel, 1), 0, "age other key");
+	/* The oldest item leaves, and the age is that of the item that came later. */
+	ASSERT_EQ(take(skel, skel->progs.take_batch_aged, 0), 0, "take_batch_aged");
+	ASSERT_GE(skel->bss->age_before, age, "age before");
+	ASSERT_GT(skel->bss->age_after, 0, "age after");
+	ASSERT_LE(skel->bss->age_after + AGE_GAP_NS / 2, skel->bss->age_before, "age dropped");
+	ASSERT_EQ(take(skel, skel->progs.take_batch_aged, 0), 0, "take_batch_aged last");
+	ASSERT_EQ(skel->bss->age_after, 0, "age after the last");
+	ASSERT_EQ(item_result(skel, 0), DONE, "result");
+	ASSERT_EQ(item_result(skel, 1), DONE, "result later");
+
+	/* The server of an empty batch ends. The batch is empty still, and stalled now. */
+	if (!start_server(skel, 0, 0))
+		goto out;
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled with a server");
+	skel->bss->server_end[0] = END_RETURN;
+	ASSERT_EQ(stop_server(skel, 0), SERVER_RET, "stop_server");
+	ASSERT_EQ(waiting(skel, BATCH, 0), 0, "waiting");
+	ASSERT_EQ(stalled(skel, BATCH, 0), 1, "stalled");
+	ASSERT_EQ(stalled(skel, BATCH, 1), 0, "stalled other key");
+	ASSERT_EQ(stalled(skel, SHELF, 0), 0, "stalled other queue");
+	ASSERT_EQ(stalled(skel, 3, 0), -EINVAL, "stalled no such queue");
+	/* An open ends the stall, like a program that asks. */
+	run(skel->progs.open_queues);
+	ASSERT_EQ(stalled(skel, BATCH, 0), 0, "stalled open");
+out:
+	take(skel, skel->progs.take_batch, 0);
+	take(skel, skel->progs.take_batch, 0);
+	ASSERT_EQ(run(skel->progs.items_live), 0, "items_live");
+}
+
 void test_coro_queue(void)
 {
 	static const char * const bound_names[] = {
 		"take_shelf", "take_batch", "take_desk", "destroy_next", "close_with_handle",
 		"close_with_batch_handle", "close_with_desk_handle", "start_server",
+		"take_batch_aged",
 	};
 	struct bpf_program *bound[ARRAY_SIZE(bound_names)];
 	struct bpf_link *link = NULL, *back = NULL;
@@ -1120,6 +1196,8 @@ void test_coro_queue(void)
 		test_server_close(skel);
 	if (test__start_subtest("back"))
 		test_back(skel);
+	if (test__start_subtest("reads"))
+		test_reads(skel);
 	if (test__start_subtest("detach"))
 		test_detach(skel, &link);
 	/*
