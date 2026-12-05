@@ -5759,6 +5759,24 @@ void kick_defer_list_purge(unsigned int cpu)
 	}
 }
 
+#ifdef CONFIG_BPF_SYSCALL
+/*
+ * Have softirq poll the backlog of this CPU, with nothing in its queue, for what the CPU has
+ * to do behind a poll: the round, see napi_round_owe(). As kick_defer_list_purge() has the
+ * backlog of a CPU polled for its list. Bottom halves are off.
+ */
+void backlog_schedule(void)
+{
+	struct softnet_data *sd = this_cpu_ptr(&softnet_data);
+	unsigned long flags;
+
+	backlog_lock_irq_save(sd, &flags);
+	if (!__test_and_set_bit(NAPI_STATE_SCHED, &sd->backlog.state))
+		backlog_schedule_irqoff(&sd->backlog);
+	backlog_unlock_irq_restore(sd, flags);
+}
+#endif
+
 #ifdef CONFIG_NET_FLOW_LIMIT
 int netdev_flow_limit_table_len __read_mostly = (1 << 12);
 #endif
@@ -8965,8 +8983,11 @@ static __always_inline int ____napi_poll(struct napi_struct *n, bool *repoll, co
 
 			xdp_do_check_flushed(n);
 		}
-		if (hooked)
+		if (hooked) {
 			napi_poll_end();
+			/* the poll is over: the round, where a program asked for one */
+			napi_round_poll(n, work < weight);
+		}
 	}
 
 	if (unlikely(work > weight))
@@ -11652,6 +11673,10 @@ static int dev_xdp_install(struct net_device *dev, enum bpf_xdp_mode mode,
 		}
 		if (prog->expected_attach_type == BPF_XDP_CPUMAP) {
 			NL_SET_ERR_MSG(extack, "BPF_XDP_CPUMAP programs can not be attached to a device");
+			return -EINVAL;
+		}
+		if (prog->expected_attach_type == BPF_XDP_ROUND) {
+			NL_SET_ERR_MSG(extack, "BPF_XDP_ROUND programs can not be attached to a device");
 			return -EINVAL;
 		}
 	}
