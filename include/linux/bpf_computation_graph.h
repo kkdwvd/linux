@@ -417,15 +417,23 @@ struct bpf_compute_entry {
 /**
  * struct bpf_compute_spawn - an invocation of this path opens invocations of another path
  * @child: the name of the path of the children. It must already be registered.
+ * @kfunc: the kfunc of the operation that opens the children. NULL if only the kernel runs
+ *	that operation. Then @from and @to name it.
+ * @from: without @kfunc, the node that the operation of the kernel starts at
+ * @to: without @kfunc, the node that it leads to
  * @borrows: the resources of this path that the children use, one bit each. The child path
  *	must have a resource with the same name, keep and context that is marked @borrowed.
+ *
+ * The kernel opens the children inside one operation of the opener's path, and the spawn
+ * names it. The opener holds every resource in @borrows before that operation or after it.
  *
  * The opener may have children for as long as it holds every resource in @borrows. The
  * edge that releases one of them is the join: the kernel waits there until every child has
  * ended. An opener that lends nothing does not wait for its children.
  *
  * An end at a node that holds a lent resource releases it, so it is a join too. The graph
- * has a join for each resource in @borrows.
+ * has a join for each resource in @borrows. The operation that opens the children is the
+ * join if it releases what it lends: the children have ended when it returns.
  *
  * The lease of a borrowed resource runs from the join. A child may wait in a queue while
  * its opener does other work, and that time does not count. Once the opener is at the join,
@@ -433,6 +441,9 @@ struct bpf_compute_entry {
  */
 struct bpf_compute_spawn {
 	const char *child;
+	const char *kfunc;
+	u8 from;
+	u8 to;
 	u32 borrows;
 };
 
@@ -634,6 +645,20 @@ struct bpf_computation_graph {
 		.member = _member,						\
 		.node = BPF_COMPUTE_NONE,					\
 		.ctx = (_ctx) + __BPF_COMPUTE_BAD((_ctx) & BPF_COMPUTE_CTX_INVOCATION), \
+	}
+
+/* The operation @_kfunc opens the invocations of the path @_child. Optional: .borrows. */
+#define BPF_COMPUTE_SPAWN(_child, _kfunc, ...)					\
+	{ .child = _child, .kfunc = _kfunc, ##__VA_ARGS__ }
+
+/* As BPF_COMPUTE_SPAWN(), for the operation from @_from to @_to that only the kernel runs. */
+#define BPF_COMPUTE_KERNEL_SPAWN(_child, _from, _to, ...)			\
+	{									\
+		.child = _child,						\
+		.from = (_from) + __BPF_COMPUTE_BAD((_from) >= BPF_COMPUTE_ANY) + \
+			__BPF_COMPUTE_BAD((_to) >= BPF_COMPUTE_ANY),		\
+		.to = _to,							\
+		##__VA_ARGS__							\
 	}
 
 /* These set a table of struct bpf_computation_graph together with its length. */
