@@ -11,6 +11,9 @@
  * drops, that a thread ends with the destroy function and that nobody takes, and for a send
  * that faults halfway. A plain TCP connection cannot ask.
  *
+ * The programs of progs/sock_copy_fail.c leave the graphs of the split copy, and the verifier
+ * does not load them.
+ *
  * One extension is attached at a time, so the test is serial.
  */
 #include <pthread.h>
@@ -19,6 +22,7 @@
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 #include "sock_copy.skel.h"
+#include "sock_copy_fail.skel.h"
 
 #ifndef IPPROTO_MPTCP
 #define IPPROTO_MPTCP 262
@@ -431,6 +435,8 @@ void serial_test_sock_copy(void)
 	struct bpf_program *exec;
 	struct sock_copy *skel;
 	int cg_fd, i;
+
+	RUN_TESTS(sock_copy_fail);
 
 	cg_fd = test__join_cgroup(CG_NAME);
 	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
