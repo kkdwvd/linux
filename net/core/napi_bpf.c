@@ -274,11 +274,11 @@ late_initcall(bpf_napi_kfunc_init);
  *   continuation that a thread has in hand, up to the return of the kfunc that ends it: no
  *   thread is in the driver's poll under bpf_napi_poll_run() when the unbind returns. The
  *   keeper sees to that in two steps, bpf_coro_instance_shut() for each NAPI and one
- *   bpf_coro_queue_synchronize() where many NAPIs of a device are unbound. A detach takes
- *   back what waits. A thread hands a poll back with bpf_napi_drop(), and its continuation
- *   does with bpf_napi_poll_native(). bpf_napi_poll() takes nothing back: a poll that waits
- *   is for the program that takes it out of the queue, so the code of the extension runs
- *   for every poll that it suspended.
+ *   bpf_coro_queue_synchronize(): a device that stops unbinds all its NAPIs with one wait,
+ *   see napi_bpf_unbind_stop(). A detach takes back what waits. A thread hands a poll back
+ *   with bpf_napi_drop(), and its continuation does with bpf_napi_poll_native().
+ *   bpf_napi_poll() takes nothing back: a poll that waits is for the program that takes it
+ *   out of the queue, so the code of the extension runs for every poll that it suspended.
  * - A thread does not sleep with a continuation in hand, and the verifier sees to that. So
  *   a poll that a thread took out waits for as long as that thread runs before it calls
  *   or drops the continuation.

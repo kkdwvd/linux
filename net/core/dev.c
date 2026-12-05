@@ -1834,6 +1834,9 @@ static void __dev_close_many(struct list_head *head)
 
 		netdev_assert_locked_ops_compat(dev);
 
+		/* Before the driver disables the NAPIs one by one */
+		napi_bpf_unbind_stop(dev);
+
 		if (ops->ndo_stop)
 			ops->ndo_stop(dev);
 
@@ -8242,6 +8245,24 @@ static void napi_bpf_unbind_many(struct net_device *dev, const struct task_struc
 void napi_bpf_unbind_dev(struct net_device *dev)
 {
 	napi_bpf_unbind_many(dev, NULL);
+}
+
+/**
+ * napi_bpf_unbind_stop() - unbind the NAPIs of a device before its driver stops it
+ * @dev: the device, before ndo_stop()
+ *
+ * The driver disables its NAPIs one after the other, and each disable unbinds its NAPI and
+ * waits. With every NAPI unbound here, with one wait, the driver finds none that is bound.
+ * A NAPI that is bound behind this is left to its disable.
+ */
+void napi_bpf_unbind_stop(struct net_device *dev)
+{
+	/* The key is off unless a NAPI is bound to a BPF kthread, of this device or another. */
+	if (!napi_poll_hooked())
+		return;
+	netdev_lock_ops_to_full(dev);
+	napi_bpf_unbind_many(dev, NULL);
+	netdev_unlock_full_to_ops(dev);
 }
 
 /**

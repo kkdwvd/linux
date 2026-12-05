@@ -261,7 +261,8 @@ is bound to the extension may take the poll out. A program does not sleep
 with a continuation in hand: an unbind of the NAPI waits for the continuation.
 It waits until the kfunc that ends the invocation has returned, so no thread
 is in the driver's poll under ``bpf_napi_poll_run()`` once the NAPI is
-unbound.
+unbound. That last wait is a grace period. A device that stops unbinds all
+its NAPIs before its driver disables them, and waits once for all of them.
 
 A frame that waits for programs has a destroy function in its second slot. A
 program that holds the continuation can call it in place of the continuation.
