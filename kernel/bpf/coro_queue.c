@@ -26,7 +26,9 @@
  * they run outside any program and in one context for every cause. The work is on the
  * workqueue that the subsystem names. A destroy function does not sleep, in a queue with
  * BPF_COMPUTE_Q_SLEEPS as in every other. The work calls it with no lock held, and with
- * bottom halves off only if the context of the queue has that.
+ * bottom halves off only if the context of the queue has that. Whoever puts a link on @back
+ * queues the work under the lock of the instance, and uses nothing of the instance behind
+ * the lock. So a close that finds no link left has every such work to flush.
  *
  * Letting go. The keeper has an invocation of an object while the link of the object is not
  * idle. It has let go of an instance when bpf_coro_instance_close() finds nothing left in it.
@@ -38,8 +40,6 @@
  *   in a read section of RCU, see check_coro_callx(). The resume function of a queue with
  *   BPF_COMPUTE_Q_SLEEPS is the exception. A program that may sleep calls it, in the read
  *   section of RCU Tasks Trace that such a program runs in.
- * - A program can drop a handle anywhere, so bpf_coro_queue_drop() enters a read section of
- *   RCU for what it does with the instance.
  * - The work calls @drop of the queue with a link that is idle. It is in a read section of
  *   RCU from before the link turns idle until the callback has returned.
  * bpf_coro_queue_synchronize() waits for these sections. A close calls it, and a subsystem
@@ -164,6 +164,26 @@ static void coro_link_back(struct bpf_coro_instance *inst, struct bpf_coro_link 
 }
 
 /*
+ * A frame with a destroy function cannot wait in @inst. The work destroys it and gives the
+ * object back. @taken says that a program had the invocation. It has a count of @out then.
+ *
+ * The function is out of line. With its call of queue_work() inline, the compiler keeps one
+ * register less for an enqueue that waits, which then runs one instruction more.
+ */
+static noinline void coro_link_refuse(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
+				      bool taken)
+{
+	lockdep_assert_held(&inst->lock);
+	WRITE_ONCE(link->inst, inst);
+	link->state = CORO_LINK_BACK;
+	link->cause = BPF_CORO_QUEUE_REFUSED;
+	list_add_tail(&link->node, &inst->back);
+	if (!taken)
+		inst->out++;
+	queue_work(coro_queue_wq(inst->queue), &inst->work);
+}
+
+/*
  * Run the destroy function of @frame in the context that the graph gives the queue. The
  * work runs in a kernel thread or in softirq context, as the workqueue of the subsystem
  * says. The other properties are set up here.
@@ -257,9 +277,9 @@ static enum hrtimer_restart coro_queue_lease(struct hrtimer *timer)
 		inst->armed = false;
 	else
 		hrtimer_set_expires(timer, ns_to_ktime(next));
-	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	if (back)
 		queue_work(coro_queue_wq(q), &inst->work);
+	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	return next == U64_MAX ? HRTIMER_NORESTART : HRTIMER_RESTART;
 }
 
@@ -453,15 +473,8 @@ void bpf_coro_instance_close(struct bpf_coro_instance *inst)
 	inst->handed = false;
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	if (handed) {
-		/* The kfuncs that gave up the counts may still run. */
+		/* The kfuncs that gave up the counts may still run, with what the subsystem has. */
 		bpf_coro_queue_synchronize(q);
-		/*
-		 * Such a kfunc queues the work when it has put its link on @back and dropped the
-		 * lock. If a work that ran already gave the link back in between, the close came
-		 * here with the kfunc still to queue the work. That work finds nothing, and it is
-		 * over before the subsystem frees the instance.
-		 */
-		flush_work(&inst->work);
 	} else if (served) {
 		/* The end of a thread may still run, which found the instance in coro_served. */
 		synchronize_rcu();
@@ -584,12 +597,7 @@ static int coro_queue_add(struct bpf_coro_instance *inst, struct bpf_coro_link *
 			}
 		}
 	} else if (lflags & CORO_LINK_DESTROY) {
-		WRITE_ONCE(link->inst, inst);
-		link->state = CORO_LINK_BACK;
-		link->cause = BPF_CORO_QUEUE_REFUSED;
-		list_add_tail(&link->node, &inst->back);
-		if (!taken)
-			inst->out++;
+		coro_link_refuse(inst, link, taken);
 	} else if (taken) {
 		coro_link_idle(link);
 		coro_instance_put(inst);
@@ -597,8 +605,6 @@ static int coro_queue_add(struct bpf_coro_instance *inst, struct bpf_coro_link *
 		coro_link_idle(link);
 	}
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
-	if (err && (lflags & CORO_LINK_DESTROY))
-		queue_work(coro_queue_wq(q), &inst->work);
 	return err;
 }
 
@@ -748,10 +754,6 @@ static int coro_queue_server_end(struct notifier_block *nb, unsigned long action
 				}
 			}
 			WRITE_ONCE(inst->stalled, true);
-			/*
-			 * Under the lock: a close that comes next flushes the work, and the
-			 * subsystem may free the instance when the close has returned.
-			 */
 			if (back)
 				queue_work(coro_queue_wq(inst->queue), &inst->work);
 		}
@@ -919,19 +921,17 @@ void bpf_coro_queue_drop(struct bpf_coro_link *link)
 	if (link->flags & CORO_LINK_DESTROY)
 		bpf_coro_keep(link->frame);
 	/*
-	 * A work that runs already may give the link back before the work is queued here, and
-	 * a close may return then. The close waits for this section before the subsystem can
-	 * free the instance. A program can drop a handle outside any read section.
+	 * A program can drop a handle outside any read section. The call uses nothing of the
+	 * instance behind the lock: a work that runs already may give the link back at once,
+	 * and a close may return then.
 	 */
-	rcu_read_lock();
 	raw_spin_lock_irqsave(&inst->lock, flags);
 	coro_link_untake(inst, link);
 	link->state = CORO_LINK_BACK;
 	link->cause = BPF_CORO_QUEUE_DROP;
 	list_add_tail(&link->node, &inst->back);
-	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	queue_work(coro_queue_wq(inst->queue), &inst->work);
-	rcu_read_unlock();
+	raw_spin_unlock_irqrestore(&inst->lock, flags);
 }
 EXPORT_SYMBOL_GPL(bpf_coro_queue_drop);
 
