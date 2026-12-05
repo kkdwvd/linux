@@ -9,7 +9,6 @@
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/cache.h>
-#include <linux/capability.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
@@ -628,6 +627,11 @@ static struct bpf_sock_copy_ops __bpf_sock_copy_ops_stubs = {
  * program may call, and at which node. An entry is a struct_ops program. A continuation is
  * verified as code of a syscall program, which a thread that takes it out is as well. So the
  * set is registered for both types, with no filter.
+ *
+ * An extension places the pieces of every socket that asks for the split, and its threads
+ * run with the credentials of the kernel. So the graphs state CAP_NET_ADMIN, and the verifier
+ * loads a program that takes part in a path for a task that has it in the initial user
+ * namespace. The attachment has no check of its own.
  */
 BTF_KFUNCS_START(sock_copy_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_sock_copy_cut)
@@ -673,18 +677,11 @@ static int bpf_sock_copy_ops_validate(void *kdata)
 	return ops->piece ? 0 : -EINVAL;
 }
 
-/*
- * An extension places the pieces of every socket that asks for the split, and its threads
- * run with the credentials of the kernel. So the attachment is for a task that has
- * CAP_NET_ADMIN in the initial user namespace.
- */
 static int bpf_sock_copy_ops_reg(void *kdata, struct bpf_link *link)
 {
 	int err = 0;
 	u32 i;
 
-	if (!capable(CAP_NET_ADMIN))
-		return -EPERM;
 	mutex_lock(&sock_copy_mutex);
 	if (rcu_access_pointer(sock_copy_ops)) {
 		err = -EBUSY;

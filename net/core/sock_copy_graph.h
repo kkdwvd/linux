@@ -109,6 +109,7 @@ static const struct bpf_compute_entry sock_copy_piece_entries[] = {
 static struct bpf_computation_graph sock_copy_piece_graph = {
 	.name = "sock_copy_piece",
 	.obj = "sock_copy_piece",
+	.capability = CAP_NET_ADMIN,
 	.held = BIT(PIECE_BATCH),
 	BPF_COMPUTE_NODES(sock_copy_piece_nodes),
 	BPF_COMPUTE_RESOURCES(sock_copy_piece_res),
@@ -183,6 +184,7 @@ static const struct bpf_compute_spawn sock_copy_spawns[] = {
 static struct bpf_computation_graph sock_copy_graph = {
 	.name = "sock_copy",
 	.obj = "sock_copy",
+	.capability = CAP_NET_ADMIN,
 	BPF_COMPUTE_NODES(sock_copy_nodes),
 	BPF_COMPUTE_RESOURCES(sock_copy_res),
 	BPF_COMPUTE_EDGES(sock_copy_edges),

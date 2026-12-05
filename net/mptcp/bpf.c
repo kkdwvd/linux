@@ -77,8 +77,10 @@ BTF_KFUNCS_START(bpf_mptcp_sock_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_sock_copy_sock_bind)
 BTF_KFUNCS_END(bpf_mptcp_sock_kfunc_ids)
 
-/* As the attachment of a bpf_sock_copy_ops: for a loader with CAP_NET_ADMIN
- * in the initial user namespace.
+/* As the programs of the paths that a connection asks for here: for a loader
+ * with CAP_NET_ADMIN in the initial user namespace. A kfunc of this set takes
+ * no invocation, so it is no edge of a graph, and the capability that the
+ * graphs state does not reach it.
  */
 static int bpf_mptcp_sock_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
 {

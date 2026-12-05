@@ -21,10 +21,14 @@ graph, see Documentation/bpf/computation_graph.rst:
 do at each node.
 
 A program gets both paths as one struct_ops, ``bpf_sock_copy_ops``. One
-extension is attached at a time, by a task that has ``CAP_NET_ADMIN``. It sees
-the sends of every socket that asks for the split. A socket asks through a
-sockops program, see ``bpf_sock_copy_sock_bind()``. Today the sockets of MPTCP
-connections can ask.
+extension is attached at a time. It sees the sends of every socket that asks
+for the split. A socket asks through a sockops program, see
+``bpf_sock_copy_sock_bind()``. Today the sockets of MPTCP connections can ask.
+
+Both graphs state the capability ``CAP_NET_ADMIN``. The verifier loads a
+program that takes part in a path for a task that has it: the members, and a
+syscall program whose threads take the pieces out. The attachment has no
+check of its own. See "Capability" in Documentation/bpf/computation_graph.rst.
 
 ::
 
@@ -281,7 +285,7 @@ copy them.
 The kfuncs of both paths are registered for struct_ops programs, which the
 entries are, and for syscall programs, which a continuation is verified as and
 a thread that takes one out is. They have no filter. The graphs tell the
-programs apart:
+programs apart, and say that their loader has ``CAP_NET_ADMIN``:
 
 - ``run()`` ends the run with ``bpf_sock_copy_finish()`` on every path, and
   cuts it once at most.
