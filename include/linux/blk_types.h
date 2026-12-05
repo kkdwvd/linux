@@ -13,6 +13,7 @@
 #include <linux/rw_hint.h>
 
 struct bio_set;
+struct xrp_bio;
 struct bio;
 struct bio_integrity_payload;
 struct page;
@@ -289,6 +290,9 @@ struct bio {
 	atomic_t		__bi_cnt;	/* pin count */
 
 	struct bio_set		*bi_pool;
+
+	/* valid IFF BIO_XRP is set */
+	struct xrp_bio		*bi_xrp;
 };
 
 #define BIO_RESET_BYTES		offsetof(struct bio, bi_max_vecs)
@@ -329,6 +333,7 @@ enum {
 	BIO_EMULATES_ZONE_APPEND, /* bio emulates a zone append operation */
 	BIO_COMPLETE_IN_TASK, /* complete bi_end_io() in task context */
 	BIO_ERROR_INJECTED, /* error injection rules already applied */
+	BIO_XRP,		/* a read that an XRP program goes on with, see bi_xrp */
 	BIO_FLAG_LAST
 };
 
