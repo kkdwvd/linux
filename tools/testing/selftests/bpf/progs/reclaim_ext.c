@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 
@@ -988,6 +989,12 @@ __u32 kt_exec_key = 4, kt_scan_key = 12;
 __u32 kt_tids[KT_NR], kt_ran_tid[KT_NR];
 __u64 kt_enqueued, kt_declined, kt_wrote, kt_destroyed, kt_parked[KT_NR];
 __u64 kt_scan_ran, kt_scan_freed, kt_scan_destroyed;
+/* Nobody wakes a thread: what goes to its key waits while it is parked. */
+bool kt_no_wake;
+/* Set by the test: the scanning task waits this long once, after it gave a folio away. */
+__u64 kt_stall_ns;
+/* What the keeper gave back, by cause: folios of the path of a folio, and requests. */
+__u64 kt_back[2][8];
 
 static __always_inline void kt_wake(__u32 idx)
 {
@@ -1027,8 +1034,14 @@ static __noinline __used void kt_ready(void *frame)
 
 	((__u64 *)frame)[0] = (__u64)kt_write;
 	if (bpf_reclaim_enqueue(frame, kt_exec_key)) {
+		__u64 t = bpf_ktime_get_ns(), ns = kt_stall_ns;
+
 		__sync_fetch_and_add(&kt_enqueued, 1);
-		kt_wake(KT_EXEC);
+		if (!kt_no_wake)
+			kt_wake(KT_EXEC);
+		kt_stall_ns = 0;
+		while (bpf_ktime_get_ns() - t < ns && can_loop)
+			;
 		return;
 	}
 	__sync_fetch_and_add(&kt_declined, 1);
@@ -1208,10 +1221,36 @@ int kt_post(struct scan_args *ctx)
 		f[1] = (__u64)kt_scan_destroy;
 		f[2] = (__u64)scan;
 		if (bpf_reclaim_scan_enqueue(f, scan, kt_scan_key)) {
-			kt_wake(KT_SCAN);
+			if (!kt_no_wake)
+				kt_wake(KT_SCAN);
 			return 0;
 		}
 	}
 	bpf_reclaim_scan_done(scan);
 	return 4;
+}
+
+/*
+ * The keeper says what it gives back and why, for every queue of every path. This counts
+ * what comes back from the queues of reclaim.
+ */
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(kt_gone, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char folio_path[] = "reclaim_folio", scan_path[] = "reclaim_scan";
+	char graph[16];
+	__u32 path;
+
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0)
+		return 0;
+	if (!bpf_strncmp(graph, sizeof(folio_path), folio_path))
+		path = 0;
+	else if (!bpf_strncmp(graph, sizeof(scan_path), scan_path))
+		path = 1;
+	else
+		return 0;
+	/* The array has a slot for every cause, and a size that is a mask. */
+	__sync_fetch_and_add(&kt_back[path][cause & (ARRAY_SIZE(kt_back[0]) - 1)], 1);
+	return 0;
 }
