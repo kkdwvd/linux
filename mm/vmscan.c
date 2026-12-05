@@ -292,6 +292,19 @@ static __always_inline bool sc_list_size(struct scan_control *sc, unsigned long 
 }
 
 /*
+ * The scan has taken a list off an LRU and is about to release the lock of
+ * the LRU. The length of the list is the request's to choose, and the scan
+ * holds the lock for longer the longer the list is. So a request counts its
+ * lists, and those of them that kept another CPU waiting for the lock, see
+ * reclaim_ext_scan_isolated().
+ */
+static __always_inline void sc_list_isolated(struct scan_control *sc, struct lruvec *lruvec)
+{
+	if (sc_request(sc))
+		reclaim_ext_scan_isolated(sc->ext_scan, spin_is_contended(&lruvec->lru_lock));
+}
+
+/*
  * What the scan of a request takes from an LRU of @size folios at least: one
  * list, if the request has a list size of its own. The priority of the scan
  * says @target, which is below a long list for a small LRU.
@@ -2663,6 +2676,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	mod_lruvec_state(lruvec, item, nr_scanned);
 	mod_lruvec_state(lruvec, PGSCAN_ANON + file, nr_scanned);
 
+	sc_list_isolated(sc, lruvec);
 	lruvec_unlock_irq(lruvec);
 
 	if (nr_taken == 0)
@@ -5624,6 +5638,7 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	if (scanned)
 		try_to_inc_min_seq(lruvec, swappiness);
 
+	sc_list_isolated(sc, lruvec);
 	lruvec_unlock_irq(lruvec);
 
 	if (list_empty(&list))

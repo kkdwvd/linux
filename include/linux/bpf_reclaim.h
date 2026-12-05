@@ -161,6 +161,13 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_REQUESTS_DESTROYED,
 	/* Requests that the keeper took back: they had waited for 100 ms. */
 	BPF_RECLAIM_STAT_REQUESTS_EXPIRED,
+	/*
+	 * The lists that the scans of requests took off an LRU, and those of them at whose
+	 * end another CPU waited for the lock of the LRU. A scan holds that lock while it takes
+	 * a list, for longer the longer the list is, see @list of struct bpf_reclaim_scan.
+	 */
+	BPF_RECLAIM_STAT_LISTS,
+	BPF_RECLAIM_STAT_LISTS_CONTENDED,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -368,6 +375,7 @@ struct folio *reclaim_ext_join(struct reclaim_ext_call *call, enum reclaim_ext_v
 void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
 void reclaim_ext_staged_add(struct reclaim_ext_call *call, struct folio *folio, unsigned int k);
 void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
+void reclaim_ext_scan_isolated(struct bpf_reclaim_scan *scan, bool contended);
 bool reclaim_ext_request(struct mem_cgroup *memcg, unsigned long nr_pages);
 
 /* Does stage (c) have a folio that waited for the flush with a frame? */
