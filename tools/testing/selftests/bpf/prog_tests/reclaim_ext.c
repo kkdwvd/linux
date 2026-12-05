@@ -1218,6 +1218,45 @@ static void test_scan(void)
 }
 
 /*
+ * A request ends where it has reclaimed what it asked for, and its scan takes no list behind
+ * that: with the lists of the LRU, which have 32 folios or 64 with MGLRU, with lists of a
+ * size of its own, for fewer pages than a list of the LRU has, and with no extension
+ * attached. The memory of the child has no large folio, which could take a scan above.
+ */
+static void exact_one(__u64 nr_pages, __u32 list, bool attach, const char *name)
+{
+	struct scan_args args = { .nr_pages = nr_pages, .list = list, .swappiness = -1 };
+	struct bpf_link *link = NULL;
+	struct child c;
+
+	counts_reset(MODE_NATIVE);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	if (attach) {
+		link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, name))
+		goto out;
+	ASSERT_EQ(skel->bss->scan_reclaimed, nr_pages, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu pages asked, %llu reclaimed\n", name,
+			(unsigned long long)nr_pages, skel->bss->scan_reclaimed);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+static void test_scan_exact(void)
+{
+	exact_one(1100, 0, true, "scan_exact, the list of the LRU");
+	exact_one(1100, 1024, true, "scan_exact, lists of 1024");
+	exact_one(10, 0, true, "scan_exact, fewer pages than a list");
+	exact_one(1100, 256, false, "scan_exact, no extension");
+}
+
+/*
  * One thread of the child writes its memory back while the other pages it out. A fault finds
  * a folio that waits in the staged batch: it maps the folio again after the flush, or holds
  * its lock when the kernel comes for it. The kernel takes such a folio back. It runs the
@@ -2831,6 +2870,8 @@ void serial_test_reclaim_ext(void)
 		test_gather_lost();
 	if (test__start_subtest("gather_plain"))
 		test_gather_plain();
+	if (test__start_subtest("scan_exact"))
+		test_scan_exact();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
