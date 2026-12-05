@@ -774,10 +774,9 @@ __bpf_kfunc bool bpf_napi_enqueue_thread(void *frame__coro_offer)
 		return false;
 	}
 	/*
-	 * Order the poll in the queue before the load of the thread. A bind stores the thread
-	 * and then asks the queue, so either this wakes the new thread or the bind does.
+	 * A bind stores the thread and then looks at the queue under its lock, where the poll
+	 * is by now. So this wakes the new thread or the bind does, with no barrier here.
 	 */
-	smp_mb();
 	napi_bpf_wake(napi);
 	return true;
 }

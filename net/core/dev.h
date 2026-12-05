@@ -542,9 +542,21 @@ static inline bool napi_ext_has_poll(const struct napi_struct *napi)
 }
 
 /*
+ * Does a poll of @napi wait in the queue "thread"? Read under the lock of the queue, in order
+ * with bpf_napi_enqueue_thread(): see bpf_coro_instance_look(). For the bind, which has
+ * stored the thread that the enqueue wakes. The NAPI has its queue by then.
+ */
+static inline bool napi_ext_look(struct napi_struct *napi)
+{
+	return bpf_coro_instance_look(&napi->bpf_thread->inst);
+}
+
+/*
  * Does a poll of @napi wait in the queue "thread" with a frame? A snapshot. The callers found
  * the NAPI by its ID in a read section of RCU, or have the lock of its device, so the pointer
- * is tested: see struct napi_bpf_thread.
+ * is tested: see struct napi_bpf_thread. A hint: the read takes no lock and is in no order
+ * with bpf_napi_enqueue_thread(). A caller that the enqueue must not miss looks with
+ * napi_ext_look().
  */
 static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
@@ -600,6 +612,11 @@ static inline void napi_ext_bind(struct napi_struct *napi)
 
 static inline void napi_ext_unbind(struct napi_struct *napi)
 {
+}
+
+static inline bool napi_ext_look(struct napi_struct *napi)
+{
+	return false;
 }
 
 static inline bool napi_ext_waits(const struct napi_struct *napi)
