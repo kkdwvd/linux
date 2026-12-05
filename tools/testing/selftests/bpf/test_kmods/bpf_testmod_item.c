@@ -79,6 +79,7 @@ static_assert(BPF_TESTMOD_ITEM_LEASE == BPF_TESTMOD_ITEM_CAUSE(BPF_CORO_QUEUE_LE
 static_assert(BPF_TESTMOD_ITEM_CLOSE == BPF_TESTMOD_ITEM_CAUSE(BPF_CORO_QUEUE_CLOSE));
 static_assert(BPF_TESTMOD_ITEM_DROP == BPF_TESTMOD_ITEM_CAUSE(BPF_CORO_QUEUE_DROP));
 static_assert(BPF_TESTMOD_ITEM_REFUSED == BPF_TESTMOD_ITEM_CAUSE(BPF_CORO_QUEUE_REFUSED));
+static_assert(BPF_TESTMOD_ITEM_SERVER == BPF_TESTMOD_ITEM_CAUSE(BPF_CORO_QUEUE_SERVER));
 
 /* The first half of the ids has key 0, the second half has key 1. */
 static u32 bpf_testmod_item_key(const struct bpf_testmod_item *item)
@@ -503,6 +504,29 @@ __bpf_kfunc int bpf_testmod_item_take_back(u32 id)
 		return 0;
 	bpf_testmod_item_end(item, BPF_TESTMOD_ITEM_COMPLETED | BPF_TESTMOD_ITEM_TAKEN_BACK);
 	return 1;
+}
+
+/*
+ * For how long the oldest item in the batch of @key has waited, in ns. 0 if none waits there.
+ * Only a batch has ages: an item holds a loan there, so the queue has a lease, and the keeper
+ * has the time of each suspension from it. See bpf_coro_instance_age().
+ */
+__bpf_kfunc u64 bpf_testmod_item_batch_age(u32 key)
+{
+	if (key >= ITEM_KEYS)
+		return 0;
+	return bpf_coro_instance_age(&bpf_testmod_item_insts[ITEM_Q_BATCH][key]);
+}
+
+/*
+ * Is the instance of @queue for @key stalled? It is when the keeper took back what waited
+ * there, and takes no item until a program asks. See bpf_coro_instance_stalled().
+ */
+__bpf_kfunc int bpf_testmod_item_stalled(u32 queue, u32 key)
+{
+	if (queue >= ITEM_QUEUES || key >= ITEM_KEYS)
+		return -EINVAL;
+	return bpf_coro_instance_stalled(&bpf_testmod_item_insts[queue][key]);
 }
 
 __bpf_kfunc_end_defs();
