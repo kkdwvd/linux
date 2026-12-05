@@ -104,8 +104,11 @@ static void xrp_bio_put(struct bpf_xrp_req *req)
 	 * the invocation back. This task is outside any program, and the queue "cq" promises
 	 * no context. The destroy function ends the request, which is still there.
 	 */
-	if (req->frame)
+	if (req->frame) {
+		/* A destroy function has no block, see bpf_xrp_data(). */
+		req->block = NULL;
 		bpf_coro_destroy(req->frame);
+	}
 	bpf_prog_put(req->xrp.bpf_prog);
 	put_page(req->xrp.scratch_page);
 }

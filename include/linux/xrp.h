@@ -49,7 +49,9 @@ enum xrp_req_state {
  * @prog: the program that the chain holds, from the first suspension that is kept to its
  *	end: see bpf_coro_keep_held(). A frame that waits has the reference, unless @doomed
  *	is set. The driver has it while it runs the frame. NULL if the chain holds none.
- * @block: what the read brought in, while code runs with it. NULL if the read failed.
+ * @block: what the last read brought in, NULL if it failed. bpf_xrp_data() reads it for the
+ *	code that runs with the request. The driver sets it before each run, and whoever
+ *	destroys @frame clears it first: a destroy function has no block.
  * @next: the byte offset of the block that the chain reads next
  * @state: an enum xrp_req_state
  * @doomed: @frame does not have the reference on @prog: its program is going away, see
