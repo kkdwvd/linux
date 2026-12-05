@@ -26,15 +26,6 @@ static int run(struct bpf_program *prog)
 	return opts.retval;
 }
 
-/* Load @prog bound to @owner, whose coroutine frames it calls. */
-static int load_bound(struct bpf_program *prog, struct bpf_program *owner)
-{
-	int err;
-
-	err = bpf_program__set_coro_prog_fd(prog, bpf_program__fd(owner));
-	return err ?: bpf_program__load(prog);
-}
-
 /* Start a job with @id. Returns what the member start() returned. */
 static int run_job(struct computation_graph_sleeps *skel, __u32 id)
 {
@@ -211,29 +202,15 @@ out:
 
 void serial_test_computation_graph_sleeps(void)
 {
-	static const char * const bound_names[] = { "take_slow_job", "drop_slow_job" };
-	struct bpf_program *bound[ARRAY_SIZE(bound_names)];
 	struct computation_graph_sleeps *skel;
 	struct bpf_link *link = NULL;
-	int i;
 
 	skel = computation_graph_sleeps__open();
 	if (!ASSERT_OK_PTR(skel, "open"))
 		return;
-	/* The programs that call the frames of start() are bound to it, and loaded after it. */
-	for (i = 0; i < ARRAY_SIZE(bound); i++) {
-		bound[i] = bpf_object__find_program_by_name(skel->obj, bound_names[i]);
-		if (!ASSERT_OK_PTR(bound[i], bound_names[i]) ||
-		    !ASSERT_OK(bpf_program__set_load_strategy(bound[i],
-							      BPF_PROG_LOAD_STRATEGY_MANUAL),
-			       "set_load_strategy"))
-			goto out;
-	}
+	/* The programs that call the frames of start() name it: libbpf loads it first and binds. */
 	if (!ASSERT_OK(computation_graph_sleeps__load(skel), "load"))
 		goto out;
-	for (i = 0; i < ARRAY_SIZE(bound); i++)
-		if (!ASSERT_OK(load_bound(bound[i], skel->progs.job_start), bound_names[i]))
-			goto out;
 	link = bpf_map__attach_struct_ops(skel->maps.job_ops);
 	if (!ASSERT_OK_PTR(link, "attach"))
 		goto out;

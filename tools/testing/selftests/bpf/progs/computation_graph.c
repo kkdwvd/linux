@@ -274,10 +274,11 @@ struct bpf_testmod_job_ops job_ops = {
 };
 
 /*
- * Take a job out of the queue "sys" and resume it. The test binds this program to the
- * member start(), whose frames it calls. Returns 1 if the queue has nothing for it.
+ * Take a job out of the queue "sys" and resume it. The program is bound to the member
+ * start(), whose frames it calls. Returns 1 if the queue has nothing for it.
  */
 SEC("syscall")
+__coro_prog(job_start)
 int take_job(void *ctx)
 {
 	struct bpf_testmod_job_sys *cont = bpf_testmod_job_sys_next();
@@ -315,6 +316,7 @@ static __always_inline struct bpf_coro_syscall *take_kept(void)
 
 /* Resume the job that is parked in the map. Returns 1 if there is none. */
 SEC("syscall")
+__coro_prog(job_start)
 int resume_kept(void *ctx)
 {
 	struct bpf_coro_syscall *coro = take_kept();
@@ -329,6 +331,7 @@ int resume_kept(void *ctx)
 
 /* Drop the job that is parked in the map: the kernel destroys its frame. Bound as well. */
 SEC("syscall")
+__coro_prog(job_start)
 int drop_kept(void *ctx)
 {
 	struct bpf_coro_syscall *coro = take_kept();
@@ -399,11 +402,13 @@ static __always_inline int take_one(void)
 }
 
 /*
- * Take two jobs out of the queue "sys" and resume them. The test binds this program to the
- * members start() and start_other(): it calls the frames of both. Returns the number of
- * jobs that the queue had for it.
+ * Take two jobs out of the queue "sys" and resume them. The program is bound to the members
+ * start() and start_other(): it calls the frames of both. Returns the number of jobs that the
+ * queue had for it.
  */
 SEC("syscall")
+__coro_prog(job_start)
+__coro_prog(job_start_other)
 int take_jobs(void *ctx)
 {
 	int n = take_one();
