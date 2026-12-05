@@ -93,6 +93,7 @@ static void forget(void)
 	ext->bss->delivered = 0;
 	ext->bss->on_cpu = 0;
 	ext->bss->state_kept = 0;
+	ext->bss->completed = 0;
 }
 
 static struct rx_seen kernel_saw[RX_SEEN];
@@ -302,6 +303,66 @@ static void set_ifindex(int ifindex)
 	ext->struct_ops.rx_state->ifindex = ifindex;
 	ext->struct_ops.rx_mixed->ifindex = ifindex;
 	ext->struct_ops.rx_steer->ifindex = ifindex;
+	ext->struct_ops.rx_behind->ifindex = ifindex;
+	ext->struct_ops.rx_complete->ifindex = ifindex;
+	ext->struct_ops.rx_both->ifindex = ifindex;
+	ext->struct_ops.rx_behind_merge->ifindex = ifindex;
+}
+
+/*
+ * The extension that enters behind GRO. The kernel runs GRO with no call of the extension,
+ * and calls complete() with each of the @out packets that come out of it: a segment that is
+ * merged starts no invocation. The stack gets what it gets with no extension, packet by
+ * packet and list by list.
+ */
+static void behind(const char *what, __u32 kind, __u32 n, __u64 out)
+{
+	kernel(kind, n);
+	ext_map = ext->maps.rx_behind;
+	ext->bss->behind_steers = 0;
+	if (!attach())
+		goto out;
+	forget();
+	receive(kind, n, POLLS);
+	ASSERT_EQ(ext->bss->completed, out, what);
+	ASSERT_EQ(ext->bss->arrived, 0, what);
+	ASSERT_EQ(ext->bss->nr_seen, kernel_nr, what);
+	ASSERT_EQ(ext->bss->nr_lists, kernel_lists, what);
+	ASSERT_OK(memcmp(ext->bss->seen, kernel_saw, sizeof(kernel_saw)), what);
+out:
+	if (ext_link)
+		detach();
+	ext_map = NULL;
+}
+
+/*
+ * And it steers what comes out of GRO: complete() takes the frame there, and the
+ * continuation delivers on @cpu. @all: the backlog takes every packet.
+ */
+static void behind_steer(const char *what, __u32 cpu, __u32 kind, __u32 n, __u64 out, bool all)
+{
+	ext_map = ext->maps.rx_behind;
+	ext->bss->behind_steers = 1;
+	ext->bss->steer_cpu = cpu;
+	if (!attach())
+		goto out;
+	forget();
+	receive(kind, n, POLLS);
+	if (!wait_seen(out, what))
+		goto out;
+	ASSERT_EQ(segments(), POLLS * n, what);
+	ASSERT_EQ(ext->bss->completed, out, what);
+	ASSERT_EQ(ext->bss->steered + ext->bss->not_steered, out, what);
+	ASSERT_EQ(ext->bss->delivered, ext->bss->steered, what);
+	ASSERT_EQ(ext->bss->on_cpu, ext->bss->steered, what);
+	ASSERT_EQ(ext->bss->no_frame, 0, what);
+	if (all)
+		ASSERT_EQ(ext->bss->steered, out, what);
+out:
+	if (ext_link)
+		detach();
+	ext->bss->behind_steers = 0;
+	ext_map = NULL;
 }
 
 static void test_path(void)
@@ -427,6 +488,22 @@ static void test_path(void)
 	ASSERT_LT(ext->bss->nr_seen, POLLS * 60, "merged, a full backlog");
 	SYS(out, "sysctl -qw net.core.netdev_max_backlog=1000");
 
+	/* the entry behind GRO: one invocation for each packet that comes out of GRO */
+	behind("behind GRO, datagrams", RX_UDP, 8, POLLS * 8);
+	behind("behind GRO, a flow", RX_FLOW, 8, POLLS);
+	behind("behind GRO, a flow, pushed", RX_PUSH, 8, POLLS);
+	behind("behind GRO, flows", RX_FLOWS, 16, POLLS * 16);
+	behind("behind GRO, four flows", RX_FEW, 20, POLLS * 4);
+	behind("behind GRO, more than GRO holds", RX_FLOWS, 80, POLLS * 80);
+	behind_steer("behind GRO, steered", 1, RX_FLOW, 8, POLLS, true);
+	behind_steer("behind GRO, datagrams steered", 1, RX_UDP, 8, POLLS * 8, true);
+	behind_steer("behind GRO, steered nowhere", 4096, RX_FLOW, 8, POLLS, false);
+	ASSERT_EQ(ext->bss->steered, 0, "behind GRO, steered nowhere");
+	/* an extension has one of the two entries, and merge() goes with arrive() */
+	ASSERT_ERR_PTR(bpf_map__attach_struct_ops(ext->maps.rx_both), "attach both entries");
+	ASSERT_ERR_PTR(bpf_map__attach_struct_ops(ext->maps.rx_behind_merge),
+		       "attach merge() behind GRO");
+
 	/* past GRO: every segment goes up by itself */
 	ext->bss->mode = MODE_PAST_GRO;
 	if (!attach())
@@ -544,8 +621,11 @@ static void cost(const char *who, const char *what, __u32 kind, __u32 n, __u32 p
  * that GRO has no use for, one that it holds and flushes, and segments that it merges, at
  * several packets a poll. The null extension suspends every packet into the queue "gro", so
  * the kernel resumes a continuation also for a packet that GRO has no use for. The rows
- * "not held" say what that costs. NAPI_EXT_ROUNDS packets make it a measurement, of which a
- * default kernel is no place: the numbers that count are those of a bench kernel.
+ * "not held" say what that costs. The rows "behind" are the null extension whose entry is
+ * complete(): the kernel runs GRO, and calls the extension for what comes out of it, so a
+ * segment that is merged pays for no extension. NAPI_EXT_ROUNDS packets make it a
+ * measurement, of which a default kernel is no place: the numbers that count are those of a
+ * bench kernel.
  */
 static void test_cost(void)
 {
@@ -558,8 +638,8 @@ static void test_cost(void)
 		{ "one held, others merged", RX_FLOW, 8 }, { "one held, others merged", RX_FLOW, 60 },
 	};
 	__u32 packets = getenv("NAPI_EXT_ROUNDS") ? atoi(getenv("NAPI_EXT_ROUNDS")) : 2000;
-	static const char * const who[] = { "native", "null", "entry" };
-	struct bpf_map *maps[3] = {};
+	static const char * const who[] = { "native", "null", "entry", "behind" };
+	struct bpf_map *maps[4] = {};
 	int ifindex = 0, i, w;
 
 	drv = napi_ext_null__open_and_load();
@@ -575,6 +655,7 @@ static void test_cost(void)
 		goto out;
 	maps[1] = ext->maps.rx_null;
 	maps[2] = ext->maps.rx_entry;
+	maps[3] = ext->maps.rx_complete;
 	SYS(out, "ip link set dev napitest0 up");
 	insns_open();
 	for (i = 0; i < ARRAY_SIZE(rows); i++) {
