@@ -44,6 +44,16 @@ obj-$(CONFIG_FAILOVER) += failover.o
 obj-$(CONFIG_NET_SOCK_MSG) += skmsg.o
 obj-$(CONFIG_BPF_SYSCALL) += sock_map.o
 obj-$(CONFIG_BPF_SYSCALL) += bpf_sk_storage.o
+obj-$(CONFIG_BPF_SYSCALL) += napi_bpf.o
+# MPTCP has the send that splits, and the kfunc that asks for the split.
+ifdef CONFIG_MPTCP
+obj-$(CONFIG_BPF_SYSCALL) += sock_copy.o
+endif
+# The build checks the computation graphs of this directory on the host.
+ifdef CONFIG_BPF_SYSCALL
+computation-graphs := napi_graph.h sock_copy_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
+endif
 ifdef CONFIG_INET
 obj-$(CONFIG_BPF_SYSCALL) += bpf_ksock.o
 endif

@@ -334,6 +334,14 @@ void bpf_kfunc_call_test_fail3(struct prog_test_fail3 *p);
 void bpf_kfunc_call_test_mem_len_fail1(void *mem, int len);
 
 void bpf_kfunc_common_test(void) __ksym;
+int bpf_kfunc_coro_frames(__u64 cookie, void *a, void *b, __u64 *rdonly_buf) __ksym;
+int bpf_kfunc_napi_test_dev(bool up) __ksym;
+__u32 bpf_kfunc_napi_test_id(void) __ksym;
+__u64 bpf_kfunc_napi_test_run(__u32 n) __ksym;
+__s64 bpf_kfunc_napi_test_ctl(__u32 op) __ksym;
+void bpf_kfunc_coro_frames_release(void *a, void *b) __ksym;
+int bpf_kfunc_coro_frames_stack(void *a, __u64 b, __u64 c, __u64 d, __u64 e,
+				void *f) __ksym;
 
 int bpf_kfunc_init_sock(struct init_sock_args *args) __ksym;
 void bpf_kfunc_close_sock(void) __ksym;
@@ -372,6 +380,111 @@ int *bpf_kfunc_ret_rcu_test_nostruct(int rdonly_buf_size) __ksym;
 #ifndef __KERNEL__
 extern int bpf_kfunc_multi_st_ops_test_1(struct st_ops_args *args, u32 id) __weak __ksym;
 extern int bpf_kfunc_multi_st_ops_test_1_assoc(struct st_ops_args *args) __weak __ksym;
+extern int bpf_kfunc_coro_suspend(__u32 id, void *frame) __weak __ksym;
+extern int bpf_kfunc_coro_keep(__u32 id, void *frame) __weak __ksym;
+extern int bpf_kfunc_coro_resume_kept(__u32 id) __weak __ksym;
+extern int bpf_kfunc_coro_free_kept(__u32 id) __weak __ksym;
+extern int bpf_kfunc_coro_result(__u32 id) __weak __ksym;
+
+/*
+ * The path "testmod_job" and its computation graph, see bpf_testmod_graph.c. A program that
+ * calls these kfuncs includes bpf_testmod.h, which has the types.
+ */
+struct bpf_testmod_job;
+
+extern void bpf_testmod_job_prepare(struct bpf_testmod_job *job) __weak __ksym;
+extern bool bpf_testmod_job_try_prepare(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_pin(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_unpin(struct bpf_testmod_job *job) __weak __ksym;
+extern __u32 bpf_testmod_job_id(struct bpf_testmod_job *job) __weak __ksym;
+extern __u32 bpf_testmod_job_tid(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_defer(void *frame) __weak __ksym;
+extern void bpf_testmod_job_hand(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_cont *bpf_testmod_job_next(void) __weak __ksym;
+extern void bpf_testmod_job_cont_drop(struct bpf_testmod_job_cont *cont) __weak __ksym;
+extern void bpf_testmod_job_send(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_sys *bpf_testmod_job_sys_next(void) __weak __ksym;
+extern void bpf_testmod_job_sys_drop(struct bpf_testmod_job_sys *cont) __weak __ksym;
+extern void bpf_testmod_job_done(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_abandon(struct bpf_testmod_job *job) __weak __ksym;
+extern int bpf_testmod_job_run(__u32 id) __weak __ksym;
+extern void bpf_testmod_job_hold(bool hold) __weak __ksym;
+extern void bpf_testmod_job_sync(void) __weak __ksym;
+extern void bpf_testmod_job_flush(void) __weak __ksym;
+extern int bpf_testmod_job_result(__u32 id) __weak __ksym;
+extern int bpf_testmod_job_pending(void) __weak __ksym;
+extern int bpf_testmod_job_run_other(__u32 id) __weak __ksym;
+extern void bpf_testmod_job_wait(struct bpf_testmod_job *job) __weak __ksym;
+extern void bpf_testmod_job_rest(void *frame) __weak __ksym;
+extern void bpf_testmod_job_hand_slow(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_slow *bpf_testmod_job_slow_next(void) __weak __ksym;
+extern void bpf_testmod_job_slow_drop(struct bpf_testmod_job_slow *cont) __weak __ksym;
+extern void bpf_testmod_job_send_slow(void *frame) __weak __ksym;
+extern struct bpf_testmod_job_sys_slow *bpf_testmod_job_sys_slow_next(void) __weak __ksym;
+extern void bpf_testmod_job_sys_slow_drop(struct bpf_testmod_job_sys_slow *cont) __weak __ksym;
+extern struct bpf_testmod_job *bpf_testmod_job_open(__u32 id) __weak __ksym;
+extern void bpf_testmod_job_work(__u32 level, void *frame) __weak __ksym;
+
+/* The path "testmod_turn": programs serve its queue with bottom halves off. */
+struct bpf_testmod_turn;
+struct bpf_testmod_turn_cont;
+
+extern struct bpf_testmod_turn *bpf_testmod_turn_open(void) __weak __ksym;
+extern void bpf_testmod_turn_wait(void *frame) __weak __ksym;
+extern struct bpf_testmod_turn_cont *bpf_testmod_turn_next(void) __weak __ksym;
+extern void bpf_testmod_turn_drop(struct bpf_testmod_turn_cont *cont) __weak __ksym;
+extern void bpf_testmod_turn_done(struct bpf_testmod_turn *turn) __weak __ksym;
+extern void bpf_testmod_turn_abandon(struct bpf_testmod_turn *turn) __weak __ksym;
+extern void bpf_testmod_turn_mark(struct bpf_testmod_turn *turn) __weak __ksym;
+extern void bpf_testmod_turn_unmark(struct bpf_testmod_turn *turn) __weak __ksym;
+extern int bpf_testmod_turn_result(void) __weak __ksym;
+extern int bpf_testmod_graph_lists(__u32 how) __weak __ksym;
+extern bool bpf_testmod_job_active(void) __weak __ksym;
+extern int bpf_testmod_graph_spawns(__u32 how) __weak __ksym;
+/* The path "testmod_item", see bpf_testmod_item.c */
+struct bpf_testmod_item;
+struct bpf_testmod_item_on_shelf;
+struct bpf_testmod_item_in_batch;
+struct bpf_testmod_item_at_desk;
+
+extern __u32 bpf_testmod_item_id(struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_nap(struct bpf_testmod_item *item) __weak __ksym;
+extern bool bpf_testmod_item_busy(struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_lend(struct bpf_testmod_item *item) __weak __ksym;
+extern bool bpf_testmod_item_shelve(void *frame, struct bpf_testmod_item *item,
+				    __u32 level) __weak __ksym;
+extern struct bpf_testmod_item_on_shelf *bpf_testmod_item_shelf_next(__u32 key) __weak __ksym;
+extern void bpf_testmod_item_shelf_drop(struct bpf_testmod_item_on_shelf *cont) __weak __ksym;
+extern void bpf_testmod_item_batch(void *frame, struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_batch_hosted(void *frame,
+					  struct bpf_testmod_item *item) __weak __ksym;
+extern struct bpf_testmod_item_in_batch *bpf_testmod_item_batch_next(__u32 key) __weak __ksym;
+extern void bpf_testmod_item_batch_drop(struct bpf_testmod_item_in_batch *cont) __weak __ksym;
+extern int bpf_testmod_item_batch_bind(__u32 key) __weak __ksym;
+extern bool bpf_testmod_item_batch_stay(void *frame, struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_desk(void *frame, struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_desk_hosted(void *frame,
+					 struct bpf_testmod_item *item) __weak __ksym;
+extern struct bpf_testmod_item_at_desk *bpf_testmod_item_desk_next(__u32 key) __weak __ksym;
+extern void bpf_testmod_item_desk_drop(struct bpf_testmod_item_at_desk *cont) __weak __ksym;
+extern void bpf_testmod_item_done(struct bpf_testmod_item *item) __weak __ksym;
+extern void bpf_testmod_item_abandon(struct bpf_testmod_item *item) __weak __ksym;
+extern int bpf_testmod_item_run(__u32 id) __weak __ksym;
+extern int bpf_testmod_item_result(__u32 id) __weak __ksym;
+extern int bpf_testmod_item_live_nr(void) __weak __ksym;
+extern int bpf_testmod_item_waiting(__u32 queue, __u32 key) __weak __ksym;
+extern void bpf_testmod_item_open(void) __weak __ksym;
+extern void bpf_testmod_item_close_async(void) __weak __ksym;
+extern int bpf_testmod_item_closing(void) __weak __ksym;
+extern int bpf_testmod_item_closing_nap(void) __weak __ksym;
+extern int bpf_testmod_item_closed(void) __weak __ksym;
+extern int bpf_testmod_item_take_back(__u32 id) __weak __ksym;
+extern __u64 bpf_testmod_item_batch_age(__u32 key) __weak __ksym;
+extern int bpf_testmod_item_stalled(__u32 queue, __u32 key) __weak __ksym;
+extern int bpf_testmod_item_look(__u32 queue, __u32 key) __weak __ksym;
+extern void bpf_testmod_item_many_ask(__u32 nr) __weak __ksym;
+extern int bpf_testmod_item_many_close(__u32 nr, __u32 how) __weak __ksym;
+extern __u64 bpf_testmod_item_many_ns(void) __weak __ksym;
 #endif
 
 struct prog_test_member *bpf_kfunc_get_default_trusted_ptr_test(void) __ksym;

@@ -98,6 +98,9 @@ enum linux_mptcp_mib_field {
 	MPTCP_MIB_BACKLOGDROP,		/* Backlog over memory limit */
 	MPTCP_MIB_RCVPRUNED,		/* Dropped due to memory constraints */
 	MPTCP_MIB_OFOPRUNED,		/* MPTCP-level OoO queue pruned */
+	MPTCP_MIB_COPYRUNS,		/* Runs of a split copy */
+	MPTCP_MIB_COPYWAITNS,		/* ns the sender waited for copy threads after its piece */
+	MPTCP_MIB_COPYTAKEN,		/* Pieces the sender took back from a copy queue */
 	__MPTCP_MIB_MAX
 };
 

@@ -96,6 +96,11 @@ struct bpf_map_ops {
 	void (*map_free_pre_rcu)(struct bpf_map *map);
 	int (*map_get_next_key)(struct bpf_map *map, void *key, void *next_key);
 	void (*map_release_uref)(struct bpf_map *map);
+	/*
+	 * Have the kernel destroy the parked coroutine frames in all that the map has of values,
+	 * with bpf_obj_free_parked(). A map without it holds no such frames.
+	 */
+	void (*map_free_parked)(struct bpf_map *map);
 	void *(*map_lookup_elem_sys_only)(struct bpf_map *map, void *key);
 	int (*map_lookup_batch)(struct bpf_map *map, const union bpf_attr *attr,
 				union bpf_attr __user *uattr);
@@ -337,6 +342,12 @@ struct bpf_map {
 	atomic64_t writecnt;
 	spinlock_t owner_lock;
 	struct bpf_map_owner *owner;
+	/*
+	 * A map that can hold parked coroutine frames: the one program whose frames they are, see
+	 * bpf_record_holds_parked(). It and the programs that are bound to it use the map, and no
+	 * other program.
+	 */
+	struct bpf_prog_aux *coro_owner;
 	bool bypass_spec_v1;
 	bool frozen; /* write-once; write-protected by freeze_mutex */
 	bool free_after_mult_rcu_gp;
@@ -754,6 +765,10 @@ int map_check_no_btf(struct bpf_map *map,
 bool bpf_map_meta_equal(const struct bpf_map *meta0,
 			const struct bpf_map *meta1);
 
+int bpf_record_holds_parked(const struct btf_record *rec);
+unsigned long *bpf_record_parked_fields(const struct btf_record *rec);
+void bpf_obj_free_parked(const struct btf_record *rec, void *obj, const unsigned long *fields);
+
 static inline bool bpf_map_has_internal_structs(struct bpf_map *map)
 {
 	return btf_record_has_field(map->record, BPF_TIMER | BPF_WORKQUEUE | BPF_TASK_WORK);
@@ -916,12 +931,16 @@ enum bpf_type_flag {
 	/* DYNPTR points to file */
 	DYNPTR_TYPE_FILE	= BIT(20 + BPF_BASE_TYPE_BITS),
 
+	/* DYNPTR points to an xdp_frame the program owns */
+	DYNPTR_TYPE_XDP_FRAME	= BIT(21 + BPF_BASE_TYPE_BITS),
+
 	__BPF_TYPE_FLAG_MAX,
 	__BPF_TYPE_LAST_FLAG	= __BPF_TYPE_FLAG_MAX - 1,
 };
 
 #define DYNPTR_TYPE_FLAG_MASK	(DYNPTR_TYPE_LOCAL | DYNPTR_TYPE_RINGBUF | DYNPTR_TYPE_SKB \
-				 | DYNPTR_TYPE_XDP | DYNPTR_TYPE_SKB_META | DYNPTR_TYPE_FILE)
+				 | DYNPTR_TYPE_XDP | DYNPTR_TYPE_SKB_META | DYNPTR_TYPE_FILE \
+				 | DYNPTR_TYPE_XDP_FRAME)
 
 /* Max number of base types. */
 #define BPF_BASE_TYPE_LIMIT	(1UL << BPF_BASE_TYPE_BITS)
@@ -945,6 +964,7 @@ enum bpf_arg_type {
 	 */
 	ARG_PTR_TO_MEM,		/* pointer to valid memory (stack, packet, map value) */
 	ARG_PTR_TO_ARENA,
+	ARG_PTR_TO_CORO_FRAME,	/* pointer to a BPF coroutine frame */
 
 	ARG_MEM_SIZE,		/* number of bytes accessed from memory */
 	ARG_MEM_SIZE_OR_ZERO,	/* number of bytes accessed from memory or 0 */
@@ -1169,6 +1189,9 @@ enum bpf_reg_type {
 	PTR_TO_FUNC,		 /* reg points to a bpf program function */
 	PTR_TO_INSN,		 /* reg points to a bpf program instruction */
 	CONST_PTR_TO_DYNPTR,	 /* reg points to a const struct bpf_dynptr */
+	PTR_TO_CORO_FRAME,	 /* reg points to a frame from bpf_coro_frame_alloc() */
+	/* the resume or the destroy function of a parked frame, see check_coro_callx() */
+	PTR_TO_CORO_FUNC,
 	__BPF_REG_TYPE_MAX,
 
 	/* Extended reg_types. */
@@ -1614,6 +1637,8 @@ enum bpf_dynptr_type {
 	BPF_DYNPTR_TYPE_SKB_META,
 	/* Underlying data is a file */
 	BPF_DYNPTR_TYPE_FILE,
+	/* Underlying data is an xdp_frame the program owns */
+	BPF_DYNPTR_TYPE_XDP_FRAME,
 };
 
 int bpf_dynptr_check_size(u64 size);
@@ -1791,6 +1816,12 @@ enum bpf_func_context {
 	BPF_FUNC_CTX_SLEEPABLE,
 	/* Sleepable code has disabled preemption or interrupts: no RCU read lock. */
 	BPF_FUNC_CTX_NO_RCU_LOCK,
+	/*
+	 * Sleepable code holds a continuation that it took out of a queue of a computation
+	 * graph, or an invocation with a resource that must not wait: no RCU read lock, and
+	 * the function does not sleep.
+	 */
+	BPF_FUNC_CTX_NO_SLEEP,
 	BPF_FUNC_CTX_CNT,
 };
 
@@ -1938,21 +1969,50 @@ struct bpf_prog_aux {
 	enum bpf_prog_type saved_dst_ctx_type;
 	enum bpf_prog_type saved_dst_prog_type;
 	enum bpf_attach_type saved_dst_attach_type;
+	/*
+	 * The programs whose coroutine frames this one calls, and holds until it is freed itself,
+	 * see check_coro_callx() and bpf_coro_resumed_by(). Up to BPF_CORO_PROGS_MAX.
+	 */
+	struct bpf_prog **coro_progs;
+	u32 coro_prog_cnt;
+	/* how often the kernel was given a parked frame of the program to destroy */
+	atomic_long_t coro_drops;
+	/* frames that the kernel still has to destroy for it, see bpf_coro_keep() */
+	atomic_long_t coro_doomed;
+	/*
+	 * It parks frames, or suspends invocations of a computation graph. The kernel destroys the
+	 * frames that are left before the program is freed, see bpf_coro_prog_release().
+	 */
+	bool coro_parks;
+	/* the size classes of the frames that it allocates, see bpf_coro_frame_size() */
+	u16 coro_classes;
+	/* a function of a program: what the kernel resumes of a frame that it kept in its host */
+	bool coro_defer;
 	bool verifier_zext; /* Zero extensions has been inserted by verifier. */
 	bool dev_bound; /* Program is bound to the netdev. */
 	bool offload_requested; /* Program is bound and offloaded to the netdev. */
 	bool attach_btf_trace; /* true if attaching to BTF-enabled raw tp */
 	bool attach_tracing_prog; /* true if tracing another tracing program */
 	bool tramp_linked; /* true if it was ever linked to a trampoline */
-	bool sleepable_async_cb; /* has a bpf_wq or bpf_task_work callback */
+	/* has a bpf_wq or bpf_task_work callback, or a continuation that may sleep */
+	bool sleepable_async_cb;
 	bool func_proto_unreliable;
 	bool tail_call_reachable;
 	bool xdp_has_frags;
+	bool xdp_consume; /* may take ownership of frames, see XDP_CONSUME */
 	bool jits_use_priv_stack;
 	bool priv_stack_requested;
 	bool changes_pkt_data;
 	bool has_prologue;
 	bool might_sleep;
+	bool might_disable_bh;
+	/* a run may leave on another CPU than it started on, see bpf_task_park() */
+	bool may_migrate;
+	/*
+	 * It is a program of a computation graph, see mark_compute_prog() in verifier.c: it
+	 * makes no tail call, and no program array takes it.
+	 */
+	bool compute_prog;
 	bool can_unwind;
 	/* frames of recursive subprogs can be on the stack when it is called */
 	bool in_recursion;
@@ -1998,6 +2058,14 @@ struct bpf_prog_aux {
 	struct mutex used_maps_mutex; /* mutex for used_maps and used_map_cnt */
 	struct btf_mod_pair *used_btfs;
 	struct bpf_prog *prog;
+	/*
+	 * The coroutine frames that the program has freed on each CPU, for the next ones that it
+	 * allocates there, see "The frame cache" in kernel/bpf/coro.c: where
+	 * bpf_coro_frame_alloc() looks, and what the program has for them. Here, and not with
+	 * the other fields for coroutines: bpf_coro_drop() writes to their line.
+	 */
+	struct bpf_coro_frame_cache __percpu *coro_cache;
+	struct bpf_coro_frames *coro_frames;
 	struct user_struct *user;
 	u64 load_time; /* ns since boottime */
 	u32 verified_insns;
@@ -2054,6 +2122,20 @@ struct bpf_prog_aux {
 	struct bpf_stream *stream[2];
 	spinlock_t st_ops_assoc_lock; /* protects st_ops_assoc */
 	struct bpf_map __rcu *st_ops_assoc;
+	struct list_head kthreads; /* BPF kthreads of the prog, see kernel/bpf/kthread.c */
+	atomic_t kthread_seq; /* index of the prog's next BPF kthread, in its name */
+	/*
+	 * The capabilities that the paths which it takes part in state, one bit each: whoever
+	 * loaded it had them, see check_compute_capability() in verifier.c. Only a load reads
+	 * it: it is last, so that no other field moves for it.
+	 */
+	u64 compute_caps;
+	/*
+	 * The paths that it takes part in by itself, one bit each: bit n - 1 for path n. Each
+	 * counts the program for its static key until the program is freed, see
+	 * bpf_compute_prog_get().
+	 */
+	u32 compute_paths;
 };
 
 struct bpf_prog {
@@ -2298,10 +2380,15 @@ struct btf_member;
  * @cancelled: A callback that is invoked when the kernel has cancelled a
  *	       program of this struct_ops, or an async callback of one: it
  *	       ended the program early, at a loop that ran out of time, a
- *	       recursion that is too deep, a fault in arena or bpf_throw(). The
- *	       program has released what it held but has not finished its work.
+ *	       recursion that is too deep, a fault in arena or bpf_throw(). It
+ *	       is also invoked when the program unwinds on its own, with
+ *	       unwind_exit, out of a call that has no landing pad of the
+ *	       program in the function that the kernel called. The program has
+ *	       released what it held but has not finished its work.
  *	       It is about to return the value of @cancelled_retval, or the
- *	       argument of bpf_throw(). The callback is passed the main program.
+ *	       argument of bpf_throw(). If the program has an exception
+ *	       callback, that callback runs afterwards and chooses the value
+ *	       that the program returns. @cancelled is passed the main program.
  *	       It runs in the context of the code that called the program, with
  *	       the locks that this code holds, and it can be reentered. It must
  *	       not sleep or take a lock that is held around a call of a
@@ -2315,7 +2402,8 @@ struct btf_member;
  *		      constant in the program, so it must depend on nothing but
  *		      the member. The callback is invoked only for a member that
  *		      returns an integer. If it is not defined, a cancelled
- *		      program returns 0.
+ *		      program returns 0. An exception callback of the program
+ *		      is passed the value and chooses what the program returns.
  * @cfi_stubs: Pointer to a structure of stub functions for CFI. These stubs
  *	       provide the correct Control Flow Integrity hashes for the
  *	       trampolines generated by BPF struct_ops.
@@ -2460,6 +2548,7 @@ int bpf_prog_assoc_struct_ops(struct bpf_prog *prog, struct bpf_map *map);
 void bpf_prog_disassoc_struct_ops(struct bpf_prog *prog);
 void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux,
 				    const struct bpf_struct_ops *st_ops);
+bool bpf_prog_assoc_struct_ops_gone(const struct bpf_prog_aux *aux);
 u32 bpf_struct_ops_id(const void *kdata);
 int bpf_struct_ops_for_each_prog(const void *kdata,
 				 int (*cb)(struct bpf_prog *prog, void *data),
@@ -2539,6 +2628,10 @@ static inline void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux
 						  const struct bpf_struct_ops *st_ops)
 {
 	return NULL;
+}
+static inline bool bpf_prog_assoc_struct_ops_gone(const struct bpf_prog_aux *aux)
+{
+	return false;
 }
 static inline void bpf_map_struct_ops_info_fill(struct bpf_map_info *info, struct bpf_map *map)
 {
@@ -3073,6 +3166,28 @@ struct bpf_prog * __must_check bpf_prog_inc_not_zero(struct bpf_prog *prog);
 void bpf_prog_put(struct bpf_prog *prog);
 
 void bpf_prog_free_id(struct bpf_prog *prog);
+void bpf_prog_free_kthreads(struct bpf_prog_aux *aux);
+struct notifier_block;
+bool bpf_kthread_in_body(void);
+int bpf_kthread_end_notifier_register(struct notifier_block *nb);
+int bpf_kthread_end_notifier_unregister(struct notifier_block *nb);
+bool bpf_is_kthread_kfunc(u32 kfunc_id);
+int bpf_task_wake_direct(struct task_struct *task);
+bool bpf_kthread_alive(struct task_struct *task);
+#ifdef CONFIG_NET
+void napi_bpf_release_task(struct task_struct *task);
+#else
+static inline void napi_bpf_release_task(struct task_struct *task)
+{
+}
+#endif
+#ifdef CONFIG_INET
+void tcp_bpf_tx_release_task(struct task_struct *task);
+#else
+static inline void tcp_bpf_tx_release_task(struct task_struct *task)
+{
+}
+#endif
 void bpf_map_free_id(struct bpf_map *map);
 
 struct btf_field *btf_record_find(const struct btf_record *rec,
