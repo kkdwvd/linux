@@ -16,6 +16,7 @@
 #include "cgroup_helpers.h"
 #include "network_helpers.h"
 #include "tcp_tx_ext.skel.h"
+#include "tcp_tx_ext_fail.skel.h"
 #include "../progs/tcp_tx_ext.h"
 
 #define CG_NAME	"/tcp_tx_ext"
@@ -395,6 +396,78 @@ static const struct {
 	{ "throw", test_throw },
 };
 
+/*
+ * The programs of progs/tcp_tx_ext_fail.c, which leave the graph. A case is a struct_ops
+ * program with a map of its own, or a program that is no member of a struct_ops. The load
+ * fails with @msg in the log.
+ */
+static const struct {
+	const char *name;
+	const char *msg;
+} refused[] = {
+	{ "keeps", "Unreleased reference" },
+	{ "pushes_twice", "resource release invalidated this pointer" },
+	{ "other_sock",
+	  "release function bpf_tcp_tx_push expects referenced PTR_TO_BTF_ID passed to R1" },
+	{ "sleeps", "member push of struct bpf_tcp_tx_ops cannot be sleepable" },
+	{ "entry_dequeues", "queue xmit is resumed by programs of another type" },
+	{ "cont_keeps", "Unreleased reference" },
+	{ "cont_reads", "invalid mem access 'scalar'" },
+	{ "cont_enqueues",
+	  "kfunc bpf_tcp_tx_enqueue cannot suspend the invocation at node handed of path tcp_tx" },
+	{ "cont_allocs",
+	  "kfunc bpf_coro_frame_alloc_sock cannot be called while the invocation is at node handed of path tcp_tx" },
+	{ "cont_sleeps", "program must be sleepable to call sleepable kfunc bpf_task_park" },
+	{ "no_destroy", "parked coro_frame has no destroy function in its second slot" },
+	{ "destroy_allocs",
+	  "kfunc bpf_coro_frame_alloc_sock cannot be called while the invocation is at node handed of path tcp_tx" },
+	{ "destroy_keeps", "Unreleased reference" },
+	{ "too_big", "coro_frame of 64 bytes does not fit in its host" },
+	{ "lends_twice", "has a coro_frame in its memory already: a host lends its memory once" },
+	{ "no_host", "which is in none of its slots" },
+	{ "holds", "deferred coro_frame holds a reference besides its host" },
+	{ "cached", "deferred coro_frame is not in memory of a host" },
+	{ "dequeues_bh_on", "kfunc bpf_tcp_tx_dequeue needs a context with bh_off" },
+	{ "calls_bh_on", "a continuation of queue xmit needs a context with bh_off" },
+	{ "calls_twice", "has type scalar, expected func" },
+	{ "keeps_cont", "Unreleased reference" },
+	{ "sleeps_with_cont", "cannot sleep with a continuation of queue xmit" },
+	{ "sleeps_bh_off",
+	  "kernel func bpf_task_park is sleepable within bottom-half-disabled region" },
+	{ "pushes_no_invocation",
+	  "release function bpf_tcp_tx_push expects referenced PTR_TO_BTF_ID passed to R1" },
+	{ "xdp_dequeues", "calling kernel function bpf_tcp_tx_dequeue is not allowed" },
+};
+
+static char log_buf[1 << 20];
+
+static void test_refused(const char *name, const char *msg)
+{
+	struct tcp_tx_ext_fail *fail;
+	struct bpf_program *prog;
+	struct bpf_map *map;
+	char ext[64];
+
+	fail = tcp_tx_ext_fail__open();
+	if (!ASSERT_OK_PTR(fail, "open"))
+		return;
+	snprintf(ext, sizeof(ext), "ext_%s", name);
+	bpf_object__for_each_map(map, fail->obj)
+		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
+			bpf_map__set_autocreate(map, !strcmp(bpf_map__name(map), ext));
+	bpf_object__for_each_program(prog, fail->obj) {
+		/* libbpf loads the members of the struct_ops maps that it creates. */
+		if (bpf_program__type(prog) != BPF_PROG_TYPE_STRUCT_OPS)
+			bpf_program__set_autoload(prog, !strcmp(bpf_program__name(prog), name));
+		bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf));
+	}
+	log_buf[0] = '\0';
+	if (ASSERT_ERR(tcp_tx_ext_fail__load(fail), "load") &&
+	    !ASSERT_HAS_SUBSTR(log_buf, msg, "log"))
+		fprintf(stderr, "%s\n", log_buf);
+	tcp_tx_ext_fail__destroy(fail);
+}
+
 /* Bind @prog to the program of push(), whose frames it takes out, and load it. */
 static bool bind_load(struct bpf_program *prog)
 {
@@ -410,6 +483,11 @@ void serial_test_tcp_tx_ext(void)
 	int cg_fd, listen_fd = -1, i;
 	struct sockaddr_in addr;
 	socklen_t len = sizeof(addr);
+
+	/* the programs that the graph refuses, each as a subtest of its name */
+	for (i = 0; i < ARRAY_SIZE(refused); i++)
+		if (test__start_subtest(refused[i].name))
+			test_refused(refused[i].name, refused[i].msg);
 
 	cg_fd = test__join_cgroup(CG_NAME);
 	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
