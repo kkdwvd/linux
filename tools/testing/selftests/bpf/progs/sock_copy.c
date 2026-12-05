@@ -6,12 +6,14 @@
  * bpf_sock_copy_ops: run() cuts a run of a send's copy into pieces, and piece() offers each
  * piece to an instance of the queue "copy". Two BPF threads serve one instance each. The
  * body of a thread is code of the syscall program that created it: it takes the
- * continuations out and calls them, or drops them. See prog_tests/sock_copy.c.
+ * continuations out and calls them, or drops them. A tracing program counts the pieces that
+ * the keeper of the queue gives back. See prog_tests/sock_copy.c.
  */
 #include <vmlinux.h>
 #include <errno.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 
@@ -35,7 +37,7 @@ struct {
 	__type(value, struct worker_slot);
 } workers SEC(".maps");
 
-/* The context of create_worker() and stop_worker(). */
+/* The context of create_worker(), stop_worker() and wake_worker(). */
 struct copy_args {
 	__u32 worker;
 };
@@ -66,6 +68,7 @@ bool idle;		/* a worker does not look at its queue */
  */
 __u32 fill;
 __u32 fill_holding;	/* of them, the senders that are behind their cut */
+bool hold;		/* run() keeps a sender behind its cut until the test lets go */
 
 __u64 cut_runs;		/* runs that run() cut */
 __u64 plain_runs;	/* runs that run() ended without a cut */
@@ -78,6 +81,12 @@ __u64 destroy_calls;	/* times that a worker called a destroy function */
 __u64 pieces[WORKERS];	/* pieces that each worker copied */
 __u64 label_first, label_nr;	/* the label, as run() read it in the copy */
 __u64 piece_bytes;	/* the bytes of the pieces that piece() saw */
+__u64 holding;		/* runs that run() kept behind their cut for the test */
+__u64 hold_over;	/* of them, runs that went on to their join */
+__u64 looks[WORKERS];	/* times that each worker asked its queue for a continuation */
+__u64 idles[WORKERS];	/* times that each worker found that it is not to ask */
+__u64 back_server;	/* pieces that the keeper gave back because their thread ended */
+__u64 back_other;	/* pieces that the keeper gave back for another cause */
 
 static __u32 load(__u32 *p)
 {
@@ -112,6 +121,28 @@ static __always_inline void fill_hold(void)
 		if (load(&fill_holding) >= senders || bpf_ktime_get_ns() > until)
 			break;
 	}
+}
+
+/* How long a sender waits behind its cut for the test at most. */
+#define HOLD_NS (1000ULL * 1000 * 1000)
+
+/*
+ * The test keeps a sender behind its cut, with its pieces pending: it is not at its join,
+ * and takes no piece back. It cannot sleep in run(). It spins until the test lets go.
+ */
+static __always_inline void cut_hold(void)
+{
+	__u64 until;
+
+	if (!*(volatile bool *)&hold)
+		return;
+	__sync_fetch_and_add(&holding, 1);
+	until = bpf_ktime_get_ns() + HOLD_NS;
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (!*(volatile bool *)&hold || bpf_ktime_get_ns() > until)
+			break;
+	}
+	__sync_fetch_and_add(&hold_over, 1);
 }
 
 /* A worker called the continuation: the worker copies the piece. */
@@ -160,6 +191,7 @@ void BPF_PROG(copy_run, struct sock_copy *copy)
 		bpf_sock_copy_cut(copy, fan < 0 ? copy->nr : fan);
 		cut_runs++;
 		fill_hold();
+		cut_hold();
 	}
 	bpf_sock_copy_finish(copy);
 }
@@ -221,7 +253,13 @@ static int worker(__u64 arg)
 	bpf_repeat(BPF_MAX_LOOPS) {
 		if (bpf_kthread_should_stop())
 			return 0;
-		cont = idle ? NULL : bpf_sock_copy_dequeue(load(&queues[i]));
+		if (idle) {
+			idles[i]++;
+			bpf_task_park(PARK_TIMEOUT_NS, 0);
+			continue;
+		}
+		cont = bpf_sock_copy_dequeue(load(&queues[i]));
+		looks[i]++;
 		if (!cont) {
 			bpf_task_park(PARK_TIMEOUT_NS, 0);
 			continue;
@@ -300,6 +338,37 @@ int stop_worker(struct copy_args *args)
 	ret = bpf_kthread_stop(task, 0);
 	bpf_task_release(task);
 	return ret;
+}
+
+/* Wake a worker, for the test: it reads what the test set. */
+SEC("syscall")
+int wake_worker(struct copy_args *args)
+{
+	bpf_rcu_read_lock();
+	wake(args->worker);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/*
+ * The keeper gives a piece back to the kernel, which copies it. Count the pieces by the
+ * cause. The keeper says the same for the queues of every path.
+ */
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(piece_back, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char path[] = "sock_copy_piece";
+	char graph[16];
+
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0 ||
+	    bpf_strncmp(graph, sizeof(path), path))
+		return 0;
+	if (cause == BPF_CORO_QUEUE_SERVER)
+		__sync_fetch_and_add(&back_server, 1);
+	else
+		__sync_fetch_and_add(&back_other, 1);
+	return 0;
 }
 
 /* Label every connection of the cgroup once it is established. */
