@@ -52,6 +52,20 @@
  * expiry in each lease period, and nothing for a suspension or a resumption. Checking the
  * leases only where programs call into the keeper would cost less, but it cannot take an
  * invocation back from programs that stopped calling, which is what a lease is for.
+ *
+ * The server. An instance remembers the BPF kthread whose body asked it for a continuation
+ * last. When the body of that thread ends, nobody asks any more, and the lease would be the
+ * first to notice. So the thread gives back what waits in the instances that it serves and
+ * stalls them, where its body ends, see coro_queue_server_end(). No other task is a server.
+ * A loader thread that runs a syscall program can stop asking and live on, and nothing tells
+ * the keeper. The lease covers it.
+ *
+ * A thread finds its instances on one list of all instances that have had a server. It walks
+ * the list in a read section of RCU and takes the lock of an instance only if it serves it.
+ * An instance comes on the list when its first server asks, and stays there while servers
+ * come and go, so a change of server is a store under the lock of the instance. A close takes
+ * the instance off the list and waits for a grace period, so the walk never finds an instance
+ * that was freed, and an instance never comes back on the list under a walk.
  */
 #include <linux/bottom_half.h>
 #include <linux/bpf.h>
@@ -59,7 +73,10 @@
 #include <linux/bpf_coro.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/filter.h>
+#include <linux/notifier.h>
 #include <linux/poison.h>
+#include <linux/rculist.h>
+#include <linux/sched.h>
 
 enum {
 	CORO_LINK_IDLE,
@@ -75,6 +92,13 @@ enum {
 
 /* The context properties that the keeper can set up around a destroy function. */
 #define CORO_QUEUE_CTX	(BPF_COMPUTE_CTX_TASK | BPF_COMPUTE_CTX_BH_OFF | BPF_COMPUTE_CTX_NET)
+
+/*
+ * The instances that have had a server since their last close, see "The server" above. The
+ * lock is for the writers. It nests inside the lock of an instance.
+ */
+static LIST_HEAD(coro_served);
+static DEFINE_RAW_SPINLOCK(coro_served_lock);
 
 static struct workqueue_struct *coro_queue_wq(const struct bpf_coro_queue *q)
 {
@@ -353,7 +377,9 @@ EXPORT_SYMBOL_GPL(bpf_coro_instance_open);
  * program is still running either: one that ended it, suspended it again, or dropped its
  * handle. The close waits for them with bpf_coro_queue_synchronize(), unless no program has
  * taken a continuation out of the instance since the last close. So the subsystem needs no
- * wait of its own before it frees what these kfuncs and the callback use.
+ * wait of its own before it frees what these kfuncs and the callback use. The instance has no
+ * server any more, and no thread that ends looks at it: the close waits for a grace period of
+ * RCU if a BPF kthread has served the instance since the last close.
  *
  * The subsystem can free the instance then, if no kfunc can call bpf_coro_queue_enqueue() on
  * it any more. If a kfunc still can, the subsystem closes the instance again when that is
@@ -367,13 +393,22 @@ void bpf_coro_instance_close(struct bpf_coro_instance *inst)
 {
 	struct bpf_coro_queue *q = inst->queue;
 	struct bpf_coro_link *link, *tmp;
+	bool handed, listed = false;
 	unsigned long flags;
-	bool handed;
 	u32 level;
 
 	might_sleep();
 	raw_spin_lock_irqsave(&inst->lock, flags);
 	inst->closed = true;
+	/* A closed instance has no server: the subsystem may free it while the thread lives. */
+	WRITE_ONCE(inst->server, NULL);
+	if (inst->listed) {
+		raw_spin_lock(&coro_served_lock);
+		list_del_rcu(&inst->served);
+		raw_spin_unlock(&coro_served_lock);
+		inst->listed = false;
+		listed = true;
+	}
 	for (level = 0; level < q->nr_levels; level++)
 		list_for_each_entry_safe(link, tmp, &inst->pending[level], node)
 			coro_link_back(inst, link, BPF_CORO_QUEUE_CLOSE);
@@ -394,6 +429,9 @@ void bpf_coro_instance_close(struct bpf_coro_instance *inst)
 	/* The kfuncs that gave up the counts may still run. */
 	if (handed)
 		bpf_coro_queue_synchronize(q);
+	/* So may the end of a thread, which found the instance on the list of coro_served. */
+	else if (listed)
+		synchronize_rcu();
 }
 EXPORT_SYMBOL_GPL(bpf_coro_instance_close);
 
@@ -602,6 +640,82 @@ int bpf_coro_queue_enqueue_hosted(struct bpf_coro_instance *inst, struct bpf_cor
 }
 EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue_hosted);
 
+/*
+ * The body of a BPF kthread asks @inst for a continuation, and it is not the server of the
+ * instance yet. It is from here on.
+ *
+ * A closed instance gets no server. Nothing waits in it, and the subsystem may free it.
+ */
+static void coro_instance_serve(struct bpf_coro_instance *inst)
+{
+	lockdep_assert_held(&inst->lock);
+	if (inst->closed || !bpf_kthread_in_body())
+		return;
+	if (!inst->listed) {
+		raw_spin_lock(&coro_served_lock);
+		list_add_tail_rcu(&inst->served, &coro_served);
+		raw_spin_unlock(&coro_served_lock);
+		inst->listed = true;
+	}
+	WRITE_ONCE(inst->server, current);
+}
+
+/*
+ * The body of a BPF kthread is over: it returned, or the kernel unwound it. The thread asks
+ * the instances that it served no more. What waits there would wait until its lease runs out,
+ * and what comes would wait as long. So give back what waits, by the drop path, and stall
+ * each instance until a program asks it again. The thread itself does this, in the notifier
+ * of bpf_kthread_end_notifier_register(), which is in a read section of RCU.
+ *
+ * The lock of an instance orders the end of its server with everything else. Another thread
+ * that asked first serves the instance now, and this end leaves it alone. One that asks next
+ * ends the stall. A close that came first has forgotten the server, and one that comes next
+ * waits for what this end gives back.
+ */
+static int coro_queue_server_end(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct bpf_coro_link *link, *tmp;
+	struct bpf_coro_instance *inst;
+	unsigned long flags;
+	bool back;
+	u32 level;
+
+	list_for_each_entry_rcu(inst, &coro_served, served) {
+		if (READ_ONCE(inst->server) != current)
+			continue;
+		back = false;
+		raw_spin_lock_irqsave(&inst->lock, flags);
+		if (inst->server == current) {
+			WRITE_ONCE(inst->server, NULL);
+			for (level = 0; level < inst->queue->nr_levels; level++) {
+				list_for_each_entry_safe(link, tmp, &inst->pending[level], node) {
+					coro_link_back(inst, link, BPF_CORO_QUEUE_SERVER);
+					back = true;
+				}
+			}
+			inst->stalled = true;
+			/*
+			 * Under the lock: a close that comes next flushes the work, and the
+			 * subsystem may free the instance when the close has returned.
+			 */
+			if (back)
+				queue_work(coro_queue_wq(inst->queue), &inst->work);
+		}
+		raw_spin_unlock_irqrestore(&inst->lock, flags);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block coro_queue_server_nb = {
+	.notifier_call = coro_queue_server_end,
+};
+
+static int __init coro_queue_server_init(void)
+{
+	return bpf_kthread_end_notifier_register(&coro_queue_server_nb);
+}
+late_initcall(coro_queue_server_init);
+
 /**
  * bpf_coro_queue_dequeue - take a continuation out of an instance for a program
  * @inst: the instance
@@ -617,6 +731,13 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue_hosted);
  *
  * The call also ends a stall of the instance: a program serves it again.
  *
+ * If the caller is the body of a BPF kthread, that thread is the server of the instance from
+ * here on, until the body of another BPF kthread asks. When the body of the server ends, the
+ * keeper takes back what is pending in the instance with BPF_CORO_QUEUE_SERVER, and the
+ * instance is stalled. A subsystem writes nothing for this. A task that is not a BPF kthread
+ * is never the server, and does not change it: the lease covers the invocations that such a
+ * task leaves behind.
+ *
  * Any context in which a raw spinlock can be taken.
  */
 struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
@@ -631,6 +752,9 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 		return NULL;
 	raw_spin_lock_irqsave(&inst->lock, flags);
 	inst->stalled = false;
+	/* The server asks again nearly always. Only a kernel thread can be a BPF kthread. */
+	if (unlikely(inst->server != current) && (current->flags & PF_KTHREAD))
+		coro_instance_serve(inst);
 	for (level = 0; level < q->nr_levels && !found; level++) {
 		list_for_each_entry(link, &inst->pending[level], node) {
 			if (bpf_coro_prog_resumed_by(link->prog, aux)) {
