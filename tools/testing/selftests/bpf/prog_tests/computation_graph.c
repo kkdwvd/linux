@@ -8,6 +8,8 @@
  */
 #include <test_progs.h>
 #include "computation_graph.skel.h"
+#include "computation_graph_tail.skel.h"
+#include "computation_graph_tail_ext.skel.h"
 #include "../test_kmods/bpf_testmod.h"
 
 static int run(struct bpf_program *prog)
@@ -529,6 +531,98 @@ static void test_region(struct computation_graph *skel)
 	ASSERT_EQ(skel->bss->turns_destroyed, destroyed + 1, "destroyed");
 }
 
+/*
+ * Load the extension program with a tail call for global_moves_packet() of @target. If
+ * @msg is set, the load fails with it in the log.
+ */
+static struct computation_graph_tail_ext *load_tail_ext(struct bpf_program *target,
+							const char *msg)
+{
+	struct computation_graph_tail_ext *ext = computation_graph_tail_ext__open();
+	static char log[4096];
+	int err;
+
+	if (!ASSERT_OK_PTR(ext, "open the extension"))
+		return NULL;
+	log[0] = '\0';
+	bpf_program__set_log_buf(ext->progs.ext_tail_calls, log, sizeof(log));
+	if (!ASSERT_OK(bpf_program__set_attach_target(ext->progs.ext_tail_calls,
+						      bpf_program__fd(target),
+						      "global_moves_packet"), "set_attach_target"))
+		goto err;
+	err = computation_graph_tail_ext__load(ext);
+	if (!msg) {
+		if (ASSERT_OK(err, "load the extension"))
+			return ext;
+		fprintf(stderr, "%s\n", log);
+	} else if (ASSERT_ERR(err, "load the extension")) {
+		ASSERT_HAS_SUBSTR(log, msg, "log");
+	}
+err:
+	computation_graph_tail_ext__destroy(ext);
+	return NULL;
+}
+
+/*
+ * A program of a computation graph makes no tail call, see
+ * progs/verifier_computation_graph.c. The target of a tail call is verified with the
+ * context of its own entry and runs in place of its caller, so no program array takes such
+ * a program either. An extension program is code of the program that it extends: one with a
+ * tail call is not loaded for such a program, and it does not attach to one when it was
+ * loaded for another program.
+ */
+static void test_tail_calls(void)
+{
+	struct computation_graph_tail *skel = computation_graph_tail__open_and_load();
+	struct computation_graph_tail_ext *ext;
+	struct bpf_program *plain, *with_frame;
+	char data[64] = {};
+	LIBBPF_OPTS(bpf_test_run_opts, opts,
+		    .data_in = data,
+		    .data_size_in = sizeof(data),
+		    .repeat = 1);
+	struct bpf_link *link;
+	__u32 key = 0, fd;
+	int map;
+
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
+		return;
+	plain = skel->progs.xdp_plain;
+	with_frame = skel->progs.xdp_with_frame;
+
+	map = bpf_map_create(BPF_MAP_TYPE_PROG_ARRAY, "jmp", sizeof(key), sizeof(fd), 1, NULL);
+	if (!ASSERT_OK_FD(map, "bpf_map_create"))
+		goto out;
+	fd = bpf_program__fd(with_frame);
+	ASSERT_EQ(bpf_map_update_elem(map, &key, &fd, 0), -EINVAL,
+		  "a program with a coroutine frame");
+	fd = bpf_program__fd(plain);
+	ASSERT_OK(bpf_map_update_elem(map, &key, &fd, 0), "a program without one");
+	/* A program that is in a program array takes no extension. */
+	ASSERT_OK(bpf_map_delete_elem(map, &key), "bpf_map_delete_elem");
+	close(map);
+
+	load_tail_ext(with_frame,
+		      "tail_calls are not allowed in a program of a computation graph: it extends such a program");
+	ext = load_tail_ext(plain, NULL);
+	if (!ext)
+		goto out;
+	link = bpf_program__attach_freplace(ext->progs.ext_tail_calls,
+					    bpf_program__fd(with_frame), "global_moves_packet");
+	if (!ASSERT_ERR_PTR(link, "attach to the program with a coroutine frame"))
+		bpf_link__destroy(link);
+	link = bpf_program__attach_freplace(ext->progs.ext_tail_calls, bpf_program__fd(plain),
+					    "global_moves_packet");
+	if (ASSERT_OK_PTR(link, "attach to the program without one")) {
+		ASSERT_OK(bpf_prog_test_run_opts(bpf_program__fd(plain), &opts), "test_run");
+		ASSERT_EQ(opts.retval, XDP_DROP, "the extension in place of the function");
+		bpf_link__destroy(link);
+	}
+	computation_graph_tail_ext__destroy(ext);
+out:
+	computation_graph_tail__destroy(skel);
+}
+
 void test_computation_graph(void)
 {
 	static const char * const bound_names[] = { "take_job", "resume_kept", "drop_kept" };
@@ -598,6 +692,8 @@ void test_computation_graph(void)
 		test_levels(skel);
 	if (test__start_subtest("region"))
 		test_region(skel);
+	if (test__start_subtest("tail_calls"))
+		test_tail_calls();
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);

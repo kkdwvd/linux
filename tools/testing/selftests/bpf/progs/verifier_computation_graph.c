@@ -2396,3 +2396,55 @@ int BPF_PROG(queue_no_type_kfunc, struct bpf_testmod_job *job)
 	return 0;
 }
 CASE(case_queue_no_type_kfunc, START(queue_no_type_kfunc));
+
+/*
+ * A program of a computation graph makes no tail call. The target is another program, which
+ * was verified with the context of its own entry: it sees neither the node of an invocation
+ * that its caller holds nor a continuation, and the caller does not come back to end them.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+	__uint(max_entries, 1);
+	__uint(key_size, sizeof(__u32));
+	__uint(value_size, sizeof(__u32));
+} jmp SEC(".maps");
+
+/*
+ * A member that the path lists. The member that starts a job has a __ref argument, which
+ * allows no tail call anyway.
+ */
+SEC("struct_ops/serve")
+void BPF_PROG(serve_tail_calls)
+{
+	bpf_tail_call(ctx, &jmp, 0);
+}
+CASE(case_serve_tail_calls, START(ok_end), SERVE(serve_tail_calls));
+
+/* A program that calls a kfunc of a path. */
+SEC("syscall")
+int open_tail_calls(void *ctx)
+{
+	struct bpf_testmod_job *job = bpf_testmod_job_open(0);
+
+	if (job)
+		bpf_testmod_job_abandon(job);
+	bpf_tail_call(ctx, &jmp, 0);
+	return 0;
+}
+
+/* A program with a coroutine frame, here in a global function that it calls. */
+__noinline int global_tail_calls(void *ctx __arg_ctx)
+{
+	bpf_tail_call(ctx, &jmp, 0);
+	return 0;
+}
+
+SEC("syscall")
+int frame_tail_calls(void *ctx)
+{
+	void *frame = bpf_coro_frame_alloc(24, NULL);
+
+	if (frame)
+		bpf_coro_frame_free(frame);
+	return global_tail_calls(ctx);
+}
