@@ -55,6 +55,7 @@ bool drop_it;		/* a worker drops the continuation */
 bool destroy_it;	/* a worker calls the destroy function of the continuation */
 bool idle;		/* a worker does not look at its queue */
 bool hold;		/* a worker keeps a continuation in its hands until the test lets go */
+bool stall;		/* a take that has ended waits before its push until the test lets go */
 
 __u64 entered;		/* takes that take() got */
 __u64 nested;		/* of them, takes that a take at a worker started for another subflow */
@@ -65,6 +66,8 @@ __u64 destroyed;	/* takes that a destroy function pushed */
 __u64 destroy_calls;	/* times that a worker called a destroy function */
 __u64 holding;		/* continuations that a worker kept in its hands */
 __u64 let_go_ns;	/* when a worker last let go of one, by bpf_ktime_get_ns() */
+__u64 stalled;		/* takes that waited before their push */
+__u64 stall_over;	/* of them, takes that went on to their push */
 __u64 takes[WORKERS];	/* continuations that each worker called */
 __u64 looks[WORKERS];	/* times that each worker asked its queue for a continuation */
 __u64 idles[WORKERS];	/* times that each worker found that it is not to ask */
@@ -291,4 +294,27 @@ int take_sock(struct bpf_sock_ops *skops)
 	ask_ret = ret;
 	__sync_fetch_and_add(&asked, 1);
 	return 1;
+}
+
+/*
+ * The entry of the push of a take that a thread ended or that the kernel hands back. The link
+ * of the subflow is idle by now, so the subflow can leave its connection, and the push has not
+ * taken the lock of the subflow yet. The test keeps the take here while it closes the
+ * connection. The caller has bottom halves off, so this code spins.
+ */
+SEC("fentry/mptcp_subflow_take")
+int BPF_PROG(take_stall, struct mptcp_subflow_context *subflow)
+{
+	__u64 until;
+
+	if (!*(volatile bool *)&stall)
+		return 0;
+	__sync_fetch_and_add(&stalled, 1);
+	until = bpf_ktime_get_ns() + HOLD_NS;
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (!*(volatile bool *)&stall || bpf_ktime_get_ns() > until)
+			break;
+	}
+	__sync_fetch_and_add(&stall_over, 1);
+	return 0;
 }

@@ -12,7 +12,8 @@
  * leaves a take to it, and the kernel for a take that a thread drops, that nobody serves for
  * the lease of the queue, and that is pending when the extension goes away. Nobody pushes for
  * a take whose subflow leaves its connection, and the subflow does not leave while a thread
- * has its take. A plain TCP connection cannot ask.
+ * has its take. A take that a thread ended pushes nothing once its subflow has left. A plain
+ * TCP connection cannot ask.
  *
  * The programs of progs/mptcp_take_fail.c leave the graph of the take, and the verifier does
  * not load them.
@@ -511,6 +512,102 @@ out:
 }
 
 /*
+ * A connection goes away when a thread has ended the take of its subflow and has not pushed
+ * yet. The keeper has nothing of the subflow from the end of the take on, so the close does not
+ * wait for the thread. The push finds the subflow closing under its lock and pushes nothing:
+ * the connection may be gone. A program at the entry of the push keeps the thread there until
+ * the close has returned.
+ *
+ * The program cannot keep the thread for long, and a timer of the connection asks for a push
+ * meanwhile, which starts a second take. So a test that is slow to see the take at its push,
+ * or to close, finds that the thread went on or that two takes were queued. It checks nothing
+ * then, and the caller tries again with a new connection.
+ *
+ * Returns 1 if the connection went away with its one take at the push, 0 if the test was too
+ * slow, and -1 if there is no connection to try with.
+ */
+static int closing_once(struct take_test *t, int listen_fd)
+{
+	struct mptcp_take__bss *bss = t->skel->bss;
+	__s32 *calling = t->skel->data->calling;
+	int client, server = -1, i, ret = -1;
+	long run, deferred, back, queued;
+	__u64 stalled, stall_over;
+	char byte;
+
+	client = connect_to_fd(listen_fd, 0);
+	if (!ASSERT_GE(client, 0, "connect"))
+		return -1;
+	server = accept(listen_fd, NULL, NULL);
+	if (!ASSERT_GE(server, 0, "accept"))
+		goto out;
+	/* Data that the client does not read: its close resets the connection. */
+	if (!ASSERT_EQ(send(server, "x", 1, 0), 1, "send_byte") ||
+	    !ASSERT_EQ(recv(client, &byte, 1, MSG_PEEK), 1, "peek_byte"))
+		goto out;
+	run = mib("TakeRun");
+	deferred = mib("TakeDeferred");
+	back = mib("TakeBack");
+	queued = mib("TakeQueued");
+	stalled = bss->stalled;
+	stall_over = bss->stall_over;
+	bss->stall = true;
+	if (!ASSERT_EQ(send(client, t->buf, WRITE, 0), WRITE, "send"))
+		goto out;
+	for (i = 0; i < 3000 && bss->stalled == stalled; i++)
+		usleep(1000);
+	if (!ASSERT_GT(bss->stalled, stalled, "stalled"))
+		goto out;
+	close(client);
+	client = -1;
+	/* The thread is where it was: the close did not wait for it. It has the one take. */
+	ret = bss->stall_over == stall_over && bss->stalled == stalled + 1 &&
+	      mib("TakeQueued") == queued + 1;
+	bss->stall = false;
+	/* The call of the continuation returns behind the push. */
+	for (i = 0; i < 300 && (bss->stall_over != bss->stalled || calling[0] != -1 ||
+				calling[1] != -1); i++)
+		usleep(10000);
+	if (!ret) {
+		printf("%s: too slow: %llu takes at their push, %llu went on before the close returned, %ld queued\n",
+		       __func__, bss->stalled - stalled, bss->stall_over - stall_over,
+		       mib("TakeQueued") - queued);
+		goto out;
+	}
+	ASSERT_EQ(bss->stall_over, stall_over + 1, "went_on");
+	ASSERT_EQ(calling[0], -1, "worker_0_returned");
+	ASSERT_EQ(calling[1], -1, "worker_1_returned");
+	ASSERT_EQ(mib("TakeRun"), run, "no_run");
+	ASSERT_EQ(mib("TakeDeferred"), deferred, "not_deferred");
+	ASSERT_EQ(mib("TakeBack"), back, "no_handback");
+out:
+	bss->stall = false;
+	if (client >= 0)
+		close(client);
+	if (server >= 0)
+		close(server);
+	return ret;
+}
+
+/*
+ * A close that waits for the thread is too slow at every try, so the test fails for it as
+ * well.
+ */
+static void test_closing(struct take_test *t, int listen_fd)
+{
+	struct bpf_link *link;
+	int i, ret = 0;
+
+	link = bpf_program__attach(t->skel->progs.take_stall);
+	if (!ASSERT_OK_PTR(link, "attach_stall"))
+		return;
+	for (i = 0; i < 5 && !ret; i++)
+		ret = closing_once(t, listen_fd);
+	ASSERT_EQ(ret, 1, "closed_with_the_take_at_its_push");
+	bpf_link__destroy(link);
+}
+
+/*
  * The extension goes away with takes pending: the kernel pushes for them. After that the
  * sender pushes.
  */
@@ -655,6 +752,8 @@ void serial_test_mptcp_take(void)
 		test_close(&t, listen_fd);
 	if (test__start_subtest("held"))
 		test_held(&t, listen_fd);
+	if (test__start_subtest("closing"))
+		test_closing(&t, listen_fd);
 	if (test__start_subtest("detach"))
 		test_detach(&t, &link);
 out:
