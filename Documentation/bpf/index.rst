@@ -22,6 +22,7 @@ that goes into great technical depth about the BPF Architecture.
    kfuncs
    computation_graph
    receive_graphs
+   tcp_push_graph
    cpumasks
    fs_kfuncs
    programs
