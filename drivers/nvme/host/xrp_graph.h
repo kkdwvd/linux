@@ -117,6 +117,14 @@ static const struct bpf_compute_edge nvme_xrp_edges[] = {
 	BPF_COMPUTE_END("bpf_xrp_req_free", BPF_COMPUTE_ANY),
 };
 
+/*
+ * The key of the path. It is on while a program that calls a kfunc of the graph is loaded.
+ * Every chain that a frame follows or that a program started is the chain of such a program,
+ * so the completion of a read looks at the request of a chain only behind the key, see
+ * nvme_xrp_resubmit().
+ */
+DEFINE_BPF_COMPUTE_KEY(xrp);
+
 static struct bpf_computation_graph nvme_xrp_graph = {
 	.name = "xrp",
 	.obj = "bpf_xrp_req",
@@ -125,6 +133,7 @@ static struct bpf_computation_graph nvme_xrp_graph = {
 	BPF_COMPUTE_NODES(nvme_xrp_nodes),
 	BPF_COMPUTE_QUEUES(nvme_xrp_queues),
 	BPF_COMPUTE_EDGES(nvme_xrp_edges),
+	BPF_COMPUTE_KEY(xrp),
 };
 
 #define BPF_COMPUTATION_GRAPHS &nvme_xrp_graph

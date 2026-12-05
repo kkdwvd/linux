@@ -235,6 +235,25 @@ A frame of an XDP program can be in the packet, see
 ``bpf_coro_frame_alloc_xdp()``, or hold the packet as an ``xdp_frame``. Code
 at ``bh`` sends it with ``bpf_xdp_frame_xmit()``.
 
+1.6 The key of the path
+-----------------------
+
+The graph names a static key, ``bpf_compute_xrp_key``. The key is on while a
+program that calls a kfunc of the graph is loaded. Only such a program starts
+a chain or takes the request of a ``read_xrp()``. A chain holds its program,
+and the bio of a ``read_xrp()`` holds its own, so the key is on for as long
+as a request has a frame or is in a state of a chain.
+
+The completion of a read looks at the request behind the key. While the key
+is off, an XRP read runs the code of plain XRP, with one jump label in it. A
+plain XRP program calls no kfunc of the graph and does not turn the key on.
+While the key is on, its reads go through the tests of a chain, as the reads
+of a coroutine do.
+
+``bpf_xrp_dev_get()`` and ``bpf_xrp_dev_put()`` are no edges, and the graph
+does not list them. A program that only holds a namespace makes no chain, so
+it need not turn the key on.
+
 2. Example
 ==========
 
