@@ -46,10 +46,14 @@ enum xrp_req_state {
  *	chain, whose request is the block layer's.
  * @buf: the block that a chain of a program reads into, NULL in read_xrp()'s chain
  * @frame: the coroutine frame that waits: for the read, or for softirq
+ * @prog: the program that the chain holds, from the first suspension that is kept to its
+ *	end: see bpf_coro_keep_held(). A frame that waits has the reference, unless @doomed
+ *	is set. The driver has it while it runs the frame. NULL if the chain holds none.
  * @block: what the read brought in, while code runs with it. NULL if the read failed.
  * @next: the byte offset of the block that the chain reads next
  * @state: an enum xrp_req_state
- * @doomed: the program of @frame is going away, see bpf_coro_keep(). The frame is destroyed.
+ * @doomed: @frame does not have the reference on @prog: its program is going away, see
+ *	bpf_coro_keep(), or is another one. The driver destroys the frame.
  * @bh: links the requests that softirq serves
  *
  * This is the object of an invocation of the path "xrp", see drivers/nvme/host/xrp_graph.h.
@@ -65,6 +69,7 @@ struct bpf_xrp_req {
 	struct request *rq;
 	void *buf;
 	void *frame;
+	struct bpf_prog *prog;
 	const void *block;
 	u64 next;
 	u8 state;

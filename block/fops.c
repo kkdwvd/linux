@@ -81,7 +81,8 @@ static int xrp_bio_get(struct bpf_xrp_req *req, const struct xrp_args *args)
 	struct xrp_bio *xrp = &req->xrp;
 	struct bpf_prog *prog;
 
-	memset(req, 0, sizeof(*req));
+	/* Not the list node, the last member: llist_add() writes it before anything reads it. */
+	memset(req, 0, offsetof(struct bpf_xrp_req, bh));
 	if (get_user_pages_fast((unsigned long)args->scratch_buf, 1, FOLL_WRITE,
 				&xrp->scratch_page) != 1)
 		return -EFAULT;
