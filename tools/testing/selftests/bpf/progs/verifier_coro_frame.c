@@ -58,7 +58,7 @@ __naked void coro_frame_alloc_free(void)
 
 SEC("socket")
 __description("coro_frame: zero size rejected")
-__failure __msg("coro_frame size 0 out of range [1, 512]")
+__failure __msg("coro_frame of 0 bytes is out of range [1, 512]: a frame holds the promise")
 __naked void coro_frame_size_zero(void)
 {
 	asm volatile (
@@ -73,7 +73,7 @@ __naked void coro_frame_size_zero(void)
 
 SEC("socket")
 __description("coro_frame: oversized frame rejected")
-__failure __msg("coro_frame size 520 out of range [1, 512]")
+__failure __msg("coro_frame of 520 bytes is out of range [1, 512]: a frame holds the promise")
 __naked void coro_frame_size_too_large(void)
 {
 	asm volatile (
