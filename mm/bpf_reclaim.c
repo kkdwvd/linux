@@ -38,7 +38,9 @@
  * the folio ends.
  *
  * The staged batch. bpf_reclaim_gather() suspends a frame until the flush of the staged
- * batch of the scan, and says how large that batch may grow. The folio waits on the lists
+ * batch of the scan, and says how large that batch may grow. A batch that no folio sized
+ * that way has the size that the extension gave as @batch of its bpf_reclaim_ops, also in a
+ * scan that never enters folio(), as one of file folios. The folio waits on the lists
  * of the batch like every staged folio: there is no second list of folios. The call keeps
  * the slots of the folios that wait in the order of the batch. After the flush, stage (c)
  * locks the folio again and resumes the frame at "ready", see reclaim_ext_resume() in
@@ -79,6 +81,8 @@ DEFINE_STATIC_KEY_FALSE(reclaim_ext_key);
 static DEFINE_STATIC_KEY_FALSE(reclaim_ext_direct_key);
 /* folio() of the extension that is attached may sleep. */
 static DEFINE_STATIC_KEY_FALSE(reclaim_ext_sleeps_key);
+/* Read by every shrink_folio_list() call while an extension is attached. */
+unsigned int reclaim_ext_batch __read_mostly;
 
 static unsigned int reclaim_ext_no_folio(const void *ctx, const struct bpf_insn *insn)
 {
@@ -793,6 +797,11 @@ static int bpf_reclaim_ops_init_member(const struct btf_type *t,
 			return -EINVAL;
 		ops->flags = uops->flags;
 		return 1;
+	case offsetof(struct bpf_reclaim_ops, batch):
+		if (uops->batch > BPF_RECLAIM_GATHER_MAX)
+			return -EINVAL;
+		ops->batch = uops->batch;
+		return 1;
 	}
 	return 0;
 }
@@ -841,6 +850,7 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 		}
 	}
 	/* All of this before a folio can enter. */
+	WRITE_ONCE(reclaim_ext_batch, ops->batch);
 	if (reclaim_ext_prog->sleepable)
 		static_branch_enable(&reclaim_ext_sleeps_key);
 	if (!(ops->flags & BPF_RECLAIM_OPS_F_INDIRECT)) {
@@ -867,6 +877,7 @@ static void reclaim_ext_detach(void)
 	 */
 	wait_var_event(&reclaim_ext_calls_open, !atomic_read(&reclaim_ext_calls_open));
 	static_branch_dec(&reclaim_ext_key);
+	WRITE_ONCE(reclaim_ext_batch, 0);
 	if (static_key_enabled(&reclaim_ext_sleeps_key))
 		static_branch_disable(&reclaim_ext_sleeps_key);
 	if (static_key_enabled(&reclaim_ext_direct_key)) {

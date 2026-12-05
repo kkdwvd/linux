@@ -54,10 +54,17 @@ enum bpf_reclaim_outcome {
  *	must be to call bpf_reclaim_write(). Folios of the staged batch are locked while
  *	it runs, so it should sleep in bpf_reclaim_write() only.
  * @flags: BPF_RECLAIM_OPS_F_INDIRECT, or 0
+ * @batch: the size of a staged batch that no folio has sized with bpf_reclaim_gather(), up
+ *	to BPF_RECLAIM_GATHER_MAX. 0 is the kernel's default, which is one folio. This is
+ *	the batch of the folios that folio() is not asked about, as file folios and clean
+ *	folios, and of those that it gives to the kernel at "unmapped". With 64 here, and
+ *	64 in every bpf_reclaim_gather(), every scan has the batches of the series that
+ *	brought the staged loop.
  */
 struct bpf_reclaim_ops {
 	void (*folio)(struct folio *folio, u32 why);
 	u32 flags;
+	u32 batch;
 };
 
 /* Call folio() through the struct_ops member, to compare with the direct call. */
@@ -254,6 +261,9 @@ static inline bool reclaim_ext_on(void)
 {
 	return RECLAIM_EXT && static_branch_unlikely(&reclaim_ext_key);
 }
+
+/* @batch of the extension that is attached, or 0. */
+extern unsigned int reclaim_ext_batch;
 
 enum reclaim_ext_verdict reclaim_ext_folio(struct reclaim_ext_call *call, struct folio *folio,
 					   bool unmapped);

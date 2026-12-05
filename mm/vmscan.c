@@ -1342,9 +1342,24 @@ static bool reclaim_folio_activate(struct folio *folio, unsigned int nr_pages)
  * The default is 1 in this tree: one flush for each folio, as the kernel did
  * before it staged folios. The series that brought the staged loop collects
  * 64. Here that is a policy among others, so that it can be compared with the
- * kernel that does not batch, and with other sizes, on one kernel.
+ * kernel that does not batch, and with other sizes, on one kernel. An
+ * extension that is attached can give another default, see struct
+ * bpf_reclaim_ops.
  */
 #define DEFAULT_STAGED_FOLIOS	1
+
+/* The size of a staged batch that no folio has sized. */
+static unsigned int staged_folios_default(void)
+{
+	unsigned int batch;
+
+	if (reclaim_ext_on()) {
+		batch = READ_ONCE(reclaim_ext_batch);
+		if (batch)
+			return batch;
+	}
+	return DEFAULT_STAGED_FOLIOS;
+}
 
 struct staged_folios {
 	/* Locked folios, waiting for the TLB flush. */
@@ -1419,7 +1434,7 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 	/* We handed out all folios: start collecting again. */
 	if (list_empty(&staged->flushed)) {
 		staged->nr_folios = 0;
-		staged->max_folios = DEFAULT_STAGED_FOLIOS;
+		staged->max_folios = staged_folios_default();
 	}
 	return folio;
 }
@@ -1529,8 +1544,9 @@ void reclaim_ext_staged_flush(struct reclaim_ext_call *call,
 
 /*
  * A folio of @call that joins the staged batch asks for a batch of @k folios.
- * The first folio that asks sets the size of the batch, and a later one can
- * only lower it: no folio waits for more folios than it asked for.
+ * It sets the size of a batch that it opens, and can only lower the size of
+ * one that it joins: no folio waits for more folios than it asked for, and a
+ * folio that did not ask waits for the default.
  */
 void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k)
 {
@@ -1556,7 +1572,7 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	struct staged_folios staged = {
 		.unflushed = LIST_HEAD_INIT(staged.unflushed),
 		.flushed = LIST_HEAD_INIT(staged.flushed),
-		.max_folios = DEFAULT_STAGED_FOLIOS,
+		.max_folios = staged_folios_default(),
 	};
 	unsigned int nr_reclaimed = 0, nr_demoted = 0;
 	unsigned int pgactivate = 0;
