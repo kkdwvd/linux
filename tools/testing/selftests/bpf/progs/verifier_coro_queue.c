@@ -199,8 +199,20 @@ int BPF_PROG(ok_desk_hosted, struct bpf_testmod_item *item)
 }
 CASE(case_ok_desk_hosted, START(ok_desk_hosted));
 
+/*
+ * A program that takes continuations out of a queue is bound to the programs whose
+ * continuations they are, as an executor is. prog_tests loads one program at a time, and no
+ * member with it, so the cases below are bound to this program, which stands for a member.
+ */
+SEC("syscall")
+int owner(void *ctx)
+{
+	return 0;
+}
+
 /* A syscall program takes a continuation off a shelf, and calls it or drops it. */
 SEC("syscall")
+__coro_prog(owner)
 int ok_takes_shelf(void *ctx)
 {
 	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(0);
@@ -218,6 +230,7 @@ int ok_takes_shelf(void *ctx)
 }
 
 SEC("syscall")
+__coro_prog(owner)
 int ok_takes_batch(void *ctx)
 {
 	struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(1);
@@ -239,6 +252,7 @@ int ok_takes_batch(void *ctx)
  * RCU. It calls the destroy function, which does not sleep, inside one.
  */
 SEC("syscall")
+__coro_prog(owner)
 int ok_takes_desk(void *ctx)
 {
 	struct bpf_testmod_item_at_desk *cont = bpf_testmod_item_desk_next(0);
@@ -262,6 +276,7 @@ int ok_takes_desk(void *ctx)
 
 /* The holder of a continuation calls the destroy function of a frame in an item as well. */
 SEC("syscall")
+__coro_prog(owner)
 int ok_destroys_shelf(void *ctx)
 {
 	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(0);
@@ -386,6 +401,57 @@ int BPF_PROG(shelf_wrong_type, struct bpf_testmod_item *item)
 	return 0;
 }
 CASE(case_shelf_wrong_type, START(shelf_wrong_type));
+
+/*
+ * A shelf hands a continuation to the program that suspended it and to a program that is
+ * bound to that one. This program is neither: it is bound to no program, and it puts nothing
+ * on the shelf. It would take nothing at any call, so it is not loaded.
+ */
+SEC("syscall")
+int takes_unbound(void *ctx)
+{
+	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(0);
+
+	if (cont)
+		bpf_testmod_item_shelf_drop(cont);
+	return 0;
+}
+
+/* The kthread of an executor is code of the program that creates it, and is bound like it. */
+static int serves_batch(__u64 arg)
+{
+	struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(arg);
+
+	if (cont)
+		bpf_testmod_item_batch_drop(cont);
+	return 0;
+}
+
+SEC("syscall")
+int kthread_takes_unbound(void *ctx)
+{
+	struct task_struct *task = bpf_kthread_create(serves_batch, 0, 0);
+
+	if (task)
+		bpf_task_release(task);
+	return 0;
+}
+
+/* A call that the program never gets to takes nothing, and asks for no program. */
+const volatile bool takes;
+
+SEC("syscall")
+int ok_unbound_never_takes(void *ctx)
+{
+	struct bpf_testmod_item_at_desk *cont;
+
+	if (!takes)
+		return 0;
+	cont = bpf_testmod_item_desk_next(0);
+	if (cont)
+		bpf_testmod_item_desk_drop(cont);
+	return 0;
+}
 
 /* A continuation that a program took out is called or dropped. */
 SEC("syscall")

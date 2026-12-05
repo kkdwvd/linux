@@ -317,9 +317,14 @@ int take_shelf(void *ctx)
 	return 0;
 }
 
-/* The same program, bound to nothing: the shelf has no frame that it may call. */
+/*
+ * The same program, bound to run_item(), which puts nothing on the shelf: the shelf has no
+ * frame that it may call. A program that is bound to no program at all is not loaded, see
+ * takes_unbound() in verifier_coro_queue.c.
+ */
 SEC("syscall")
-int take_shelf_unbound(void *ctx)
+__coro_prog(run_item)
+int take_shelf_stranger(void *ctx)
 {
 	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
 

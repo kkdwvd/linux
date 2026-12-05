@@ -165,7 +165,7 @@ static void test_syscall(struct computation_graph_sleeps *skel)
 
 	if (!ASSERT_OK(run_job(skel, 6), "run_job"))
 		return;
-	ASSERT_EQ(run(skel->progs.take_slow_job_unbound), 1, "take_slow_job_unbound");
+	ASSERT_EQ(run(skel->progs.take_slow_job_stranger), 1, "take_slow_job_stranger");
 	ASSERT_EQ(run(skel->progs.sync_jobs), 1, "pending");
 	ASSERT_EQ(run(skel->progs.take_slow_job), 0, "take_slow_job");
 	ASSERT_EQ(run(skel->progs.sync_jobs), 0, "pending");
