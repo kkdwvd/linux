@@ -1131,7 +1131,7 @@ static void reclaim_ext_request_free(struct reclaim_ext_request *req)
 /*
  * The keeper gives a request back: it waited in the queue "scan" for 100 ms, when the BPF
  * kthread that served its key ended or when the extension went away, or a worker dropped
- * its handle. It is handed back.
+ * its handle. It is handed back, and the destroy function of its frame ends it.
  *
  * The pages of the request are still to reclaim, and for a request of the kernel the task
  * that was over memory.high has gone on. So the kernel's own asynchronous path takes over:
@@ -1141,21 +1141,25 @@ static void reclaim_ext_request_free(struct reclaim_ext_request *req)
  * so the next requests of the kernel are declined and their tasks reclaim in line, until a
  * worker asks again. The request counts as expired in both cases.
  *
- * For a handle that a worker dropped, the destroy function of the frame runs here: this is
- * the work of the keeper, in a kernel thread and outside any program, and
- * bpf_reclaim_scan_drop() kept the program of the frame. The destroy function was verified
- * at "requested", in a task, as code that does not sleep. It ends the request with
- * bpf_reclaim_scan_done(), which frees it: a request that ends at "requested" is handed
- * back, so the end is the drop of the queue.
+ * The destroy function of the frame runs here, for every cause. So a request that a
+ * program suspended runs exactly one of its continuation and its destroy function, as a
+ * folio does. This is the work of the keeper, in a kernel thread and outside any program.
+ * The request is at "requested", where bpf_reclaim_scan_enqueue() suspended it: the edge
+ * has the same node at both ends. The destroy function was verified there, in a task, as
+ * code that does not sleep. It ends the request with bpf_reclaim_scan_done(), which frees
+ * it: the link is idle here, and a request that ends at "requested" is handed back, so the
+ * end is the drop of the queue. Nothing uses the request after the destroy function.
  *
- * A request that waited has no destroy function run. Its frame is in the request and holds
- * nothing else, so it ends with the request. The keeper holds the program of such a frame
- * while it waits and puts it before it calls this, so the code of the frame may be gone.
+ * The program of the frame is there. bpf_reclaim_scan_drop() kept it for a handle that a
+ * worker dropped. The keeper holds it for a request that waited until this has returned,
+ * see bpf_coro_queue_enqueue_hosted(). So bpf_coro_keep() finds a reference for such a
+ * request, and bpf_coro_destroy() gives up what either of the two took.
  */
 static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				     enum bpf_coro_queue_cause cause)
 {
 	struct reclaim_ext_request *req = container_of(link, struct reclaim_ext_request, link);
+	void *frame = (void *)req->frame + BPF_CORO_FRAME_HDR;
 
 	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK]);
 	if (cause == BPF_CORO_QUEUE_LEASE || cause == BPF_CORO_QUEUE_SERVER)
@@ -1163,12 +1167,10 @@ static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_
 #ifdef CONFIG_MEMCG
 	schedule_work(&req->scan.memcg->high_work);
 #endif
-	if (cause == BPF_CORO_QUEUE_DROP) {
-		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_DESTROYED]);
-		bpf_coro_destroy((void *)req->frame + BPF_CORO_FRAME_HDR);
-		return;
-	}
-	reclaim_ext_request_free(req);
+	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_DESTROYED]);
+	if (cause != BPF_CORO_QUEUE_DROP)
+		bpf_coro_keep(frame);
+	bpf_coro_destroy(frame);
 }
 
 /* The request of @link waits in the queue. It takes the pages of the next one. */
@@ -1760,9 +1762,11 @@ __bpf_kfunc void *bpf_coro_frame_alloc_scan(u64 size__k, struct bpf_reclaim_scan
  *
  * A request waits for 100 ms at most. Then the keeper takes it back, and the queue of @key
  * declines until a worker asks it for a continuation again. The kernel also takes back a
- * request that waits when the extension goes away. Such a request is handed back, and no
- * code of the program runs for it: BPF_RECLAIM_STAT_REQUESTS_EXPIRED counts the first kind.
- * The kernel queues its own work that reclaims for memory.high for the memcg.
+ * request that waits when the extension goes away. Such a request is handed back: the
+ * kernel runs the destroy function of the frame in a kernel thread, with the request at
+ * "requested", and the destroy function ends the request, as for a handle that a worker
+ * drops. BPF_RECLAIM_STAT_REQUESTS_EXPIRED counts the first kind. The kernel queues its
+ * own work that reclaims for memory.high for the memcg.
  *
  * Returns true if the frame waits. Returns false if the request became part of another, if
  * @frame__coro_offer is not the frame of @scan, if @key is out of range, if the workers of
@@ -1876,7 +1880,10 @@ __bpf_kfunc void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan)
 {
 	struct reclaim_ext_request *req = container_of(scan, struct reclaim_ext_request, scan);
 
-	/* Only an idle or a taken link gets here: the keeper runs no code for such a frame. */
+	/*
+	 * Only an idle or a taken link gets here. The destroy function of a request that the
+	 * keeper gives back runs where the link is idle again, see reclaim_ext_scan_dropped().
+	 */
 	if (WARN_ON_ONCE(!bpf_coro_queue_done(&req->link)))
 		return;
 	if (req->entry)

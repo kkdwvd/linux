@@ -174,17 +174,18 @@
  * So it waits for 100 ms at most. Then the keeper takes it back, and the queue of that key
  * takes no request until a worker serves it again. A request that a worker drops with
  * bpf_reclaim_scan_drop(), and one that waits when the extension goes away, come back as
- * well. All of these are handed back, which is the drop of the queue: the kernel frees the
- * request, and its own enforcement of memory.high holds for the memcg again. For a request
+ * well. All of these are handed back, which is the drop of the queue: the request ends,
+ * and the kernel's own enforcement of memory.high holds for the memcg again. For a request
  * of BPF_MEMCG_HIGH_ASYNC the task that charged has gone on, so the kernel's own
  * asynchronous path takes over: the work of the memcg that reclaims for memory.high where
  * a charge cannot. While the key is stalled, scan() cannot give a request to it, and a
  * request that scan() ends without a scan is handed back in the task, which reclaims in
- * line. For a request that a worker drops, the kernel runs the destroy function of
- * the frame first, in a kernel thread, with the request at "requested": the worker holds
- * the code of the frame, so it is there. The destroy function ends the request. For a
- * request that the keeper takes back while it waits, no code of the program runs: the frame
- * is in the request and holds nothing else, and the keeper has let go of its program.
+ * line. For every request that comes back, the kernel runs the destroy function of the
+ * frame, in a kernel thread, with the request at "requested", and the destroy function
+ * ends the request. So a request that a program suspended runs code of the program once
+ * more, as a folio does: its continuation, or its destroy function. The code of the frame
+ * is there: a worker that drops a handle holds the program, and the keeper holds the
+ * program of a frame that waits until the request is back.
  *
  * The path "reclaim_piece" is one piece of a folio that bpf_reclaim_write_cut() cut: a range
  * of its pages. The kernel enters bpf_reclaim_ops.piece() for each piece, inside the kfunc,
