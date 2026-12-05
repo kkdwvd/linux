@@ -12,8 +12,10 @@
 #include <ctype.h>
 #include <pthread.h>
 #include <sched.h>
+#include <linux/magic.h>
 #include <sys/mman.h>
 #include <sys/swap.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <test_progs.h>
 #include "cgroup_helpers.h"
@@ -289,12 +291,62 @@ static void fill(__u64 *w, size_t size)
 		w[i] = i >> 6;
 }
 
+/*
+ * The file that the next child maps in place of anonymous memory, or -1. The child only
+ * reads it.
+ */
+static int child_file = -1;
+
 static void touch(volatile char *p, size_t size)
 {
+	volatile char sink;
 	size_t i;
 
-	for (i = 0; i < size; i += page_size)
-		p[i] = p[i];
+	for (i = 0; i < size; i += page_size) {
+		if (child_file >= 0)
+			sink = p[i];
+		else
+			p[i] = p[i];
+	}
+	(void)sink;
+}
+
+/*
+ * A file of @size bytes on the filesystem of the working directory, with none of it in the
+ * page cache. A child that maps it reads every page from the disk, so the folios are charged
+ * to its cgroup and mapped. The mapping asks for no readahead, so the folios are small.
+ * Returns the descriptor of the file, which has no name any more, or -1: tmpfs has no file
+ * folios.
+ */
+static int file_setup(size_t size)
+{
+	char path[] = "./reclaim_ext.XXXXXX";
+	struct statfs fs;
+	__u64 *buf = NULL;
+	size_t off;
+	int fd;
+
+	fd = mkstemp(path);
+	if (fd < 0)
+		return -1;
+	unlink(path);
+	if (fstatfs(fd, &fs) || fs.f_type == TMPFS_MAGIC)
+		goto err;
+	buf = malloc(MB);
+	if (!buf)
+		goto err;
+	fill(buf, MB);
+	for (off = 0; off < size; off += MB)
+		if (write(fd, buf, MB) != MB)
+			goto err;
+	if (fsync(fd) || posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED))
+		goto err;
+	free(buf);
+	return fd;
+err:
+	free(buf);
+	close(fd);
+	return -1;
 }
 
 struct toucher_arg {
@@ -398,14 +450,21 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 	if (join_parent_cgroup(CG))
 		_exit(1);
 	pin(child_cpu);
-	p = mmap(NULL, size + THP_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
-		 -1, 0);
-	if (p == MAP_FAILED)
-		_exit(1);
-	p = (char *)(((unsigned long)p + THP_SIZE - 1) & ~(THP_SIZE - 1));
-	if (madvise(p, size, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE))
-		_exit(1);
-	fill((__u64 *)p, size);
+	if (child_file >= 0) {
+		p = mmap(NULL, size, PROT_READ, MAP_SHARED, child_file, 0);
+		if (p == MAP_FAILED || madvise(p, size, MADV_RANDOM))
+			_exit(1);
+		touch(p, size);
+	} else {
+		p = mmap(NULL, size + THP_SIZE, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED)
+			_exit(1);
+		p = (char *)(((unsigned long)p + THP_SIZE - 1) & ~(THP_SIZE - 1));
+		if (madvise(p, size, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE))
+			_exit(1);
+		fill((__u64 *)p, size);
+	}
 	if (write(ack, &c, 1) != 1)
 		_exit(1);
 	while (read(cmd, &c, 1) == 1) {
@@ -972,6 +1031,74 @@ static void test_gather_decline(void)
 	ASSERT_EQ(seen(), swapped(&d), "entries, swapped");
 }
 
+/*
+ * The staged batch of the folios that an extension is not asked about. A thread of the child
+ * runs on another CPU, so every unmap leaves a flush. The null extension gives every folio
+ * to the kernel where it gets it, and a file folio never comes to it. Each of them has a
+ * flush of its own by default. With @batch 64 they wait in batches, which the list of the
+ * scan bounds at 32, and the batch of a scan of file folios alone is the same.
+ */
+static void batch_of(struct bpf_map *map, bool file, bool batched, const char *name)
+{
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	__u64 flushes;
+	struct child c = { .pid = -1 };
+	int err;
+
+	counts_reset(MODE_NATIVE);
+	if (file) {
+		child_file = file_setup(CHILD_SIZE);
+		if (child_file < 0) {
+			test__skip();
+			return;
+		}
+	}
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(map);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	err = reclaim(file ? "64M swappiness=0" : "64M");
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	flushes = st->flushes_full + st->flushes_end + st->flushes_early;
+	ASSERT_GT(st->gathered, CHILD_SIZE / page_size / 2, name);
+	if (file)
+		ASSERT_EQ(st->entries, 0, name);
+	else
+		ASSERT_EQ(st->staged, st->entries, name);
+	ASSERT_EQ(st->frames + st->resumed, 0, name);
+	if (batched)
+		ASSERT_GE(st->gathered, flushes * 16, name);
+	else
+		ASSERT_EQ(st->gathered, flushes, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu waited, flushes %llu full %llu end %llu "
+			"early\n", name, st->entries, st->gathered, st->flushes_full,
+			st->flushes_end, st->flushes_early);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	if (file) {
+		close(child_file);
+		child_file = -1;
+	}
+}
+
+static void test_batch(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	batch_of(skel->maps.reclaim_null, false, false, "anonymous, no batch");
+	batch_of(skel->maps.reclaim_null_b64, false, true, "anonymous, batch 64");
+	batch_of(skel->maps.reclaim_null, true, false, "file, no batch");
+	batch_of(skel->maps.reclaim_null_b64, true, true, "file, batch 64");
+	batch_of(skel->maps.reclaim_ext_gather_b64, true, true, "file, batch 64, gather");
+}
+
 /* Mirrors struct scan_args of progs/reclaim_ext.c. */
 struct scan_args {
 	__u64 nr_pages;
@@ -1325,25 +1452,32 @@ out:
 	reclaim_ext_fail__destroy(fail);
 }
 
-/* Flags that do not exist. The map takes its values at the attachment, past the verifier. */
-static void refused_flags(void)
+/*
+ * Flags that do not exist, and a staged batch that is too large. The map takes its values at
+ * the attachment, past the verifier.
+ */
+static void refused_values(const char *name)
 {
 	struct reclaim_ext_fail *fail = reclaim_ext_fail__open();
+	struct bpf_map *map, *mine = NULL;
 	struct bpf_link *link;
-	struct bpf_map *map;
 
 	if (!ASSERT_OK_PTR(fail, "reclaim_ext_fail__open"))
 		return;
-	bpf_object__for_each_map(map, fail->obj)
-		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
-			bpf_map__set_autocreate(map, !strcmp(bpf_map__name(map), "case_flags"));
-	if (!ASSERT_OK(reclaim_ext_fail__load(fail), "case_flags load"))
+	bpf_object__for_each_map(map, fail->obj) {
+		if (bpf_map__type(map) != BPF_MAP_TYPE_STRUCT_OPS)
+			continue;
+		if (!strcmp(bpf_map__name(map), name))
+			mine = map;
+		bpf_map__set_autocreate(map, map == mine);
+	}
+	if (!ASSERT_OK_PTR(mine, name) || !ASSERT_OK(reclaim_ext_fail__load(fail), name))
 		goto out;
-	link = bpf_map__attach_struct_ops(fail->maps.case_flags);
-	if (!ASSERT_ERR_PTR(link, "case_flags"))
+	link = bpf_map__attach_struct_ops(mine);
+	if (!ASSERT_ERR_PTR(link, name))
 		bpf_link__destroy(link);
 	else
-		ASSERT_EQ(errno, EINVAL, "case_flags EINVAL");
+		ASSERT_EQ(errno, EINVAL, name);
 out:
 	reclaim_ext_fail__destroy(fail);
 }
@@ -1354,7 +1488,8 @@ static void test_refused(void)
 
 	for (i = 0; i < ARRAY_SIZE(cases); i++)
 		refused(cases[i].name, cases[i].msg);
-	refused_flags();
+	refused_values("case_flags");
+	refused_values("case_batch");
 }
 
 /*
@@ -1724,6 +1859,8 @@ void serial_test_reclaim_ext(void)
 		test_gather_k();
 	if (test__start_subtest("gather_decline"))
 		test_gather_decline();
+	if (test__start_subtest("batch"))
+		test_batch();
 	if (test__start_subtest("scan"))
 		test_scan();
 	if (test__start_subtest("write"))

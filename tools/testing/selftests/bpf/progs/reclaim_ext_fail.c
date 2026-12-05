@@ -367,6 +367,8 @@ void BPF_PROG(flags, struct folio *folio, __u32 why)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_flags, flags, .flags = 1U << 31);
+/* A staged batch above BPF_RECLAIM_GATHER_MAX. */
+CASE(case_batch, flags, .batch = 1025);
 
 /*
  * The path "reclaim_scan": programs that are no member of a struct_ops. A program makes a

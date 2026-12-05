@@ -286,6 +286,16 @@ struct bpf_reclaim_ops reclaim_ext_gather = {
 	.folio = (void *)folio_gather,
 };
 
+/*
+ * The same with staged batches of 64 by default, for the folios that folio() is not asked
+ * about. With gather_k 64 this is the batch of the kernel that always collects 64.
+ */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_gather_b64 = {
+	.folio = (void *)folio_gather,
+	.batch = 64,
+};
+
 /* The null extension: the kernel's own path for every folio. */
 SEC("struct_ops/folio")
 void BPF_PROG(folio_null, struct folio *folio, __u32 reason)
@@ -302,6 +312,13 @@ SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_null_indirect = {
 	.folio = (void *)folio_null,
 	.flags = BPF_RECLAIM_OPS_F_INDIRECT,
+};
+
+/* The null extension with staged batches of 64: the kernel's own path, and its batch. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_null_b64 = {
+	.folio = (void *)folio_null,
+	.batch = 64,
 };
 
 /* The word after the code ended the folio, see word_check(). */
