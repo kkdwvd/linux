@@ -31,6 +31,13 @@ waits, so the keep time is one second.
 The poll waits in one of two queues. The kernel resumes the queue ``softirq``,
 and programs resume the queue ``thread``.
 
+The graph states ``CAP_NET_ADMIN``: the extension gets the polls of every
+NAPI of its device, and a program that serves names a NAPI by its ID. The
+verifier refuses the load of an entry, and of a program that calls a kfunc of
+the path or is bound to one that does, for a loader without the capability in
+the initial user namespace. See "Capability" in
+Documentation/bpf/computation_graph.rst.
+
 1.1 The entry
 -------------
 
@@ -127,8 +134,7 @@ kfunc                            Kind      Nodes            Notes
   the queue ``thread`` of the NAPI out, and returns its continuation. Returns
   NULL if no poll waits there, or if the poll is not of a program that the
   caller is bound to. The caller calls the continuation or drops it, and does
-  not sleep before that. The loader needs ``CAP_NET_ADMIN``, as for
-  ``bpf_napi_poll()``.
+  not sleep before that.
 
 ``void bpf_napi_drop(struct bpf_napi_cont *cont)``
   Drops a continuation: softirq of this CPU polls natively. No code of the
@@ -370,6 +376,9 @@ Every node is in such a context.
 
 Packets that a driver hands to ``napi_gro_frags()`` do not pass the entry,
 nor do those of a GRO node that belongs to no NAPI.
+
+The graph states ``CAP_NET_ADMIN``, as that of the path ``napi`` does: the
+extension gets every packet of its device.
 
 2.1 The entry
 -------------

@@ -947,25 +947,16 @@ static const struct btf_kfunc_id_set napi_ext_kfunc_set = {
 
 /*
  * The kfuncs that serve the queue "thread", for syscall programs: the body of a BPF kthread
- * is code of the syscall program that created the thread. bpf_napi_dequeue() names a NAPI
- * by its ID, as bpf_napi_poll() does, so the loader needs what that kfunc asks for.
+ * is code of the syscall program that created the thread.
  */
 BTF_KFUNCS_START(napi_ext_thread_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_napi_dequeue, KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_napi_drop, KF_RELEASE)
 BTF_KFUNCS_END(napi_ext_thread_kfunc_ids)
 
-static int napi_ext_thread_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
-{
-	if (!btf_id_set8_contains(&napi_ext_thread_kfunc_ids, kfunc_id))
-		return 0;
-	return capable(CAP_NET_ADMIN) ? 0 : -EPERM;
-}
-
 static const struct btf_kfunc_id_set napi_ext_thread_kfunc_set = {
 	.owner = THIS_MODULE,
 	.set = &napi_ext_thread_kfunc_ids,
-	.filter = napi_ext_thread_kfunc_filter,
 };
 
 static const struct bpf_verifier_ops bpf_napi_verifier_ops = {
