@@ -2533,9 +2533,13 @@ static noinline bool nvme_xrp_taken(struct bpf_xrp_req *req, struct nvme_ns *ns)
  * of the bio runs on the block. Unless it ends the chain, the driver reads the block that it
  * names, or the block that its frame suspended into if it took the request. Returns true if
  * the read goes on.
+ *
+ * @path is a constant: a program of the path "xrp" may be loaded. Without one, no chain is
+ * one that a program started and no program takes the request, so the request is not looked
+ * at: the code is that of plain XRP.
  */
-static noinline bool nvme_xrp_resubmit_prog(struct nvme_queue *nvmeq, struct request *rq,
-					    __le16 status)
+static __always_inline bool __nvme_xrp_resubmit_prog(struct nvme_queue *nvmeq, struct request *rq,
+						     __le16 status, const bool path)
 {
 	struct nvme_ns *ns = rq->q->queuedata;
 	struct bio *bio = rq->bio;
@@ -2545,16 +2549,23 @@ static noinline bool nvme_xrp_resubmit_prog(struct nvme_queue *nvmeq, struct req
 	u64 addr;
 	u32 ret;
 
-	/* Only read_xrp() has a program, and it runs until it takes the request. */
-	if (le16_to_cpu(status) >> 1 || req->rq || req->state != XRP_REQ_NEW)
+	if (le16_to_cpu(status) >> 1)
+		return false;
+	/*
+	 * Only read_xrp() has a program, and it runs until it takes the request. The request
+	 * of a chain that a program started is never NEW here: bpf_xrp_submit() issues it as
+	 * one that WAITS, and from then on it is never NEW again.
+	 */
+	if (path && req->state != XRP_REQ_NEW)
 		return false;
 	ctx.data = page_address(bio_first_page_all(bio));
 	ctx.scratch = page_address(xrp->scratch_page);
-	ctx.req = req;
+	if (path)
+		ctx.req = req;
 	rcu_read_lock();
 	ret = bpf_prog_run(xrp->bpf_prog, &ctx);
 	rcu_read_unlock();
-	if (req->state != XRP_REQ_NEW) {
+	if (path && req->state != XRP_REQ_NEW) {
 		if (!nvme_xrp_taken(req, ns))
 			return false;
 		addr = req->next;
@@ -2569,21 +2580,45 @@ static noinline bool nvme_xrp_resubmit_prog(struct nvme_queue *nvmeq, struct req
 	return true;
 }
 
+/* The XRP program of a read while a program of the path "xrp" is loaded. */
+static noinline bool nvme_xrp_resubmit_prog(struct nvme_queue *nvmeq, struct request *rq,
+					    __le16 status)
+{
+	return __nvme_xrp_resubmit_prog(nvmeq, rq, status, true);
+}
+
+/* The XRP program of a read while none is: plain XRP. */
+static noinline bool nvme_xrp_resubmit_plain(struct nvme_queue *nvmeq, struct request *rq,
+					     __le16 status)
+{
+	return __nvme_xrp_resubmit_prog(nvmeq, rq, status, false);
+}
+
 /*
  * The completion of a read of an XRP chain. It resumes the coroutine frame that waits for
  * the read, or runs the XRP program of the bio on the block. Unless the chain is over, the
  * driver then reads the next block with the same command. Returns true if the read goes on.
  *
- * The two cases are functions of their own, and the completion has only the test between
- * them. So a completion makes one call in either case, and a case does not pay for the stack
- * of the other: the context of an XRP program is 264 bytes that are cleared for each run, and
+ * The cases are functions of their own, and the completion has only the tests between
+ * them. So a completion makes one call in each case, and a case does not pay for the stack
+ * of another: the context of an XRP program is 264 bytes that are cleared for each run, and
  * a frame needs none of it.
+ *
+ * Only a program that takes part in the path "xrp" starts a chain or takes the request of
+ * a read_xrp(), and each of them calls a kfunc of the graph to do so. The key of the path
+ * is on while such a program is loaded, see xrp_graph.h. A chain holds its program, and the
+ * bio of a read_xrp() holds its own, so the key is on for as long as a request has a frame
+ * or a state. While it is off, every read is one of plain XRP: the completion does not
+ * look at the request, and has the jump label in place of the tests.
  */
 static __always_inline bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *rq,
-					      __le16 status)
+					      struct bio *bio, __le16 status)
 {
-	struct bpf_xrp_req *req = container_of(rq->bio->bi_xrp, struct bpf_xrp_req, xrp);
+	struct bpf_xrp_req *req;
 
+	if (!bpf_compute_path_active(xrp))
+		return nvme_xrp_resubmit_plain(nvmeq, rq, status);
+	req = container_of(bio->bi_xrp, struct bpf_xrp_req, xrp);
 	if (req->frame)
 		return nvme_xrp_resubmit_frame(nvmeq, rq, status);
 	return nvme_xrp_resubmit_prog(nvmeq, rq, status);
@@ -2625,7 +2660,7 @@ static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 	/* Without CONFIG_BPF_SYSCALL no read has a program, and CONFIG_BPF may be off */
 	if (IS_ENABLED(CONFIG_BPF_SYSCALL) &&
 	    unlikely(req->bio && bio_flagged(req->bio, BIO_XRP)) &&
-	    nvme_xrp_resubmit(nvmeq, req, cqe->status))
+	    nvme_xrp_resubmit(nvmeq, req, req->bio, cqe->status))
 		return;
 	if (!nvme_try_complete_req(req, cqe->status, cqe->result) &&
 	    !blk_mq_add_to_batch(req, iob,
