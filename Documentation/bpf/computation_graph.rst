@@ -941,10 +941,11 @@ Letting go.
   kfunc that called ``bpf_coro_queue_done()``, a kfunc that suspended the
   invocation again or dropped its handle, and the work item that calls
   ``drop``. All of it runs in a read section of RCU. The verifier has a
-  program call a continuation or a destroy function in one,
-  ``bpf_coro_queue_drop()`` enters one, and the work item enters one before
-  the link turns idle. A drop kfunc that ends the object in line enters one
-  itself. The resume function of a queue with ``BPF_COMPUTE_Q_SLEEPS`` is
+  program call a continuation or a destroy function in one, and the work item
+  enters one before the link turns idle. ``bpf_coro_queue_drop()`` needs
+  none: it queues the work item under the lock of the instance, and uses
+  nothing behind the lock. A drop kfunc that ends the object in line enters
+  one itself. The resume function of a queue with ``BPF_COMPUTE_Q_SLEEPS`` is
   the exception: the program that calls it may sleep, and runs in a read
   section of RCU Tasks Trace. ``bpf_coro_queue_synchronize()`` waits for
   these sections, so no such code runs when it returns.
@@ -952,9 +953,9 @@ Letting go.
   continuation out of the instance since the last close. A subsystem that
   frees one object while its instance stays lets no invocation of the object
   start any more, waits until ``bpf_coro_link_idle()`` is true, and calls it
-  then. For a queue that sleeps the wait is for every program that may
-  sleep, so no program waits that way, and no code that holds a lock that
-  such a program needs.
+  then. For a queue that sleeps the wait is for every program that may sleep,
+  so no program waits that way, and no code that holds a lock that such a
+  program needs.
 
 The server.
   An instance remembers the BPF kthread whose body asked it for a
