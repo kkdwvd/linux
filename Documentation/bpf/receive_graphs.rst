@@ -319,6 +319,12 @@ no poll at all: a poll waits in the queue, see 1.5.
   a thread that does not poll it. It also does when the thread that served
   the queue ends with a poll waiting there.
 
+The path has a static key, see "Static key" in
+Documentation/bpf/computation_graph.rst. A result and a poll in the queue
+``thread`` are the work of a program of the path. So while none is loaded,
+``bpf_napi_poll()`` looks for no result and asks no queue, and a thread that
+polls its NAPI natively pays nothing for the path.
+
 1.7 Example
 -----------
 

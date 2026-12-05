@@ -2,6 +2,7 @@
 #ifndef _NET_CORE_DEV_H
 #define _NET_CORE_DEV_H
 
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/cleanup.h>
 #include <linux/types.h>
@@ -509,6 +510,19 @@ static inline bool napi_ext_attached(void)
 	return static_branch_unlikely(&napi_ext_key);
 }
 
+DECLARE_BPF_COMPUTE_KEY(napi);
+
+/*
+ * Is a program of the path "napi" loaded? The key of the graph says so, see
+ * DEFINE_BPF_COMPUTE_KEY(). Only such a program suspends a poll into the queue "thread" of a
+ * NAPI, and only the thread that runs one gets the result of a turn. So a thread that polls
+ * its NAPI while no such program is loaded looks for neither.
+ */
+static inline bool napi_ext_loaded(void)
+{
+	return bpf_compute_path_active(napi);
+}
+
 /*
  * Does the extension that is attached get the polls that the kernel owes @napi? Not while
  * the NAPI is in the kernel's threaded mode, which its administrator chose for it.
@@ -534,8 +548,11 @@ static inline bool napi_ext_has_poll(const struct napi_struct *napi)
  */
 static inline bool napi_ext_waits(const struct napi_struct *napi)
 {
-	const struct napi_bpf_thread *t = READ_ONCE(napi->bpf_thread);
+	const struct napi_bpf_thread *t;
 
+	if (!napi_ext_loaded())
+		return false;
+	t = READ_ONCE(napi->bpf_thread);
 	return t && bpf_coro_instance_pending(&t->inst);
 }
 #else
@@ -545,6 +562,11 @@ static inline int napi_ext_enter(struct napi_struct *napi, u32 reason)
 }
 
 static inline bool napi_ext_attached(void)
+{
+	return false;
+}
+
+static inline bool napi_ext_loaded(void)
 {
 	return false;
 }
