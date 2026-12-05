@@ -881,3 +881,58 @@ SEC(".struct_ops.link")
 struct bpf_memcg_ops memcg_policy = {
 	.high_policy = (void *)high_policy,
 };
+
+/*
+ * A frame that no folio hosts: it is memory of the program. The staged batch has no place
+ * for it, so the queue "gather" drops the folio. When folio() has returned, the kernel runs
+ * plain_destroy(), which frees the frame, and the kernel's path takes the folio.
+ */
+extern void *bpf_coro_frame_alloc(__u64 size, void *ctx) __ksym;
+extern void bpf_coro_frame_free(void *frame) __ksym;
+
+__u64 plain_took, plain_resumed, plain_destroyed, plain_no_frame;
+
+static __noinline __used void plain_resume(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&plain_resumed, 1);
+	bpf_reclaim_finish((struct folio *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+static __noinline __used void plain_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&plain_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(folio_gather_plain, struct folio *folio, __u32 reason)
+{
+	__u64 *f;
+
+	if (!counted(folio, reason)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f = bpf_coro_frame_alloc(24, NULL);
+	if (!f) {
+		__sync_fetch_and_add(&plain_no_frame, 1);
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)plain_resume;
+	f[1] = (__u64)plain_destroy;
+	f[2] = (__u64)folio;
+	__sync_fetch_and_add(&plain_took, 1);
+	bpf_reclaim_gather(f, 64);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_gather_plain = {
+	.folio = (void *)folio_gather_plain,
+};

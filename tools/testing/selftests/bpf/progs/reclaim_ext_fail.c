@@ -338,6 +338,73 @@ void BPF_PROG(ok_gather_taken, struct folio *folio, __u32 why)
 }
 CASE(case_ok_gather_taken, ok_gather_taken);
 
+/* The kernel runs the destroy function of a folio that it takes back, so the frame has one. */
+SEC("struct_ops/folio")
+void BPF_PROG(gather_no_destroy, struct folio *folio, __u32 why)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)resume_finish;
+	f[2] = (__u64)folio;
+	bpf_reclaim_gather(f, 64);
+}
+CASE(case_gather_no_destroy, gather_no_destroy);
+
+/* The destroy function ends the folio, like the continuation. */
+static __noinline __used void destroy_leak(void *frame)
+{
+	__u64 *f = frame;
+
+	sum += bpf_reclaim_nr_pages((struct folio *)f[2]);
+}
+
+SEC("struct_ops/folio")
+void BPF_PROG(gather_destroy_leak, struct folio *folio, __u32 why)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)resume_finish;
+	f[1] = (__u64)destroy_leak;
+	f[2] = (__u64)folio;
+	bpf_reclaim_gather(f, 64);
+}
+CASE(case_gather_destroy_leak, gather_destroy_leak);
+
+/* The destroy function does not sleep, so it does not write. */
+static __noinline __used void destroy_writes(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	bpf_reclaim_flush(folio);
+	sum += bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(gather_destroy_writes, struct folio *folio, __u32 why)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)resume_finish;
+	f[1] = (__u64)destroy_writes;
+	f[2] = (__u64)folio;
+	bpf_reclaim_gather(f, 64);
+}
+CASE(case_gather_destroy_writes, gather_destroy_writes);
+
 /* The continuation is at "ready", where there is nothing to flush. */
 static __noinline __used void resume_flush(void *frame)
 {
@@ -460,6 +527,33 @@ void BPF_PROG(exec_cont_leak, struct folio *folio, __u32 why)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_exec_cont_leak, exec_cont_leak);
+
+/* The destroy function of a frame that waits in "exec" does not sleep, so it does not write. */
+static __noinline __used void destroy_ready_writes(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	sum += bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/folio")
+void BPF_PROG(exec_destroy_writes, struct folio *folio, __u32 why)
+{
+	__u64 *f = bpf_coro_frame_alloc_folio(24, folio);
+
+	bpf_reclaim_flush(folio);
+	if (f) {
+		f[0] = (__u64)resume_write;
+		f[1] = (__u64)destroy_ready_writes;
+		f[2] = (__u64)folio;
+		if (bpf_reclaim_enqueue(f, 0))
+			return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_exec_destroy_writes, exec_destroy_writes);
 
 /* The scanning task does not serve the queue. */
 SEC("struct_ops.s/folio")
@@ -820,6 +914,31 @@ void BPF_PROG(scan_cont_leak, struct bpf_reclaim_scan *scan)
 	bpf_reclaim_scan_done(scan);
 }
 SCAN_CASE(case_scan_cont_leak, scan_cont_leak);
+
+/* The destroy function of a request does not sleep, so it runs no scan. */
+static __noinline __used void scan_destroy_runs(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	bpf_reclaim_scan_run(scan);
+	bpf_reclaim_scan_done(scan);
+}
+
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_destroy_scans, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f = bpf_coro_frame_alloc_scan(24, scan);
+
+	if (f) {
+		f[0] = (__u64)scan_resume;
+		f[1] = (__u64)scan_destroy_runs;
+		f[2] = (__u64)scan;
+		if (bpf_reclaim_scan_enqueue(f, scan, 0))
+			return;
+	}
+	bpf_reclaim_scan_done(scan);
+}
+SCAN_CASE(case_scan_destroy_scans, scan_destroy_scans);
 
 /* The code of a folio ends its folio, not a request. */
 SEC("struct_ops/folio")

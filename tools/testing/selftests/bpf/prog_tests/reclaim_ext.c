@@ -1218,6 +1218,87 @@ static void test_scan(void)
 }
 
 /*
+ * One thread of the child writes its memory back while the other pages it out. A fault finds
+ * a folio that waits in the staged batch: it maps the folio again after the flush, or holds
+ * its lock when the kernel comes for it. The kernel takes such a folio back. It runs the
+ * destroy function of its frame and no continuation, and the count of the program says so.
+ * The batches are long, so that folios wait for long enough.
+ */
+#define LOST_SECS	20
+
+static void test_gather_lost(void)
+{
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	__u64 lost = 0;
+	struct child c;
+	int i;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	counts_reset(MODE_GATHER);
+	skel->bss->gather_k = 1024;
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_gather);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	child_do(&c, CHILD_STRESS);
+	for (i = 0; i < LOST_SECS * 10 && !lost; i++) {
+		usleep(100 * 1000);
+		st = ext_stats();
+		lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+	}
+	/* The scans are those of the child, so every folio has ended when it is gone. */
+	child_stop(&c);
+	st = ext_stats();
+	lost = st->relock_failed + st->relock_mapped + st->relock_kept;
+	ASSERT_GT(lost, 0, "the kernel took folios back");
+	ASSERT_EQ(skel->bss->gather_destroyed, lost, "the destroy function ran for each");
+	ASSERT_EQ(st->destroyed, lost, "counted");
+	ASSERT_EQ(st->resumed, skel->bss->gather_resumed, "resumed");
+	ASSERT_EQ(st->resumed + lost, skel->bss->gather_took, "resumed or destroyed, once");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "gather_lost: %d ms, %llu took, %llu resumed, lost %llu lock "
+			"%llu mapped %llu kept\n", (i + 1) * 100, skel->bss->gather_took,
+			st->resumed, st->relock_failed, st->relock_mapped, st->relock_kept);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * A frame that no folio hosts cannot wait in the staged batch. The queue "gather" drops the
+ * folio of such a frame: the kernel runs the destroy function when folio() has returned, and
+ * its own path writes the folio. No continuation runs.
+ */
+static void test_gather_plain(void)
+{
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	__u64 entries;
+	int err;
+
+	skel->bss->plain_took = skel->bss->plain_resumed = 0;
+	skel->bss->plain_destroyed = skel->bss->plain_no_frame = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_gather_plain, MODE_GATHER, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	entries = skel->bss->entries;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, "entries");
+	ASSERT_EQ(skel->bss->plain_no_frame, 0, "a frame for each");
+	ASSERT_EQ(skel->bss->plain_took, entries, "every folio");
+	ASSERT_EQ(st->gather_declined, entries, "the queue has no room for the frame");
+	ASSERT_EQ(skel->bss->plain_destroyed, entries, "the destroy function ran for each");
+	ASSERT_EQ(st->destroyed, entries, "counted");
+	ASSERT_EQ(skel->bss->plain_resumed, 0, "no continuation");
+	ASSERT_EQ(st->resumed, 0, "none resumed");
+	ASSERT_EQ(seen(), swapped(&d), "entries, swapped");
+}
+
+/*
  * Executors: threads of the test that run exec_run() in a loop, each on a CPU of its own
  * next to the CPU of the test. A round takes what the queue has, and the thread rests for a
  * moment when it had nothing.
@@ -2056,6 +2137,11 @@ static const struct {
 	  "kfunc bpf_reclaim_gather cannot suspend the invocation at node ready of path reclaim_folio" },
 	{ "case_gather_then_end", "R1 type=scalar expected=" },
 	{ "case_ok_gather_taken" },
+	{ "case_gather_no_destroy",
+	  "the coro_frame needs a destroy function in its second slot, so that queue gather can take the invocation back" },
+	{ "case_gather_destroy_leak", "Unreleased reference" },
+	{ "case_gather_destroy_writes",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write" },
 	{ "case_cont_flushes",
 	  "kfunc bpf_reclaim_flush cannot be called while the invocation is at node ready of path reclaim_folio" },
 	{ "case_cont_leak", "Unreleased reference" },
@@ -2066,6 +2152,8 @@ static const struct {
 	{ "case_enqueue_again",
 	  "kfunc bpf_reclaim_enqueue needs a context with self, but this code runs in a context with task" },
 	{ "case_exec_cont_leak", "Unreleased reference" },
+	{ "case_exec_destroy_writes",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write" },
 	{ "case_dequeue_in_folio", "calling kernel function bpf_reclaim_dequeue is not allowed" },
 	{ "ok_scan" },
 	{ "scan_leak", "Unreleased reference" },
@@ -2094,6 +2182,8 @@ static const struct {
 	  "calling kernel function bpf_reclaim_scan_dequeue is not allowed" },
 	{ "case_scan_request_in_scan", "calling kernel function bpf_reclaim_request is not allowed" },
 	{ "case_scan_cont_leak", "Unreleased reference" },
+	{ "case_scan_destroy_scans",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_scan_run" },
 	{ "case_folio_scan_done",
 	  "bpf_reclaim_scan_done R1 expected pointer to STRUCT bpf_reclaim_scan but R1 has a pointer to STRUCT folio" },
 	{ "ok_worker" },
@@ -2737,6 +2827,10 @@ void serial_test_reclaim_ext(void)
 		test_cost();
 	if (test__start_subtest("batch_cost"))
 		test_batch_cost();
+	if (test__start_subtest("gather_lost"))
+		test_gather_lost();
+	if (test__start_subtest("gather_plain"))
+		test_gather_plain();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
