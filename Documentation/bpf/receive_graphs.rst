@@ -379,6 +379,7 @@ nor do those of a GRO node that belongs to no NAPI.
         struct bpf_rx_ops {
                 void (*arrive)(struct sk_buff *skb);
                 u64 (*merge)(u64 into, u64 from);
+                void (*complete)(struct sk_buff *skb);
                 u32 ifindex;
                 u32 flags;
         };
@@ -386,6 +387,26 @@ nor do those of a GRO node that belongs to no NAPI.
 The kernel calls ``arrive()`` with the packet at the node ``arrived``, in the
 poll of its NAPI. ``merge()`` is optional and is no entry: it gets two words
 of state and no invocation, so it calls no kfunc of the path.
+
+``complete()`` is the entry for an extension that has nothing to do before
+GRO. The path has two entries, and an extension has one of them: the attach
+fails with ``-EINVAL`` for both and for neither. With ``complete()`` GRO is
+the kernel's: the kernel hands each packet to GRO with no call of the
+extension, and calls ``complete()`` with the packet at the node ``complete``.
+That is at once for a packet that GRO has no use for, and at the flush for a
+packet that GRO held. A segment that GRO merges into a held packet is over as
+a unit there, as it is on the kernel's own path, and starts no invocation: it
+costs no call and no frame. This is the cheap way for a packet that only
+passes through GRO. An extension that enters at ``arrived`` pays the frame for
+each packet instead, because it cannot know before GRO whether the packet is
+merged or held.
+
+``complete()`` has the packet with no frame. It ends the invocation with
+``bpf_rx_deliver()`` or ``bpf_rx_native()``. Or it takes the frame with
+``bpf_coro_frame_alloc_skb()`` and steers the packet with
+``bpf_rx_backlog()``. ``merge()`` combines the state that frames carry through
+GRO, so it goes with ``arrive()`` only: the attach fails with ``-EINVAL`` for
+``merge()`` beside ``complete()``.
 
 2.2 Nodes
 ---------
@@ -397,9 +418,10 @@ Node         Where the packet is            What a program may do
              ``napi_gro_receive()``. GRO    ``bpf_rx_gro()``, and what every
              has not seen it. This is the   node allows
              start node.
-``complete`` Behind GRO. A flushed packet   what every node allows
-             stands for all that were
-             merged into it.
+``complete`` Behind GRO. A flushed packet   ``bpf_coro_frame_alloc_skb()``
+             stands for all that were       in ``complete()``, and what every
+             merged into it. The start node node allows
+             of ``complete()``.
 ``steered``  It came off the backlog of the what every node allows
              CPU that it was steered to.
 ============ ============================== =================================
@@ -413,8 +435,9 @@ Every node allows ``bpf_rx_backlog()``, ``bpf_rx_deliver()``,
 =============================== ========= ================= ==================
 kfunc                           Kind      Nodes             Notes
 =============================== ========= ================= ==================
-``bpf_coro_frame_alloc_skb()``  operation ``arrived``,      the frame, in the
-                                          stays             head of the packet
+``bpf_coro_frame_alloc_skb()``  operation ``arrived`` or    the frame, in the
+                                          ``complete``,     head of the packet;
+                                          stays             once for a packet
 ``bpf_rx_gro()``                suspend   ``arrived`` to    into the queue
                                           ``complete``      ``gro``
 ``bpf_rx_backlog()``            suspend   every node to     into the queue
