@@ -27,8 +27,8 @@
  *	  which is the staged batch. The folio waits locked for stage (b), the one flush
  *	  of the batch, and the kernel resumes the frame in stage (c) at "ready". The
  *	  kfunc says how many folios the batch may have: it sets the size of a batch that
- *	  the folio opens, and can only lower the size of one that it joins. It declines
- *	  if the folio has no flush to wait for.
+ *	  the folio opens, and can only lower the size of one that it joins. A folio that
+ *	  has no flush to wait for waits with the batch like the others.
  *	- bpf_reclaim_finish() gives the folio to the kernel's own path. It joins the
  *	  staged batch, and stage (c) writes and frees it after the flush of the batch.
  *	- bpf_reclaim_keep() puts the folio back on the LRU. The kernel flushes first.

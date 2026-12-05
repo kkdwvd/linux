@@ -371,13 +371,16 @@ static enum reclaim_ext_verdict reclaim_ext_decide(struct reclaim_ext_state *st,
 	if (WARN_ON_ONCE(st->end == RECLAIM_EXT_END_NONE))
 		finish = true;
 	if (st->end == RECLAIM_EXT_END_GATHER) {
-		/* The folio joins the staged batch, and its slot the queue of the call. */
+		/*
+		 * The folio joins the staged batch, and its slot the queue of the call. It
+		 * waits locked whether it has a flush to wait for or not, so nothing asks.
+		 */
 		slot = container_of(st, struct reclaim_ext_slot, st);
 		slot->next = NULL;
 		*call->gathered_tail = slot;
 		call->gathered_tail = &slot->next;
-		reclaim_ext_staged_size(call, st->k);
-		return RECLAIM_EXT_STAGE;
+		reclaim_ext_staged_add(call, st->folio, st->k);
+		return RECLAIM_EXT_QUEUED;
 	}
 	if (st->node != F_WRITTEN) {
 		if (finish) {
@@ -882,26 +885,27 @@ __bpf_kfunc void *bpf_coro_frame_alloc_folio(u64 size__k, struct folio *folio__c
  * folio again and resumes the frame in the scanning task, at "ready". The continuation may
  * sleep.
  *
+ * A folio that has no flush to wait for waits in the batch like the others: locked, until
+ * the batch is flushed. The kfunc does not ask whether it has one.
+ *
  * A folio that the kernel cannot lock again, or that a fault has mapped again, is not
  * resumed. The kernel forgets the frame and puts the folio back on the LRU, as it does for
  * every staged folio. The BPF_RECLAIM_STAT_RELOCK_ counters count these.
  *
- * Returns true if the frame waits. Returns false if the folio has no flush to wait for,
- * or if no folio hosts the frame. The folio is at "unmapped" as before then, and the code
- * goes on with it.
+ * Returns true if the frame waits. Returns false if no folio hosts the frame, which
+ * BPF_RECLAIM_STAT_GATHER_DECLINED counts. The folio is at "unmapped" as before then, and
+ * the code goes on with it.
  */
 __bpf_kfunc bool bpf_reclaim_gather(void *frame__coro_offer, u32 k)
 {
 	struct reclaim_ext_slot *slot = reclaim_ext_frame_slot(frame__coro_offer);
 	struct reclaim_ext_state *st;
 
-	if (!slot)
-		return false;
-	st = &slot->st;
-	if (!st->unmapped || !try_to_unmap_flush_pending()) {
+	if (unlikely(!slot)) {
 		reclaim_ext_count(BPF_RECLAIM_STAT_GATHER_DECLINED, 1);
 		return false;
 	}
+	st = &slot->st;
 	st->k = clamp(k, 1U, BPF_RECLAIM_GATHER_MAX);
 	st->end = RECLAIM_EXT_END_GATHER;
 	return true;

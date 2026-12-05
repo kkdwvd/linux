@@ -1548,12 +1548,19 @@ void reclaim_ext_staged_flush(struct reclaim_ext_call *call,
 }
 
 /*
- * A folio of @call that joins the staged batch asks for a batch of @k folios.
- * It sets the size of a batch that it opens, and can only lower the size of
- * one that it joins: no folio waits for more folios than it asked for, and a
- * folio that did not ask waits for the default.
+ * A folio of @call joins the staged batch with a frame of the extension, and
+ * asks for a batch of @k folios. It sets the size of a batch that it opens,
+ * and can only lower the size of one that it joins: no folio waits for more
+ * folios than it asked for, and a folio that did not ask waits for the
+ * default.
+ *
+ * The folio waits locked for the flush of the batch, also if it has no flush
+ * of its own to wait for. So the folios that wait with a frame leave the
+ * batch in the order in which they came, which is the order of their frames,
+ * see reclaim_ext_gathered().
  */
-void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k)
+void reclaim_ext_staged_add(struct reclaim_ext_call *call, struct folio *folio,
+			    unsigned int k)
 {
 	struct staged_folios *staged = call->staged;
 
@@ -1561,6 +1568,9 @@ void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k)
 		staged->max_folios = k;
 	else
 		staged->max_folios = min(staged->max_folios, k);
+	list_add_tail(&folio->lru, &staged->unflushed);
+	staged->nr_unflushed++;
+	staged->nr_folios++;
 }
 
 /*

@@ -123,7 +123,7 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_FLUSHES_KEEP,	/* bpf_reclaim_keep() at "unmapped", before stage (b) */
 	BPF_RECLAIM_STAT_FRAMES,	/* frames that bpf_coro_frame_alloc_folio() gave */
 	BPF_RECLAIM_STAT_NO_SLOT,	/* and those that it did not have a slot for */
-	/* bpf_reclaim_gather() calls that declined: the folio had no flush to wait for. */
+	/* bpf_reclaim_gather() calls that declined: no folio hosts the frame. */
 	BPF_RECLAIM_STAT_GATHER_DECLINED,
 	/* Continuations that the kernel resumed at "ready", after the flush of their batch. */
 	BPF_RECLAIM_STAT_RESUMED,
@@ -332,7 +332,7 @@ void reclaim_ext_lost(struct reclaim_ext_call *call, enum reclaim_ext_lost why);
 struct folio *reclaim_ext_join(struct reclaim_ext_call *call, enum reclaim_ext_verdict *verdict);
 /* In mm/vmscan.c, which has the staged batch. */
 void reclaim_ext_staged_flush(struct reclaim_ext_call *call, enum reclaim_ext_flush why);
-void reclaim_ext_staged_size(struct reclaim_ext_call *call, unsigned int k);
+void reclaim_ext_staged_add(struct reclaim_ext_call *call, struct folio *folio, unsigned int k);
 void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
 bool reclaim_ext_request(struct mem_cgroup *memcg, unsigned long nr_pages);
 
