@@ -264,7 +264,7 @@ static DEFINE_STATIC_KEY_FALSE(nvme_tcp_ext_key);
  * nvme_tcp_bpf_stop_queue().
  */
 static DEFINE_STATIC_KEY_FALSE(nvme_tcp_bpf_key);
-static bool nvme_tcp_ext_arrive(struct nvme_tcp_request *req, bool last);
+static void nvme_tcp_ext_arrive(struct request *rq, bool last);
 static void nvme_tcp_bpf_stop_queue(struct nvme_tcp_queue *queue);
 static void nvme_tcp_ext_start_queue(struct nvme_tcp_queue *queue);
 static void nvme_tcp_ext_bound(u32 ctrl, u32 qid);
@@ -3288,8 +3288,10 @@ static blk_status_t nvme_tcp_queue_rq(struct blk_mq_hw_ctx *hctx,
 	nvme_start_request(rq);
 
 #ifdef NVME_TCP_BPF
-	if (static_branch_unlikely(&nvme_tcp_ext_key) && nvme_tcp_ext_arrive(req, bd->last))
+	if (static_branch_unlikely(&nvme_tcp_ext_key)) {
+		nvme_tcp_ext_arrive(rq, bd->last);
 		return BLK_STS_OK;
+	}
 #endif
 	nvme_tcp_queue_request(req, bd->last);
 
@@ -4142,18 +4144,22 @@ static unsigned int nvme_tcp_ext_no_arrive(const void *ctx, const struct bpf_ins
 DEFINE_STATIC_CALL(nvme_tcp_ext_arrive_call, nvme_tcp_ext_no_arrive);
 
 /*
- * Enter arrive() of the attached extension with @req, if it is a request of an I/O queue of
- * the controller of the extension. @last is what blk-mq says about the request.
+ * The end of nvme_tcp_queue_rq() while an extension is attached. Enter arrive() of the
+ * extension with @rq, if it is a request of an I/O queue of the controller of the extension.
+ * @last is what blk-mq says about the request. Queue the request as nvme_tcp_queue_rq() does,
+ * unless the program holds it.
  *
- * Returns true if the program holds the request. The caller queues it otherwise.
+ * nvme_tcp_queue_rq() ends here and takes nothing back: its code for a request with no
+ * extension keeps no value for this call and reads no result of it. That code is the code
+ * of a driver without the hook, with the jump label in it.
  *
  * A held request can be resumed, sent and completed on another CPU before the program
  * returns, so nothing of the request says what the program did. bpf_nvme_tcp_hold() writes
  * it through @arrive of the request instead, which points here while arrive() has the request.
  */
-static noinline bool nvme_tcp_ext_arrive(struct nvme_tcp_request *req, bool last)
+static noinline void nvme_tcp_ext_arrive(struct request *rq, bool last)
 {
-	struct request *rq = blk_mq_rq_from_pdu(req);
+	struct nvme_tcp_request *req = blk_mq_rq_to_pdu(rq);
 	struct nvme_tcp_queue *queue = req->queue;
 	/* The context of a struct_ops program is the arguments of its member. */
 	u64 ctx[1] = { (unsigned long)rq };
@@ -4173,10 +4179,13 @@ static noinline bool nvme_tcp_ext_arrive(struct nvme_tcp_request *req, bool last
 		}
 	}
 	local_bh_enable();
+	if (!held) {
+		nvme_tcp_queue_request(req, last);
+		return;
+	}
 	/* The requests of the batch in front of a held one wait for the kick of the last one. */
-	if (held && last && nvme_tcp_queue_has_pending(queue))
+	if (last && nvme_tcp_queue_has_pending(queue))
 		nvme_tcp_kick(queue);
-	return held;
 }
 
 /*
