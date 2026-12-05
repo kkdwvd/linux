@@ -161,7 +161,8 @@ struct bpf_coro_queue {
  * @work: gives the links on @back back to the subsystem
  * @closer: the task that waits in bpf_coro_instance_close()
  *
- * The fields are private to the keeper. Read @nr with bpf_coro_instance_pending().
+ * The fields are private to the keeper. Read @nr with bpf_coro_instance_pending() and
+ * @stalled with bpf_coro_instance_stalled().
  */
 struct bpf_coro_instance {
 	struct bpf_coro_queue *queue;
@@ -200,6 +201,7 @@ struct bpf_coro_link *bpf_coro_queue_taken(struct bpf_coro_queue *q, void *frame
 bool bpf_coro_queue_take_back(struct bpf_coro_instance *inst, struct bpf_coro_link *link);
 bool bpf_coro_queue_fold(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 			 void (*fold)(struct bpf_coro_link *link, void *arg), void *arg);
+u64 bpf_coro_instance_age(struct bpf_coro_instance *inst);
 
 /*
  * A host of coroutine frames for the selftests of the keeper. A module cannot register a
@@ -225,6 +227,27 @@ struct bpf_coro_test_host {
 static inline u32 bpf_coro_instance_pending(const struct bpf_coro_instance *inst)
 {
 	return READ_ONCE(inst->nr);
+}
+
+/**
+ * bpf_coro_instance_stalled - does an instance refuse invocations until a program asks it?
+ * @inst: the instance
+ *
+ * For a subsystem that tells its programs why an instance has nothing: it is empty, or the
+ * keeper took back what waited there and takes nothing now.
+ *
+ * Returns true from the moment a lease ran out in @inst, or the thread that served it ended,
+ * until a program asks the instance for a continuation again or the subsystem opens it. A
+ * closed instance refuses too, and that is not a stall.
+ *
+ * Any context. The answer is a snapshot, read without the lock. A reader that races with the
+ * end of a lease or of a server may see false a moment longer, and one that races with a
+ * dequeue may see true a moment longer. An invocation that is suspended then is held to the
+ * state under the lock, whatever the reader saw.
+ */
+static inline bool bpf_coro_instance_stalled(const struct bpf_coro_instance *inst)
+{
+	return READ_ONCE(inst->stalled);
 }
 
 /**
