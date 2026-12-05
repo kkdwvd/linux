@@ -26,7 +26,8 @@
 
 /*
  * The label of a socket: two numbers that a sockops program sets and the extension reads,
- * see bpf_sock_copy_sock_bind(). The kernel cuts @nr pieces besides the piece of the sender.
+ * see bpf_sock_copy_sock_bind(). Without bpf_sock_copy_ops.run() the kernel cuts @nr pieces
+ * besides the piece of the sender.
  */
 #define SOCK_COPY_CONF(first, nr)	((((first) + 1) << 8) | (nr))
 #define SOCK_COPY_FIRST(conf)		(((conf) >> 8) - 1)
@@ -61,7 +62,11 @@ struct sock_copy_piece {
 	bool handed;
 };
 
-/* The copy of one send. A program reads @first and @nr, the label of the socket. */
+/*
+ * The copy of one send: the invocation of the path "sock_copy". A program reads @first and
+ * @nr, the label of the socket, and @planned and @done: a run copies the bytes of the batch
+ * from @done to @planned.
+ */
 struct sock_copy {
 	struct iov_iter *from;		/* the caller's iterator, which is behind what is planned */
 	struct iov_iter rest;		/* ahead of @from by what is pinned and not planned */
@@ -83,16 +88,21 @@ struct sock_copy {
 };
 
 /**
- * struct bpf_sock_copy_ops - an extension that places the pieces of split copies
+ * struct bpf_sock_copy_ops - an extension that splits the copies of sends
+ * @run: The kernel calls it with a run of a send's copy, at the node "planned" of the path
+ *	"sock_copy". The program chooses the fan-out with bpf_sock_copy_cut() and ends the
+ *	run with bpf_sock_copy_finish(). Optional: without it the kernel cuts as many pieces
+ *	as the label of the socket says.
  * @piece: The kernel calls it with each piece of a run but the piece of the sender, at the
  *	node "cut" of the path "sock_copy_piece". The program offers the piece to a queue
  *	with bpf_sock_copy_enqueue(), or leaves it to the sender with
  *	bpf_sock_copy_piece_run().
  *
- * The member runs in the sender, in its system call, with the socket locked. It does not
- * sleep. net/core/sock_copy_graph.h has the graph of the path.
+ * Both members run in the sender, in its system call, with the socket locked. They do not
+ * sleep. net/core/sock_copy_graph.h has the graphs of the two paths.
  */
 struct bpf_sock_copy_ops {
+	void (*run)(struct sock_copy *copy);
 	void (*piece)(struct sock_copy_piece *piece);
 };
 

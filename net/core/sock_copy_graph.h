@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The computation graph of the split copy of a socket's send: one piece of a run of the
- * copy. net/core/sock_copy.c has the code.
+ * The computation graphs of the split copy of a socket's send: one piece of a run, and a
+ * run of the copy. net/core/sock_copy.c has the code.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
- * host as well, to check the graph, see scripts/Makefile.computation_graph.
+ * host as well, to check the graphs, see scripts/Makefile.computation_graph.
  */
 #ifndef _NET_CORE_SOCK_COPY_GRAPH_H
 #define _NET_CORE_SOCK_COPY_GRAPH_H
@@ -78,7 +78,7 @@ static const char *const sock_copy_piece_nodes[] = {
 };
 
 static const struct bpf_compute_resource sock_copy_piece_res[] = {
-	/* The batch of the run, which the sender lends. The lease runs from its join. */
+	/* The batch of the run, which lends it. The lease runs from the join of the run. */
 	[PIECE_BATCH] = BPF_COMPUTE_RESOURCE("batch", SOCK_COPY_KEEP_NS, .borrowed = true),
 };
 
@@ -117,7 +117,79 @@ static struct bpf_computation_graph sock_copy_piece_graph = {
 	BPF_COMPUTE_ENTRIES(sock_copy_piece_entries),
 };
 
-/* For the check of the build. */
-#define BPF_COMPUTATION_GRAPHS &sock_copy_piece_graph
+/*
+ * The path "sock_copy": one run of a send's copy. A run copies what the send planned since
+ * the run before it, see sock_copy_run().
+ *
+ * An invocation starts where the send has bytes to copy, and ends at the join. It opens
+ * the pieces of the run, which are invocations of the path "sock_copy_piece", and lends
+ * them its batch.
+ *
+ * The kernel calls bpf_sock_copy_ops.run() with the copy at "planned", in the sender. What
+ * a program may do at each node:
+ *
+ * "planned": the destinations are planned, and nothing is lent.
+ * - bpf_sock_copy_cut() cuts the bytes into the piece of the sender and a number of others
+ *   that the program chooses. The kernel calls piece() for each of the others. The fan-out
+ *   is the choice of the program.
+ * - bpf_sock_copy_finish() ends the invocation with no split: the sender copies all bytes.
+ *
+ * "cut": the pieces are open.
+ * - bpf_sock_copy_finish() ends the invocation. It releases the batch, so it is the join:
+ *   the sender copies its own piece and waits for the others. It takes back a piece that is
+ *   still pending SOCK_COPY_KEEP_NS later.
+ *
+ * Both kfuncs run in the sender, which has the socket locked.
+ */
+
+/* nodes of "sock_copy" */
+enum {
+	COPY_PLANNED,	/* run() gets the copy here, in the sender */
+	COPY_CUT,	/* the pieces are open */
+};
+
+/* resources of "sock_copy" */
+enum {
+	COPY_BATCH,
+};
+
+static const char *const sock_copy_nodes[] = {
+	[COPY_PLANNED] = "planned",
+	[COPY_CUT] = "cut",
+};
+
+static const struct bpf_compute_resource sock_copy_res[] = {
+	/* The pinned pages, the planned destinations and the locked socket. */
+	[COPY_BATCH] = BPF_COMPUTE_RESOURCE("batch", SOCK_COPY_KEEP_NS),
+};
+
+static const struct bpf_compute_edge sock_copy_edges[] = {
+	BPF_COMPUTE_OP("bpf_sock_copy_cut", COPY_PLANNED, COPY_CUT, .acq = BIT(COPY_BATCH),
+		       .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_END("bpf_sock_copy_finish", BPF_COMPUTE_ANY, .ctx = BPF_COMPUTE_CTX_TASK),
+};
+
+static const struct bpf_compute_entry sock_copy_entries[] = {
+	/* The sender, in its system call, with the socket locked. */
+	BPF_COMPUTE_ENTRY("bpf_sock_copy_ops", "run", COPY_PLANNED,
+			  BPF_COMPUTE_CTX_TASK | BPF_COMPUTE_CTX_SELF),
+};
+
+static const struct bpf_compute_spawn sock_copy_spawns[] = {
+	{ .child = "sock_copy_piece", .borrows = BIT(COPY_BATCH) },
+};
+
+static struct bpf_computation_graph sock_copy_graph = {
+	.name = "sock_copy",
+	.obj = "sock_copy",
+	BPF_COMPUTE_NODES(sock_copy_nodes),
+	BPF_COMPUTE_RESOURCES(sock_copy_res),
+	BPF_COMPUTE_EDGES(sock_copy_edges),
+	BPF_COMPUTE_ENTRIES(sock_copy_entries),
+	BPF_COMPUTE_SPAWNS(sock_copy_spawns),
+};
+
+/* For the check of the build. The child path comes before the path that opens it. */
+#define BPF_COMPUTATION_GRAPHS &sock_copy_piece_graph, &sock_copy_graph
 
 #endif /* _NET_CORE_SOCK_COPY_GRAPH_H */
