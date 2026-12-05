@@ -11,7 +11,8 @@
  * drops, that a thread ends with the destroy function and that nobody takes, for a send
  * that faults halfway, for an instance that is full, and for threads that end with pieces in
  * their queues. A plain TCP connection cannot ask. A task without CAP_NET_ADMIN loads no
- * program of the extension.
+ * program of the extension. Once every program is freed, a send of the connection is not
+ * split.
  *
  * The programs of progs/sock_copy_fail.c leave the graphs of the split copy, and the verifier
  * does not load them.
@@ -642,6 +643,43 @@ static void test_server(struct copy_test *t)
 	bpf_link__destroy(link);
 }
 
+/* How long the programs of the object may take to be freed, in nanoseconds. */
+#define UNLOAD_NS 10000000000ULL
+
+/*
+ * The connection asked for the split, and the programs go away: the extension, the sockops
+ * program, the threads. While they are loaded and nothing is attached, the sender copies
+ * through the pages that it pins, which counts as a run. Once no program of the two paths is
+ * loaded, a send begins no split and counts no run. A program is freed in a work item, after
+ * a grace period, so the transfer is repeated until one makes no run.
+ */
+static void test_unloaded(struct copy_test *t, struct bpf_link **link, struct bpf_link **sockops)
+{
+	long runs = mptcp_mib("CopyRuns");
+	__u64 start;
+
+	bpf_link__destroy(*link);
+	bpf_link__destroy(*sockops);
+	*link = *sockops = NULL;
+	transfer(t);
+	ASSERT_GT(mptcp_mib("CopyRuns"), runs, "runs_while_loaded");
+
+	run_prog(t->skel->progs.stop_worker, 0);
+	run_prog(t->skel->progs.stop_worker, 1);
+	sock_copy__destroy(t->skel);
+	t->skel = NULL;
+	start = now_ns();
+	do {
+		runs = mptcp_mib("CopyRuns");
+		if (!transfer(t))
+			return;
+		if (mptcp_mib("CopyRuns") == runs)
+			return;
+		usleep(1000);
+	} while (now_ns() - start < UNLOAD_NS);
+	ASSERT_EQ(mptcp_mib("CopyRuns"), runs, "no_run_with_no_program");
+}
+
 static char cap_log[16 * 1024];
 
 /*
@@ -811,6 +849,10 @@ void serial_test_sock_copy(void)
 		test_full(&t);
 	if (test__start_subtest("server"))
 		test_server(&t);
+	if (test__start_subtest("unloaded")) {
+		test_unloaded(&t, &link, &sockops);
+		skel = NULL;
+	}
 out:
 	if (t.buf != MAP_FAILED)
 		munmap(t.buf, TOTAL);
