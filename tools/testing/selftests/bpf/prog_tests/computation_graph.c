@@ -779,6 +779,38 @@ out:
 	computation_graph_cap__destroy(server);
 }
 
+/*
+ * The path "testmod_job" lists bpf_testmod_job_flush(), a kfunc that takes no job. A program
+ * that calls it takes part in the path: it is loaded only with the capability of the path,
+ * and no program array takes it. A program that calls a kfunc of the module that the graph
+ * does not have takes no part.
+ */
+static void test_listed_kfunc(void)
+{
+	struct computation_graph_cap *flushes, *counts;
+	__u32 key = 0, fd;
+	int map;
+
+	load_cap_prog("cap_flushes", 0, true,
+		      "the program calls a kfunc of path testmod_job, which needs capability 12");
+	flushes = load_cap_prog("cap_flushes", 0, false, NULL);
+	counts = load_cap_prog("cap_counts", 0, true, NULL);
+	if (!flushes || !counts)
+		goto out;
+	map = bpf_map_create(BPF_MAP_TYPE_PROG_ARRAY, "jmp", sizeof(key), sizeof(fd), 1, NULL);
+	if (!ASSERT_OK_FD(map, "bpf_map_create"))
+		goto out;
+	fd = bpf_program__fd(flushes->progs.cap_flushes);
+	ASSERT_EQ(bpf_map_update_elem(map, &key, &fd, 0), -EINVAL,
+		  "a program that calls the listed kfunc");
+	fd = bpf_program__fd(counts->progs.cap_counts);
+	ASSERT_OK(bpf_map_update_elem(map, &key, &fd, 0), "a program that calls another kfunc");
+	close(map);
+out:
+	computation_graph_cap__destroy(counts);
+	computation_graph_cap__destroy(flushes);
+}
+
 void test_computation_graph(void)
 {
 	struct bpf_link *link = NULL;
@@ -833,6 +865,8 @@ void test_computation_graph(void)
 		test_tail_calls();
 	if (test__start_subtest("capability"))
 		test_capability();
+	if (test__start_subtest("listed_kfunc"))
+		test_listed_kfunc();
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);
