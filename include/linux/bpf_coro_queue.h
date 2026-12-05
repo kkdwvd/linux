@@ -95,7 +95,9 @@ struct bpf_coro_link {
  * @queue: the index of the queue in @graph. It is a queue with a handle: programs resume.
  * @drop: end the object of @link by the drop path that the graph gives the queue. The keeper
  *	has taken the invocation back for @cause, or never let it wait. If the frame has a
- *	destroy function, the keeper has run it. The link is idle again, and the object
+ *	destroy function, the keeper has run it. It has run none for a frame in a host, and
+ *	holds the program of such a frame that waited until the call has returned, see
+ *	bpf_coro_queue_enqueue_hosted(). The link is idle again, and the object
  *	belongs to the subsystem. The call comes from the work of the instance, on @wq, with
  *	no lock held, for every cause. It is in a read section of RCU, so it does not sleep,
  *	see bpf_coro_queue_synchronize(). It must not shut, close or free the instance:

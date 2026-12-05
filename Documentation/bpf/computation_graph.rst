@@ -627,11 +627,12 @@ the code started in. It checks that:
   resume function, and that invocation took the edge: it is at the target
   node. So the node is the source of the edge for a frame in a queue that the
   kernel resumes. It is the target for a parked frame, and for a frame that
-  the kernel keeps in its host in a program queue, which the kernel never
-  destroys. For any other frame in a program queue the destroy function is
-  verified twice, once at each node. Both functions run in the context of the
-  queue. Both have to end the invocation or, for the resume function, suspend
-  it again. The destroy function cannot suspend.
+  the kernel keeps in its host in a program queue: the kernel destroys such
+  a frame only where the two nodes are the same, see "Taking back" under
+  "The keeper of a queue". For any other frame in a program queue the
+  destroy function is verified twice, once at each node. Both functions run
+  in the context of the queue. Both have to end the invocation or, for the
+  resume function, suspend it again. The destroy function cannot suspend.
 - A landing pad in a destroy function that is verified at two nodes serves
   both. The two nodes have to give it the same end kfunc, as an end at any
   node does. A program whose pad would need two is not loaded.
@@ -918,10 +919,23 @@ Taking back.
   in the context that the graph gives the queue, and then calls ``drop``
   with the cause. Both happen in a work item of the instance, on the
   workqueue that the subsystem names, with no lock held. The callback is in
-  a read section of RCU, so it does not sleep. No destroy function runs for
-  a frame in a host. A program that holds the continuation of a frame can
-  call its destroy function, with the invocation at the target node of the
-  edge, and the function ends the invocation there.
+  a read section of RCU, so it does not sleep. A program that holds the
+  continuation of a frame can call its destroy function, with the invocation
+  at the target node of the edge, and the function ends the invocation there.
+
+  The keeper runs no destroy function for a frame in a host. It holds the
+  program of such a frame while the invocation waits, and until ``drop`` has
+  returned for an invocation that it takes back. So a path in which every
+  invocation ends in code of its program runs the destroy function in
+  ``drop``, with ``bpf_coro_keep()`` and ``bpf_coro_destroy()``, in the
+  context of the queue. The link is idle then, and the end kfunc that the
+  destroy function calls ends the object. A path does so only for an
+  invocation that an edge with the same node at both ends suspended: the
+  verifier checks the destroy function of a frame in a host at the target
+  node, and an invocation that is taken back is at the node that it was
+  suspended from. A handle that a program dropped comes to ``drop`` with no
+  program held, so the drop kfunc of such a path calls ``bpf_coro_keep()``
+  before ``bpf_coro_queue_drop()``.
 
 Continuations that programs hold.
   The keeper counts an invocation that a program took out until the program
