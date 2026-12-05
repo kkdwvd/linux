@@ -897,6 +897,7 @@ static __always_inline size_t testmod_inline_len(size_t len)
 }
 
 #include "bpf_testmod_retval.c"
+#include "bpf_testmod_kthread.c"
 
 noinline ssize_t
 bpf_testmod_test_write(struct file *file, struct kobject *kobj,
@@ -1944,6 +1945,11 @@ __bpf_kfunc void bpf_kfunc_trigger_ctx_check(void)
 }
 
 BTF_KFUNCS_START(bpf_testmod_check_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_testmod_kthread_watch)
+BTF_ID_FLAGS(func, bpf_testmod_kthread_in_body)
+BTF_ID_FLAGS(func, bpf_testmod_kthread_ended)
+BTF_ID_FLAGS(func, bpf_testmod_kthread_in_call)
+BTF_ID_FLAGS(func, bpf_testmod_kthread_notify, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_testmod_test_mod_kfunc, KF_SPINLOCK_SAFE)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test1)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test2)
@@ -2664,6 +2670,9 @@ static int bpf_testmod_init(void)
 	ret = register_bpf_testmod_uprobe();
 	if (ret < 0)
 		return ret;
+	ret = bpf_testmod_kthread_init();
+	if (ret < 0)
+		return ret;
 
 	/* Ensure nothing is between tramp_1..tramp_40 */
 	BUILD_BUG_ON(offsetof(struct bpf_testmod_ops, tramp_1) + 40 * sizeof(long) !=
@@ -2692,6 +2701,7 @@ static void bpf_testmod_exit(void)
 	bpf_kfunc_close_sock();
 	sysfs_remove_bin_file(kernel_kobj, &bin_attr_bpf_testmod_file);
 	unregister_bpf_testmod_uprobe();
+	bpf_testmod_kthread_exit();
 }
 
 module_init(bpf_testmod_init);
