@@ -156,6 +156,8 @@ static struct bpf_computation_graph napi_graph = {
  *
  * "complete": the packet is behind GRO. A flushed packet stands for all that were merged
  * into it.
+ * - bpf_coro_frame_alloc_skb() gives the frame to bpf_rx_ops.complete(), which has the
+ *   packet with no frame. A continuation has its frame, and the head lends no second one.
  *
  * "steered": the packet came off the backlog of the CPU that it was steered to.
  *
@@ -175,12 +177,17 @@ static struct bpf_computation_graph napi_graph = {
  *
  * bpf_rx_ops.merge() combines the words of state of two packets where GRO merges them. It
  * gets no invocation, so it calls no kfunc of the path.
+ *
+ * bpf_rx_ops.complete() is a second entry, at "complete", and an extension has one of the
+ * two. GRO is the kernel's for such an extension: a packet that only passes through GRO
+ * and is merged there starts no invocation, and pays no call and no frame. The kernel calls
+ * complete() with each packet that comes out of GRO, at once or at its flush.
  */
 
 /* nodes */
 enum {
 	RX_ARRIVED,	/* arrive() gets the packet here */
-	RX_COMPLETE,	/* resumed by GRO */
+	RX_COMPLETE,	/* resumed by GRO, and complete() gets the packet here */
 	RX_STEERED,	/* resumed by process_backlog() */
 };
 
@@ -236,6 +243,8 @@ static const struct bpf_compute_queue rx_queues[] = {
 
 static const struct bpf_compute_edge rx_edges[] = {
 	BPF_COMPUTE_OP("bpf_coro_frame_alloc_skb", RX_ARRIVED, RX_ARRIVED),
+	/* For complete(), which has the packet with no frame. A continuation has lent its head. */
+	BPF_COMPUTE_OP("bpf_coro_frame_alloc_skb", RX_COMPLETE, RX_COMPLETE),
 	BPF_COMPUTE_READ("bpf_rx_state"),
 	BPF_COMPUTE_READ("bpf_rx_set_state"),
 	BPF_COMPUTE_ENQ("bpf_rx_gro", RX_ARRIVED, RX_COMPLETE, RX_Q_GRO),
@@ -252,6 +261,7 @@ static const struct bpf_compute_edge rx_edges[] = {
 
 static const struct bpf_compute_entry rx_entries[] = {
 	BPF_COMPUTE_ENTRY("bpf_rx_ops", "arrive", RX_ARRIVED, BPF_COMPUTE_CTX_ATOMIC),
+	BPF_COMPUTE_ENTRY("bpf_rx_ops", "complete", RX_COMPLETE, BPF_COMPUTE_CTX_ATOMIC),
 };
 
 static struct bpf_computation_graph rx_graph = {

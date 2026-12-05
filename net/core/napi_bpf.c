@@ -1267,12 +1267,20 @@ late_initcall(napi_ext_init);
  *	extension. @from is the state of the packet that is over, and @into that of the
  *	packet that stays. The return value is the state of that packet from then on. The
  *	member gets no invocation, so it calls no kfunc of the path.
+ * @complete: The entry of the path at the node "complete", for an extension that has nothing
+ *	to do before GRO. GRO is the kernel's then, and the kernel hands a packet to GRO with
+ *	no call of the extension. @skb is behind GRO, in the poll of a NAPI of the device, with
+ *	bottom halves off: GRO had no use for it, or flushes it with the segments that were
+ *	merged into it. A segment that GRO merges into a packet that it holds is over as a
+ *	unit, and starts no invocation. An extension has arrive() or complete(), and not both.
+ *	merge() combines the state that frames carry through GRO, so it goes with arrive().
  * @ifindex: the device, in the network namespace of whoever attaches
  * @flags: 0
  */
 struct bpf_rx_ops {
 	void (*arrive)(struct sk_buff *skb);
 	u64 (*merge)(u64 into, u64 from);
+	void (*complete)(struct sk_buff *skb);
 	u32 ifindex;
 	u32 flags;
 };
@@ -1317,6 +1325,11 @@ static unsigned int rx_ext_no_arrive(const void *ctx, const struct bpf_insn *ins
 DEFINE_STATIC_CALL(rx_ext_arrive_call, rx_ext_no_arrive);
 /* The program of arrive() and of its continuations */
 static const struct bpf_prog *rx_ext_prog;
+/*
+ * The entry of the extension that is attached is complete(). rx_ext_arrive_call and
+ * rx_ext_prog are that program then, and the kernel calls it behind GRO.
+ */
+static DEFINE_STATIC_KEY_FALSE(rx_ext_complete_key);
 static const struct bpf_rx_ops __rcu *rx_ext_ops;
 static netdevice_tracker rx_ext_dev_tracker;
 
@@ -1389,8 +1402,9 @@ static noinline gro_result_t rx_ext_none(struct gro_node *gro, struct sk_buff *s
 }
 
 /*
- * @skb is held in @gro with a frame of the extension suspended in its head. The packets
- * that the node holds are marked one by one. A mark is valid only while the node knows the
+ * @skb is held in @gro with a frame of the extension suspended in its head, or for an
+ * extension that enters at "complete": the mark is of the attachment, which has one entry.
+ * The packets that the node holds are marked one by one. A mark is valid only while the node knows the
  * attachment. Frames of an extension that was here before are nothing to this one, and
  * neither is the mark of a packet that was held with no extension attached. So the first
  * frame of an attachment in a node clears the marks that it finds there.
@@ -1444,6 +1458,46 @@ static __always_inline void rx_ext_complete(struct gro_node *gro, struct sk_buff
 }
 
 /*
+ * Start the invocation of @skb at "complete", with @segs segments, for an extension whose
+ * entry is complete(). The packet then goes onto the batch of its NAPI, unless the program
+ * steered it to a backlog.
+ */
+static __always_inline void rx_ext_enter_complete(struct gro_node *gro, struct sk_buff *skb,
+						  int segs)
+{
+	struct rx_ext_cpu *cur = this_cpu_ptr(&rx_ext_cpu);
+	/* The context of a struct_ops program is the arguments of its member. */
+	u64 args[] = { (unsigned long)skb };
+
+	cur->skb = skb;
+	cur->verdict = RX_EXT_NATIVE;
+	cur->framed = false;
+	static_call(rx_ext_arrive_call)(args, rx_ext_prog->insnsi);
+	if (cur->verdict != RX_EXT_STEERED)
+		gro_normal_one(gro, skb, segs);
+}
+
+/*
+ * The path of a packet whose extension enters at "complete". GRO is the kernel's. A packet
+ * that GRO merges into a held one is over as a unit and starts no invocation: it costs no
+ * call and no frame. A packet that GRO holds is marked, and gro_complete() starts its
+ * invocation at the flush, see rx_ext_resume(). A packet that GRO has no use for is at
+ * "complete" at once.
+ */
+static gro_result_t rx_ext_behind_gro(struct gro_node *gro, struct sk_buff *skb)
+{
+	gro_result_t ret = rx_ext_gro_receive(gro, skb);
+
+	if (ret == GRO_HELD)
+		rx_ext_hold(gro, skb);
+	else if (ret == GRO_NORMAL)
+		rx_ext_enter_complete(gro, skb, 1);
+	else
+		rx_ext_gro_finish(gro, skb, ret);
+	return ret;
+}
+
+/*
  * Hand @skb to GRO. @framed: the packet has a word of state. rx_ext_merge() needs the
  * packet and the node if GRO merges the packet into a held one.
  */
@@ -1485,6 +1539,8 @@ gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
 	if (unlikely(!gro->cached_napi_id || !READ_ONCE(gro_napi(gro)->bpf_rx) ||
 		     !rcu_dereference_sched(rx_ext_ops)))
 		return rx_ext_none(gro, skb);
+	if (static_branch_unlikely(&rx_ext_complete_key))
+		return rx_ext_behind_gro(gro, skb);
 	cur->skb = skb;
 	cur->verdict = RX_EXT_NATIVE;
 	cur->framed = false;
@@ -1517,19 +1573,24 @@ gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb)
 }
 
 /**
- * rx_ext_resume - GRO flushes a packet that it held with a suspended frame
+ * rx_ext_resume - GRO flushes a packet that it held for the extension
  * @gro: the node that held it
  * @skb: the packet, off the list of the node
  *
- * Called by gro_complete() in place of gro_normal_one(). Returns false if the attachment is
- * gone: the kernel takes the packet back and puts it on the batch itself.
+ * Called by gro_complete() in place of gro_normal_one(). The packet has a suspended frame,
+ * whose continuation goes on. Or the entry of the extension is complete(), and the
+ * invocation of the packet starts here. Returns false if the attachment is gone: the kernel
+ * takes the packet back and puts it on the batch itself.
  */
 bool rx_ext_resume(struct gro_node *gro, struct sk_buff *skb)
 {
-	/* The frame is of this attachment, see rx_ext_held(), unless that is gone. */
+	/* The mark is of this attachment, see rx_ext_held(), unless that is gone. */
 	if (unlikely(!rcu_dereference_sched(rx_ext_ops)))
 		return false;
-	rx_ext_complete(gro, skb, NAPI_GRO_CB(skb)->count);
+	if (static_branch_unlikely(&rx_ext_complete_key))
+		rx_ext_enter_complete(gro, skb, NAPI_GRO_CB(skb)->count);
+	else
+		rx_ext_complete(gro, skb, NAPI_GRO_CB(skb)->count);
 	return true;
 }
 
@@ -1581,7 +1642,7 @@ __bpf_kfunc_start_defs();
 /**
  * bpf_coro_frame_alloc_skb - the coroutine frame of a packet's path, in the head of the packet
  * @size__k: the size of the frame, which the verifier checked against BPF_RX_FRAME
- * @skb__coro_host: the invocation, at the node "arrived"
+ * @skb__coro_host: the invocation, at the node "arrived", or at "complete" in complete()
  *
  * The frame is the first bytes of the head, as they are. It is there for as long as the
  * program has the packet. Behind it is the word of state of the packet, which is 0 from
@@ -1719,9 +1780,15 @@ static u64 bpf_rx_ops__merge(u64 into, u64 from)
 	return into;
 }
 
+static int bpf_rx_ops__complete(struct sk_buff *skb__ref)
+{
+	return 0;
+}
+
 static struct bpf_rx_ops __bpf_rx_ops_stubs = {
 	.arrive = (void *)bpf_rx_ops__arrive,
 	.merge = bpf_rx_ops__merge,
+	.complete = (void *)bpf_rx_ops__complete,
 };
 
 /*
@@ -1768,7 +1835,11 @@ static int bpf_rx_ops_validate(void *kdata)
 {
 	struct bpf_rx_ops *ops = kdata;
 
-	return ops->arrive && ops->ifindex ? 0 : -EINVAL;
+	/* The path has one entry for an extension: before GRO, or behind it. */
+	if (!ops->ifindex || !ops->arrive == !ops->complete)
+		return -EINVAL;
+	/* merge() combines the state of frames, and only arrive() gives a packet one before GRO. */
+	return ops->merge && !ops->arrive ? -EINVAL : 0;
 }
 
 /* No code of the extension runs, and none begins. Its calls are as with none attached. */
@@ -1779,6 +1850,8 @@ static void rx_ext_calls_off(void)
 		static_branch_disable(&rx_ext_merge_key);
 		static_call_update(rx_ext_merge_call, rx_ext_no_merge);
 	}
+	if (static_key_enabled(&rx_ext_complete_key))
+		static_branch_disable(&rx_ext_complete_key);
 }
 
 /* Take the extension off its device. With napi_ext_mutex. */
@@ -1832,6 +1905,8 @@ static int bpf_rx_ops_reg(void *kdata, struct bpf_link *link)
 		static_call_update(rx_ext_merge_call, ops->merge);
 		static_branch_enable(&rx_ext_merge_key);
 	}
+	if (ops->complete)
+		static_branch_enable(&rx_ext_complete_key);
 	WRITE_ONCE(rx_ext_gen, rx_ext_gen + 1 ?: 1);
 	static_branch_inc(&rx_ext_key);
 	rcu_assign_pointer(rx_ext_ops, ops);

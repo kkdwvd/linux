@@ -295,9 +295,9 @@ static inline bool rx_ext_attached(void)
 }
 
 /*
- * Is a frame of the extension that is attached suspended in @skb, which @gro held? The mark
- * of a packet is valid only if the node has seen a frame of this attachment, see
- * rx_ext_hold().
+ * Does the extension that is attached go on with @skb, which @gro held? A frame of it is
+ * suspended in the packet, or its entry is complete(). The mark of a packet is valid only if
+ * the node has seen a mark of this attachment, see rx_ext_hold().
  */
 static inline bool rx_ext_held(const struct gro_node *gro, const struct sk_buff *skb)
 {
@@ -624,7 +624,7 @@ found_ptype:
 
 	NAPI_GRO_CB(skb)->age = jiffies;
 	NAPI_GRO_CB(skb)->last = skb;
-	/* The packet is held with no frame. rx_ext_hold() marks one that has a frame. */
+	/* The packet is held with no mark. rx_ext_hold() marks one that the extension goes on with. */
 	if (rx_ext_attached())
 		NAPI_GRO_CB(skb)->bpf_frame = 0;
 	if (!skb_is_gso(skb))
