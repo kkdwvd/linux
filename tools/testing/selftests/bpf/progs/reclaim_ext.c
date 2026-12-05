@@ -825,3 +825,33 @@ int scan_work(void *ctx)
 	coro_resume(cont);
 	return 1;
 }
+
+/*
+ * The policy of the cgroup at memory.high, see mm/bpf_memcontrol.c. With HIGH_ASYNC the
+ * kernel makes a request for the cgroup where a task of it would reclaim, and enters
+ * scan_req() with it.
+ */
+enum {
+	HIGH_NOW,	/* no answer: the task reclaims */
+	HIGH_ASYNC,	/* BPF_MEMCG_HIGH_ASYNC */
+};
+__u32 high_mode;
+/* How often the policy was asked for the cgroup, and answered BPF_MEMCG_HIGH_ASYNC. */
+__u64 high_asked, high_async;
+
+SEC("struct_ops/high_policy")
+__u32 BPF_PROG(high_policy, const struct bpf_memcg_ctx *c)
+{
+	if (c->cgroup_id != cgid)
+		return 0;
+	__sync_fetch_and_add(&high_asked, 1);
+	if (high_mode != HIGH_ASYNC)
+		return 0;
+	__sync_fetch_and_add(&high_async, 1);
+	return BPF_MEMCG_HIGH_ASYNC;
+}
+
+SEC(".struct_ops.link")
+struct bpf_memcg_ops memcg_policy = {
+	.high_policy = (void *)high_policy,
+};
