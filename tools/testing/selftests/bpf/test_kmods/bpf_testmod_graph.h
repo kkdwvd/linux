@@ -31,6 +31,10 @@
  * The path states CAP_NET_ADMIN, so only a task with that capability loads a program that
  * takes part in it. The module has no check of its own.
  *
+ * bpf_testmod_job_flush() takes back the jobs that wait in the queues. It takes no job, so
+ * it is no edge, and the graph lists it: a program that calls it takes part in the path too.
+ * The other kfuncs that take no job only drive the tests, and the graph does not have them.
+ *
  * A second path, "testmod_turn", has one queue whose continuations run with bottom halves
  * off. Its graph is at the end of this file. It states no capability.
  *
@@ -166,6 +170,11 @@ static const struct bpf_compute_entry bpf_testmod_job_entries[] = {
 	BPF_COMPUTE_ENTRY("bpf_testmod_job_ops", "start_other", JOB_NEW, BPF_COMPUTE_CTX_TASK),
 };
 
+/* The kfuncs of the path that take no job. */
+static const char *const bpf_testmod_job_kfuncs[] = {
+	"bpf_testmod_job_flush",
+};
+
 static struct bpf_computation_graph bpf_testmod_job_graph = {
 	.name = "testmod_job",
 	.obj = "bpf_testmod_job",
@@ -175,6 +184,7 @@ static struct bpf_computation_graph bpf_testmod_job_graph = {
 	BPF_COMPUTE_EDGES(bpf_testmod_job_edges),
 	BPF_COMPUTE_ENTRIES(bpf_testmod_job_entries),
 	.capability = CAP_NET_ADMIN,
+	BPF_COMPUTE_KFUNCS(bpf_testmod_job_kfuncs),
 };
 
 /*
