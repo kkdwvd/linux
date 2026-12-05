@@ -531,6 +531,17 @@ __bpf_kfunc int bpf_testmod_item_stalled(u32 queue, u32 key)
 	return bpf_coro_instance_stalled(&bpf_testmod_item_insts[queue][key]);
 }
 
+/*
+ * The number of items that wait in the instance of @queue for @key, read under the lock of
+ * the instance: in order with every item that goes in. See bpf_coro_instance_look().
+ */
+__bpf_kfunc int bpf_testmod_item_look(u32 queue, u32 key)
+{
+	if (queue >= ITEM_QUEUES || key >= ITEM_KEYS)
+		return -EINVAL;
+	return bpf_coro_instance_look(&bpf_testmod_item_insts[queue][key]);
+}
+
 __bpf_kfunc_end_defs();
 
 static int bpf_testmod_item_ops__start(struct bpf_testmod_item *item__ref)

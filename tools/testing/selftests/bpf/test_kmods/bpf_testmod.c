@@ -2355,6 +2355,7 @@ BTF_ID_FLAGS(func, bpf_testmod_item_closed)
 BTF_ID_FLAGS(func, bpf_testmod_item_take_back)
 BTF_ID_FLAGS(func, bpf_testmod_item_batch_age)
 BTF_ID_FLAGS(func, bpf_testmod_item_stalled)
+BTF_ID_FLAGS(func, bpf_testmod_item_look)
 BTF_KFUNCS_END(bpf_testmod_check_kfunc_ids)
 
 static int bpf_testmod_ops_init(struct btf *btf)
