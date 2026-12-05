@@ -20,6 +20,10 @@ that goes into great technical depth about the BPF Architecture.
    syscall_api
    helpers
    kfuncs
+   computation_graph
+   receive_graphs
+   tcp_push_graph
+   sock_copy_graphs
    cpumasks
    fs_kfuncs
    programs

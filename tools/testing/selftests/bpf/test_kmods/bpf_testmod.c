@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright (c) 2020 Facebook */
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/delay.h>
@@ -22,6 +23,13 @@
 #include <linux/rcupdate_trace.h>
 #include <net/sock.h>
 #include <linux/namei.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/wait.h>
+#include <net/ip.h>
 #include "bpf_testmod.h"
 #include "bpf_testmod_kfunc.h"
 
@@ -305,6 +313,231 @@ __bpf_kfunc void bpf_iter_testmod_current_destroy(struct bpf_iter_testmod_curren
 __bpf_kfunc void bpf_kfunc_common_test(void)
 {
 }
+
+__bpf_kfunc int bpf_kfunc_coro_frames(u64 cookie, void *a__coro_frame,
+				     void *b__coro_frame, u64 *rdonly_buf)
+{
+	int result = cookie + *rdonly_buf;
+
+	bpf_coro_frame_free(a__coro_frame);
+	bpf_coro_frame_free(b__coro_frame);
+	return result;
+}
+
+__bpf_kfunc void bpf_kfunc_coro_frames_release(void *a__coro_frame, void *b__coro_frame)
+{
+	bpf_coro_frame_free(a__coro_frame);
+	bpf_coro_frame_free(b__coro_frame);
+}
+
+__bpf_kfunc int bpf_kfunc_coro_frames_stack(void *a__coro_frame, u64 b, u64 c,
+					   u64 d, u64 e, void *f__coro_frame)
+{
+	bpf_coro_frame_free(a__coro_frame);
+	bpf_coro_frame_free(f__coro_frame);
+	return b + c + d + e;
+}
+
+/*
+ * Frames that bpf_testmod resumes, by an id below BPF_TESTMOD_CORO_IDS that a test picks.
+ * bpf_coro_run() may not run inside a program, so a work item on system_bh_highpri_wq resumes
+ * the frames after the call that took them, in softirq context, where the kfuncs of the
+ * program types that may suspend are valid: tc and syscall programs. What became of the
+ * resume of an id is in bpf_testmod_coro_results until the next suspension with the id: the
+ * lock keeps the two together, so a result is never that of an earlier frame.
+ *
+ * A frame takes no reference on its program. bpf_testmod holds the program for every frame
+ * that it has, from the kfunc that takes the frame until the frame is resumed or freed.
+ */
+#define BPF_TESTMOD_CORO_IDS 16
+
+static DEFINE_RAW_SPINLOCK(bpf_testmod_coro_lock);
+static void *bpf_testmod_coro_frames[BPF_TESTMOD_CORO_IDS];
+static void *bpf_testmod_coro_kept[BPF_TESTMOD_CORO_IDS];
+static int bpf_testmod_coro_results[BPF_TESTMOD_CORO_IDS] = {
+	[0 ... BPF_TESTMOD_CORO_IDS - 1] = -ENOENT,
+};
+
+/* False if the program of @frame is going: the frame is freed. */
+static bool bpf_testmod_coro_hold(void *frame)
+{
+	if (!IS_ERR(bpf_prog_inc_not_zero(bpf_coro_frame_prog(frame))))
+		return true;
+	bpf_coro_frame_free(frame);
+	return false;
+}
+
+static void bpf_testmod_coro_free(void *frame)
+{
+	struct bpf_prog *prog = bpf_coro_frame_prog(frame);
+
+	bpf_coro_frame_free(frame);
+	bpf_prog_put(prog);
+}
+
+static void bpf_testmod_coro_resume(struct work_struct *work)
+{
+	struct bpf_prog *prog;
+	unsigned long flags;
+	void *frame;
+	int id, ret;
+
+	for (id = 0; id < BPF_TESTMOD_CORO_IDS; id++) {
+		raw_spin_lock_irqsave(&bpf_testmod_coro_lock, flags);
+		frame = bpf_testmod_coro_frames[id];
+		bpf_testmod_coro_frames[id] = NULL;
+		raw_spin_unlock_irqrestore(&bpf_testmod_coro_lock, flags);
+		if (!frame)
+			continue;
+		/* the continuation frees the frame, or gives it to a kfunc again */
+		prog = bpf_coro_frame_prog(frame);
+		ret = bpf_coro_run(frame);
+		raw_spin_lock_irqsave(&bpf_testmod_coro_lock, flags);
+		/*
+		 * Not when the frame of the id was suspended again: its result is to come. A
+		 * reader that sees the result sees what the continuation stored.
+		 */
+		if (!bpf_testmod_coro_frames[id])
+			smp_store_release(&bpf_testmod_coro_results[id], ret);
+		raw_spin_unlock_irqrestore(&bpf_testmod_coro_lock, flags);
+		bpf_prog_put(prog);
+	}
+}
+
+static DECLARE_WORK(bpf_testmod_coro_work, bpf_testmod_coro_resume);
+
+/* Have @frame, whose program is held, resumed soon. A frame that is not resumed is freed. */
+static int bpf_testmod_coro_queue(u32 id, void *frame)
+{
+	unsigned long flags;
+	bool busy;
+
+	raw_spin_lock_irqsave(&bpf_testmod_coro_lock, flags);
+	busy = bpf_testmod_coro_frames[id];
+	if (!busy) {
+		bpf_testmod_coro_frames[id] = frame;
+		WRITE_ONCE(bpf_testmod_coro_results[id], -EINPROGRESS);
+	}
+	raw_spin_unlock_irqrestore(&bpf_testmod_coro_lock, flags);
+	if (busy) {
+		bpf_testmod_coro_free(frame);
+		return -EBUSY;
+	}
+	queue_work(system_bh_highpri_wq, &bpf_testmod_coro_work);
+	return 0;
+}
+
+/*
+ * Suspend @frame__coro_suspend: bpf_testmod resumes it soon after the call, see
+ * bpf_kfunc_coro_result(). One frame at a time for an id: -EBUSY frees another one.
+ */
+__bpf_kfunc int bpf_kfunc_coro_suspend(u32 id, void *frame__coro_suspend)
+{
+	if (id >= BPF_TESTMOD_CORO_IDS) {
+		bpf_coro_frame_free(frame__coro_suspend);
+		return -EINVAL;
+	}
+	if (!bpf_testmod_coro_hold(frame__coro_suspend))
+		return -ENOENT;
+	return bpf_testmod_coro_queue(id, frame__coro_suspend);
+}
+
+/*
+ * Keep @frame__coro_suspend until bpf_kfunc_coro_resume_kept() or bpf_kfunc_coro_free_kept(),
+ * which a test calls from another program: the frame outlives the program's file descriptor,
+ * and the program stays with it. One at a time for an id, -EBUSY frees another one at once.
+ */
+__bpf_kfunc int bpf_kfunc_coro_keep(u32 id, void *frame__coro_suspend)
+{
+	if (id >= BPF_TESTMOD_CORO_IDS) {
+		bpf_coro_frame_free(frame__coro_suspend);
+		return -EINVAL;
+	}
+	if (!bpf_testmod_coro_hold(frame__coro_suspend))
+		return -ENOENT;
+	if (cmpxchg(&bpf_testmod_coro_kept[id], NULL, frame__coro_suspend)) {
+		bpf_testmod_coro_free(frame__coro_suspend);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+/* Have the frame that is kept for @id resumed soon, -ENOENT if none is */
+__bpf_kfunc int bpf_kfunc_coro_resume_kept(u32 id)
+{
+	void *frame;
+
+	if (id >= BPF_TESTMOD_CORO_IDS)
+		return -EINVAL;
+	frame = xchg(&bpf_testmod_coro_kept[id], NULL);
+	if (!frame)
+		return -ENOENT;
+	return bpf_testmod_coro_queue(id, frame);
+}
+
+/*
+ * Free the frame that is kept for @id without resuming it, -ENOENT if none is. With
+ * interrupts off, where the last reference to the program cannot be put at once.
+ */
+__bpf_kfunc int bpf_kfunc_coro_free_kept(u32 id)
+{
+	unsigned long flags;
+	void *frame;
+
+	if (id >= BPF_TESTMOD_CORO_IDS)
+		return -EINVAL;
+	frame = xchg(&bpf_testmod_coro_kept[id], NULL);
+	if (!frame)
+		return -ENOENT;
+	local_irq_save(flags);
+	bpf_testmod_coro_free(frame);
+	local_irq_restore(flags);
+	return 0;
+}
+
+/*
+ * What became of the frame that was suspended last for @id: -EINPROGRESS until it is
+ * resumed, then whether the continuation was unwound. -ENOENT if none was.
+ */
+__bpf_kfunc int bpf_kfunc_coro_result(u32 id)
+{
+	if (id >= BPF_TESTMOD_CORO_IDS)
+		return -EINVAL;
+	return smp_load_acquire(&bpf_testmod_coro_results[id]);
+}
+
+/*
+ * tc and syscall programs suspend frames, from where queue_work() may be called. Only syscall
+ * programs have frames kept and resumed: no program of another type, in NMI, say, has the
+ * continuation of a syscall program resumed.
+ *
+ * A struct_ops program can call the kfunc that suspends too. It is not an edge of the
+ * computation graph of the jobs, so the verifier lets no frame with a job in it go there.
+ *
+ * Each group is a set of its own, registered for its types of program alone. The kernel
+ * relocates the ids of a registered set when it loads a module that has distilled base BTF.
+ * It does not relocate a BTF_ID_LIST, so a filter cannot compare against one here.
+ */
+BTF_KFUNCS_START(bpf_testmod_coro_suspend_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_suspend)
+BTF_KFUNCS_END(bpf_testmod_coro_suspend_kfunc_ids)
+
+BTF_KFUNCS_START(bpf_testmod_coro_kept_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_keep)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_resume_kept)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_free_kept)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_result)
+BTF_KFUNCS_END(bpf_testmod_coro_kept_kfunc_ids)
+
+static const struct btf_kfunc_id_set bpf_testmod_coro_suspend_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set   = &bpf_testmod_coro_suspend_kfunc_ids,
+};
+
+static const struct btf_kfunc_id_set bpf_testmod_coro_kept_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set   = &bpf_testmod_coro_kept_kfunc_ids,
+};
 
 __bpf_kfunc u64 bpf_kfunc_arena_arg_test(u64 *val__arena)
 {
@@ -1051,7 +1284,357 @@ static int register_bpf_testmod_uprobe(void)
 static void unregister_bpf_testmod_uprobe(void) { }
 #endif
 
+/*
+ * A test NAPI on a device of its own. Its poll finds nothing unless a test asks for packets.
+ * prog_tests/napi_ext.c measures with it what a schedule and the poll that it leads to cost,
+ * and checks what a driver does with its NAPI beside the poll.
+ */
+static DEFINE_MUTEX(napi_test_mutex);
+static DECLARE_WAIT_QUEUE_HEAD(napi_test_wq);
+static struct net_device *napi_test_dev;
+static struct napi_struct napi_test;
+/* The NAPI is on the device. */
+static bool napi_test_listed;
+/* Every other poll schedules the NAPI once more, and the last poll did so. */
+static bool napi_test_miss, napi_test_missed;
+/* The polls so far. The next poll may run on another CPU while one counts itself. */
+static atomic64_t napi_test_polls;
+
+/* The @op of bpf_kfunc_napi_test_ctl(), in its low byte */
+enum {
+	NAPI_TEST_DEL,		/* take the NAPI off the device */
+	NAPI_TEST_ADD,		/* put it back with its memory as it is: returns its ID */
+	NAPI_TEST_ADD_ZEROED,	/* put it back zeroed, as a driver that allocates its channels anew */
+	NAPI_TEST_MISS,		/* every other poll finds the NAPI scheduled once more */
+	NAPI_TEST_NO_MISS,
+	NAPI_TEST_POLLS,	/* returns the polls so far */
+	/*
+	 * A poll that was scheduled uses its budget as often as the upper half says. Then a
+	 * poll completes the NAPI. So whoever polls comes back at once, each time.
+	 */
+	NAPI_TEST_MORE,
+	/*
+	 * A poll whose completion fails stays in the driver for as many microseconds as the
+	 * upper half says. A driver does that if it still has something to do with its device
+	 * there: virtio-net masks the interrupt.
+	 */
+	NAPI_TEST_TAIL,
+	/* returns how often a poll began while another one was in the driver */
+	NAPI_TEST_OVERLAPS,
+	/*
+	 * Every poll receives packets from here on, and the flows start anew. The second byte
+	 * says which packets, NAPI_TEST_RX_*. The next 12 bits say how many a poll, and 0
+	 * means none. The top bit says which half of the flows.
+	 */
+	NAPI_TEST_RX,
+};
+
+/* What a poll receives */
+enum {
+	NAPI_TEST_RX_UDP,	/* datagrams, which GRO has no use for */
+	NAPI_TEST_RX_FLOW,	/* segments of one TCP flow in order: one is held, the others merged */
+	NAPI_TEST_RX_FLOWS,	/* one segment each of as many flows: each is held */
+	NAPI_TEST_RX_PUSH,	/* as FLOW, and the last segment ends the run: GRO flushes the flow */
+	NAPI_TEST_RX_SMALL,	/* datagrams in heads with almost no headroom */
+	NAPI_TEST_RX_CLONE,	/* datagrams whose head is shared with a clone */
+	NAPI_TEST_RX_FEW,	/* segments of four flows in turn: four are held, the others merged */
+};
+
+#define NAPI_TEST_RX_PAYLOAD	1000
+#define NAPI_TEST_RX_HLEN	(ETH_HLEN + sizeof(struct iphdr) + sizeof(struct tcphdr))
+
+static u32 napi_test_rx_kind, napi_test_rx_n, napi_test_rx_half;
+/* The next segment of the one flow, and of each of the other flows. Only the poll writes them. */
+static u32 napi_test_rx_seq, napi_test_rx_seqs[256];
+static u16 napi_test_rx_id;
+/* How many polls of a schedule use their budget, and how many of them are still to come */
+static u32 napi_test_more, napi_test_more_left;
+/* How long a poll stays in the driver after a completion that failed, in microseconds */
+static u32 napi_test_tail_us;
+/* A poll is in the driver, and how many polls began while one was there */
+static atomic_t napi_test_in_poll;
+static atomic64_t napi_test_overlaps;
+
+/*
+ * Receive one packet as a driver does for its NAPI: headers and payload in the head, the
+ * checksum verified by the device, and a hash. The packet is for another host, so the stack
+ * drops it at the end of the receive path.
+ */
+static void napi_test_rx_one(struct napi_struct *napi, u32 kind, u32 i, bool last)
+{
+	u32 flow = kind == NAPI_TEST_RX_FLOWS ? 1 + napi_test_rx_half * 128 + i % 128 :
+		   kind == NAPI_TEST_RX_FEW ? 1 + i % 4 : 0;
+	bool tcp = kind == NAPI_TEST_RX_FLOW || kind == NAPI_TEST_RX_FLOWS ||
+		   kind == NAPI_TEST_RX_PUSH || kind == NAPI_TEST_RX_FEW;
+	u32 *seq = flow ? &napi_test_rx_seqs[flow - 1] : &napi_test_rx_seq;
+	struct sk_buff *skb, *clone;
+	struct ethhdr *eth;
+	struct udphdr *uh;
+	struct tcphdr *th;
+	struct iphdr *iph;
+
+	if (kind == NAPI_TEST_RX_SMALL) {
+		skb = alloc_skb(NAPI_TEST_RX_HLEN + NAPI_TEST_RX_PAYLOAD + 8, GFP_ATOMIC);
+		if (skb)
+			skb_reserve(skb, 8);
+	} else {
+		skb = napi_alloc_skb(napi, NAPI_TEST_RX_HLEN + NAPI_TEST_RX_PAYLOAD);
+	}
+	if (!skb)
+		return;
+	eth = skb_put_zero(skb, NAPI_TEST_RX_HLEN + NAPI_TEST_RX_PAYLOAD);
+	eth->h_dest[0] = 0x02;
+	eth->h_dest[5] = 0x02;
+	eth->h_source[0] = 0x02;
+	eth->h_source[5] = 0x01;
+	eth->h_proto = htons(ETH_P_IP);
+	iph = (void *)(eth + 1);
+	iph->version = 4;
+	iph->ihl = 5;
+	iph->ttl = 64;
+	iph->frag_off = htons(IP_DF);
+	/* GRO merges the segments of a flow whose IP IDs count up. */
+	iph->id = htons(tcp ? *seq / NAPI_TEST_RX_PAYLOAD : napi_test_rx_id++);
+	iph->saddr = htonl(0x0a630001);
+	iph->daddr = htonl(0x0a630002);
+	if (tcp) {
+		iph->protocol = IPPROTO_TCP;
+		iph->tot_len = htons(sizeof(*iph) + sizeof(*th) + NAPI_TEST_RX_PAYLOAD);
+		th = (void *)(iph + 1);
+		th->source = htons(10000 + flow);
+		th->dest = htons(80);
+		th->seq = htonl(*seq);
+		th->ack_seq = htonl(1);
+		th->doff = 5;
+		th->ack = 1;
+		th->psh = kind == NAPI_TEST_RX_PUSH && last;
+		th->window = htons(1000);
+		*seq += NAPI_TEST_RX_PAYLOAD;
+	} else {
+		iph->protocol = IPPROTO_UDP;
+		iph->tot_len = htons(sizeof(*iph) + sizeof(*th) + NAPI_TEST_RX_PAYLOAD);
+		uh = (void *)(iph + 1);
+		uh->source = htons(10000);
+		uh->dest = htons(9);
+		uh->len = htons(sizeof(*th) + NAPI_TEST_RX_PAYLOAD);
+	}
+	iph->check = ip_fast_csum(iph, iph->ihl);
+	skb->protocol = eth_type_trans(skb, napi->dev);
+	skb->ip_summed = CHECKSUM_UNNECESSARY;
+	skb_set_hash(skb, 0x1000 + flow, PKT_HASH_TYPE_L4);
+	if (kind == NAPI_TEST_RX_CLONE) {
+		clone = skb_clone(skb, GFP_ATOMIC);
+		napi_gro_receive(napi, skb);
+		consume_skb(clone);
+		return;
+	}
+	napi_gro_receive(napi, skb);
+}
+
+static u32 napi_test_rx(struct napi_struct *napi)
+{
+	u32 kind = READ_ONCE(napi_test_rx_kind), n = READ_ONCE(napi_test_rx_n), i;
+
+	for (i = 0; i < n; i++)
+		napi_test_rx_one(napi, kind, i, i == n - 1);
+	return n;
+}
+
+static int napi_test_poll(struct napi_struct *napi, int budget)
+{
+	/* The work that was done, for the timers of GRO. It is less than the budget, to complete. */
+	int work;
+
+	if (atomic_xchg(&napi_test_in_poll, 1))
+		atomic64_inc(&napi_test_overlaps);
+	work = min_t(u32, napi_test_rx(napi), budget - 1);
+	if (napi_test_more_left) {
+		napi_test_more_left--;
+		atomic_set(&napi_test_in_poll, 0);
+		return budget;
+	}
+	napi_test_more_left = READ_ONCE(napi_test_more);
+	/*
+	 * An interrupt of the device while its NAPI is polled: the schedule sets
+	 * NAPI_STATE_MISSED, and napi_complete_done() schedules the NAPI for it.
+	 */
+	if (READ_ONCE(napi_test_miss) && !napi_test_missed) {
+		napi_test_missed = true;
+		napi_schedule(napi);
+	} else {
+		napi_test_missed = false;
+	}
+	if (!napi_complete_done(napi, work) && READ_ONCE(napi_test_tail_us))
+		udelay(READ_ONCE(napi_test_tail_us));
+	atomic_set(&napi_test_in_poll, 0);
+	atomic64_inc(&napi_test_polls);
+	if (wq_has_sleeper(&napi_test_wq))
+		wake_up(&napi_test_wq);
+	return work;
+}
+
+static netdev_tx_t napi_test_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	dev_kfree_skb(skb);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops napi_test_netdev_ops = {
+	.ndo_start_xmit = napi_test_xmit,
+};
+
+static void napi_test_remove(void)
+{
+	struct net_device *dev = napi_test_dev;
+
+	if (!dev)
+		return;
+	napi_test_dev = NULL;
+	if (napi_test_listed)
+		napi_disable(&napi_test);
+	napi_test_listed = false;
+	unregister_netdev(dev);
+	free_netdev(dev);
+}
+
+__bpf_kfunc_start_defs();
+
+/* Make the device if @up, or remove it. Returns its ifindex, 0 once it is gone, or an error. */
+__bpf_kfunc int bpf_kfunc_napi_test_dev(bool up)
+{
+	struct net_device *dev;
+	int ret = 0;
+
+	mutex_lock(&napi_test_mutex);
+	if (!up) {
+		napi_test_remove();
+	} else if (napi_test_dev) {
+		ret = napi_test_dev->ifindex;
+	} else {
+		dev = alloc_netdev(0, "napitest%d", NET_NAME_UNKNOWN, ether_setup);
+		ret = -ENOMEM;
+		if (dev) {
+			dev->netdev_ops = &napi_test_netdev_ops;
+			netif_napi_add(dev, &napi_test, napi_test_poll);
+			ret = register_netdev(dev);
+			if (ret) {
+				free_netdev(dev);
+			} else {
+				napi_enable(&napi_test);
+				napi_test_listed = true;
+				napi_test_dev = dev;
+				ret = dev->ifindex;
+			}
+		}
+	}
+	mutex_unlock(&napi_test_mutex);
+	return ret;
+}
+
+__bpf_kfunc u32 bpf_kfunc_napi_test_id(void)
+{
+	return napi_test.napi_id;
+}
+
+/*
+ * Schedule the NAPI @n times, each time after its last poll is over. Softirq polls before
+ * the schedule returns, and a thread polls when it gets to the NAPI. Returns the time that
+ * it took, in ns.
+ */
+__bpf_kfunc u64 bpf_kfunc_napi_test_run(u32 n)
+{
+	u64 polls, t0;
+	u32 i;
+
+	if (!napi_test_dev || !napi_test_listed)
+		return 0;
+	polls = atomic64_read(&napi_test_polls);
+	t0 = ktime_get_ns();
+	for (i = 0; i < n; i++) {
+		local_bh_disable();
+		napi_schedule(&napi_test);
+		local_bh_enable();
+		wait_event(napi_test_wq, atomic64_read(&napi_test_polls) > polls + i);
+		if (!(i & 0x3ff))
+			cond_resched();
+	}
+	return ktime_get_ns() - t0;
+}
+
+/* What a driver does with its NAPI beside the poll. @op is one of NAPI_TEST_*. */
+__bpf_kfunc s64 bpf_kfunc_napi_test_ctl(u32 op)
+{
+	s64 ret = 0;
+
+	mutex_lock(&napi_test_mutex);
+	if (!napi_test_dev) {
+		ret = -ENODEV;
+		goto out;
+	}
+	switch (op & 0xff) {
+	case NAPI_TEST_MORE:
+		/* No poll is on its way: a task schedules the NAPI and waits for the poll. */
+		napi_test_more_left = op >> 16;
+		WRITE_ONCE(napi_test_more, op >> 16);
+		break;
+	case NAPI_TEST_RX:
+		/* No poll is on its way, as above. */
+		napi_test_rx_n = 0;
+		napi_test_rx_seq = 1;
+		memset(napi_test_rx_seqs, 0, sizeof(napi_test_rx_seqs));
+		napi_test_rx_id = 1;
+		napi_test_rx_kind = op >> 8 & 0xff;
+		napi_test_rx_half = op >> 31;
+		WRITE_ONCE(napi_test_rx_n, op >> 16 & 0xfff);
+		break;
+	case NAPI_TEST_TAIL:
+		WRITE_ONCE(napi_test_tail_us, op >> 16);
+		break;
+	case NAPI_TEST_OVERLAPS:
+		ret = atomic64_read(&napi_test_overlaps);
+		break;
+	case NAPI_TEST_DEL:
+		if (!napi_test_listed)
+			break;
+		napi_disable(&napi_test);
+		netif_napi_del(&napi_test);
+		napi_test_listed = false;
+		break;
+	case NAPI_TEST_ADD:
+	case NAPI_TEST_ADD_ZEROED:
+		if (napi_test_listed) {
+			ret = -EBUSY;
+			break;
+		}
+		if ((op & 0xff) == NAPI_TEST_ADD_ZEROED)
+			memset(&napi_test, 0, sizeof(napi_test));
+		netif_napi_add(napi_test_dev, &napi_test, napi_test_poll);
+		napi_enable(&napi_test);
+		napi_test_listed = true;
+		ret = napi_test.napi_id;
+		break;
+	case NAPI_TEST_MISS:
+	case NAPI_TEST_NO_MISS:
+		WRITE_ONCE(napi_test_miss, (op & 0xff) == NAPI_TEST_MISS);
+		break;
+	case NAPI_TEST_POLLS:
+		ret = atomic64_read(&napi_test_polls);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+out:
+	mutex_unlock(&napi_test_mutex);
+	return ret;
+}
+
+__bpf_kfunc_end_defs();
+
 BTF_KFUNCS_START(bpf_testmod_common_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_dev, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_id)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_kfunc_napi_test_ctl, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_iter_testmod_seq_new, KF_ITER_NEW)
 BTF_ID_FLAGS(func, bpf_iter_testmod_seq_next, KF_ITER_NEXT | KF_RET_NULL)
 BTF_ID_FLAGS(func, bpf_iter_testmod_seq_destroy, KF_ITER_DESTROY)
@@ -1061,6 +1644,9 @@ BTF_ID_FLAGS(func, bpf_iter_testmod_current_next,
 	     KF_ITER_NEXT | KF_RET_NULL | KF_ITER_RET_INDEPENDENT)
 BTF_ID_FLAGS(func, bpf_iter_testmod_current_destroy, KF_ITER_DESTROY)
 BTF_ID_FLAGS(func, bpf_kfunc_common_test)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_frames)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_frames_release, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_kfunc_coro_frames_stack)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_arg_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_cap_test)
 BTF_ID_FLAGS(func, bpf_kfunc_arena_cap_nullable_test)
@@ -2034,6 +2620,85 @@ BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg_legacy, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg_legacy_impl)
 BTF_ID_FLAGS(func, bpf_kfunc_trigger_ctx_check)
+/* The path "testmod_job", see bpf_testmod_graph.c */
+BTF_ID_FLAGS(func, bpf_testmod_job_prepare)
+BTF_ID_FLAGS(func, bpf_testmod_job_try_prepare)
+BTF_ID_FLAGS(func, bpf_testmod_job_pin)
+BTF_ID_FLAGS(func, bpf_testmod_job_unpin)
+BTF_ID_FLAGS(func, bpf_testmod_job_id)
+BTF_ID_FLAGS(func, bpf_testmod_job_tid)
+BTF_ID_FLAGS(func, bpf_testmod_job_defer, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_hand, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_cont_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_send, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_hold)
+BTF_ID_FLAGS(func, bpf_testmod_job_sync, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_flush, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_result)
+BTF_ID_FLAGS(func, bpf_testmod_job_pending)
+BTF_ID_FLAGS(func, bpf_testmod_job_run_other, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_wait, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_job_rest, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_hand_slow, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_slow_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_slow_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_send_slow, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_slow_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_job_sys_slow_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_job_open, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_testmod_job_work, KF_CORO_ENQ)
+/* The path "testmod_turn", see bpf_testmod_graph.c */
+BTF_ID_FLAGS(func, bpf_testmod_turn_open, KF_ACQUIRE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_wait, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_turn_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_turn_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_turn_mark)
+BTF_ID_FLAGS(func, bpf_testmod_turn_unmark)
+BTF_ID_FLAGS(func, bpf_testmod_turn_result)
+/* The path "testmod_item", see bpf_testmod_item.c */
+BTF_ID_FLAGS(func, bpf_testmod_item_id)
+BTF_ID_FLAGS(func, bpf_testmod_item_nap, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_busy)
+BTF_ID_FLAGS(func, bpf_testmod_item_lend)
+BTF_ID_FLAGS(func, bpf_testmod_item_shelve, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_shelf_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_shelf_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_hosted, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_batch_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk_hosted, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk_next,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_testmod_item_desk_drop, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_abandon, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_testmod_item_run, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_result)
+BTF_ID_FLAGS(func, bpf_testmod_item_live_nr)
+BTF_ID_FLAGS(func, bpf_testmod_item_waiting)
+BTF_ID_FLAGS(func, bpf_testmod_item_open, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_close_async)
+BTF_ID_FLAGS(func, bpf_testmod_item_closing)
+BTF_ID_FLAGS(func, bpf_testmod_item_closing_nap, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_item_closed)
+BTF_ID_FLAGS(func, bpf_testmod_item_take_back)
 BTF_KFUNCS_END(bpf_testmod_check_kfunc_ids)
 
 static int bpf_testmod_ops_init(struct btf *btf)
@@ -2628,6 +3293,9 @@ static struct bpf_struct_ops testmod_multi_st_ops = {
 
 extern int bpf_fentry_test1(int a);
 
+#include "bpf_testmod_graph.c"
+#include "bpf_testmod_item.c"
+
 static int bpf_testmod_init(void)
 {
 	const struct btf_id_dtor_kfunc bpf_testmod_dtors[] = {
@@ -2644,11 +3312,21 @@ static int bpf_testmod_init(void)
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_testmod_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &bpf_testmod_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &bpf_testmod_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SCHED_CLS,
+					       &bpf_testmod_coro_suspend_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
+					       &bpf_testmod_coro_suspend_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					       &bpf_testmod_coro_suspend_kfunc_set);
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
+					       &bpf_testmod_coro_kept_kfunc_set);
 	ret = ret ?: register_bpf_struct_ops(&bpf_bpf_testmod_ops, bpf_testmod_ops);
 	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_ops2, bpf_testmod_ops2);
 	ret = ret ?: register_bpf_struct_ops(&bpf_testmod_ops3, bpf_testmod_ops3);
 	ret = ret ?: register_bpf_struct_ops(&testmod_st_ops, bpf_testmod_st_ops);
 	ret = ret ?: register_bpf_struct_ops(&testmod_multi_st_ops, bpf_testmod_multi_st_ops);
+	ret = ret ?: bpf_testmod_job_init();
+	ret = ret ?: bpf_testmod_item_init();
 	ret = ret ?: register_btf_id_dtor_kfuncs(bpf_testmod_dtors,
 						 ARRAY_SIZE(bpf_testmod_dtors),
 						 THIS_MODULE);
@@ -2677,6 +3355,8 @@ static int bpf_testmod_init(void)
 
 static void bpf_testmod_exit(void)
 {
+	napi_test_remove();
+
         /* Need to wait for all references to be dropped because
          * bpf_kfunc_call_test_release() which currently resides in kernel can
          * be called after bpf_testmod is unloaded. Once release function is
@@ -2690,6 +3370,10 @@ static void bpf_testmod_exit(void)
 	tasklet_kill(&ctx_check_tasklet);
 
 	bpf_kfunc_close_sock();
+	/* The program of a frame that is kept or queued is held, and holds this module. */
+	flush_work(&bpf_testmod_coro_work);
+	bpf_testmod_job_exit();
+	bpf_testmod_item_exit();
 	sysfs_remove_bin_file(kernel_kobj, &bin_attr_bpf_testmod_file);
 	unregister_bpf_testmod_uprobe();
 }

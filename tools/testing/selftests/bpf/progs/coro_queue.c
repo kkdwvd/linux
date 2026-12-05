@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The keeper of a queue of a computation graph, see <linux/bpf_coro_queue.h>. The path
+ * "testmod_item" of bpf_testmod has three queues that the keeper keeps, "shelf", "batch" and
+ * "desk", see test_kmods/bpf_testmod_item.c. The member start() suspends an item into one of
+ * them. Syscall programs that are bound to the member take the continuations out, and resume
+ * or drop them. See prog_tests/coro_queue.c.
+ */
+#include <vmlinux.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "bpf_misc.h"
+#include "bpf_experimental.h"
+#include "../test_kmods/bpf_testmod.h"
+#include "../test_kmods/bpf_testmod_kfunc.h"
+
+extern void *bpf_coro_frame_alloc(__u64 size, void *ctx) __ksym;
+extern void bpf_coro_frame_free(void *frame) __ksym;
+extern void *bpf_kfunc_call_test_coro_host(__u64 size, struct bpf_coro_test_host *host) __ksym;
+extern void *bpf_kfunc_call_test_coro_host_bare(__u64 size,
+						struct bpf_coro_test_host *host) __ksym;
+
+char _license[] SEC("license") = "GPL";
+
+/* What a compiler emits for a coroutine handle: the functions are in the frame. */
+#define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
+#define coro_destroy(coro)	((void (*)(void *))((void **)(coro))[1])(coro)
+
+/* Where start() suspends an item, and what kind of frame the item gets. */
+enum {
+	WAY_SHELF,		/* a frame in the item, into the queue "shelf" */
+	WAY_SHELF_BARE,		/* a bare frame in the item, into the queue "shelf" */
+	WAY_BATCH,		/* a frame of the program, into the queue "batch" */
+	WAY_BATCH_HOSTED,	/* a frame in the item, into the queue "batch" */
+	WAY_DESK,		/* a frame of the program, into the queue "desk" */
+	WAY_DESK_HOSTED,	/* a frame in the item, into the queue "desk" */
+};
+
+__u32 way;
+__u32 item_id;
+/* The instance that a program takes a continuation out of. */
+__u32 key;
+/* The queue that waiting() and destroy_next() look at: a BPF_TESTMOD_ITEM_* queue. */
+__u32 queue;
+/* A program that takes a continuation out drops it, it does not call it. */
+bool drop_it;
+/*
+ * What the continuation of an item does when it is resumed the next time. It ends the item
+ * if this is 0.
+ */
+enum {
+	AGAIN_SAME = 1,		/* it suspends the item into its queue again */
+	AGAIN_MOVE,		/* it moves the item from its shelf into a batch */
+};
+
+__u32 again;
+/* The continuation of an item at a desk waits until the close of the queues has started. */
+bool wait_for_close;
+/* How far that close had come when the continuation went on, see bpf_testmod_item_closing(). */
+int closing_seen;
+/*
+ * How far it had come when the continuation had ended the item, and the program that called
+ * it was still in the read section of that call.
+ */
+int closing_after;
+/* The ids of the items that were resumed, in that order. */
+__u32 order[8];
+__u32 nr_resumed;
+__u64 declined, destroyed, destroyed_hosted, dropped;
+/* The destroy function of a frame in an item ends the item as done, and does not abandon it. */
+bool destroy_done;
+/*
+ * The keeper has an invocation of an item from its suspension until it ends, see
+ * bpf_testmod_item_busy(). How often start() found that it has one of a new item, and how
+ * often a function of a frame found that it has none.
+ */
+__u64 busy_at_start, idle_in_frame;
+
+/*
+ * The frame of an item, as a compiler lays out the frame of a coroutine: the resume
+ * function, the destroy function, and then what the coroutine keeps, which is the item.
+ */
+#define ITEM_FRAME_SIZE	24
+
+static __always_inline void item_note(struct bpf_testmod_item *item)
+{
+	__u32 n = nr_resumed;
+
+	if (!bpf_testmod_item_busy(item))
+		idle_in_frame++;
+	if (n < ARRAY_SIZE(order))
+		order[n] = bpf_testmod_item_id(item);
+	nr_resumed = n + 1;
+}
+
+/*
+ * The keeper takes back an item whose frame is the program's, or a program drops it. A
+ * program that holds the continuation can call this too.
+ */
+static __noinline __used void item_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	destroyed++;
+	if (!bpf_testmod_item_busy((struct bpf_testmod_item *)f[2]))
+		idle_in_frame++;
+	bpf_testmod_item_abandon((struct bpf_testmod_item *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/*
+ * A queue that programs resume wants a destroy function in every frame. The kernel does not
+ * call the one of a frame in an item: it ends such an item without the program. A program
+ * that holds the continuation can call it. The item is at the node that its queue resumes
+ * at then, so the function can end it with bpf_testmod_item_done(), like the resume
+ * function.
+ */
+static __noinline __used void item_destroy_hosted(void *frame)
+{
+	__u64 *f = frame;
+
+	destroyed_hosted++;
+	if (!bpf_testmod_item_busy((struct bpf_testmod_item *)f[2]))
+		idle_in_frame++;
+	if (destroy_done)
+		bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+	else
+		bpf_testmod_item_abandon((struct bpf_testmod_item *)f[2]);
+}
+
+/* The last continuation of an item whose frame is in the item. The frame goes with it. */
+static __noinline __used void item_ends_hosted(void *frame)
+{
+	__u64 *f = frame;
+
+	item_note((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+}
+
+/* The last continuation of an item with a frame of the program. */
+static __noinline __used void item_ends(void *frame)
+{
+	__u64 *f = frame;
+
+	item_note((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/*
+ * A syscall program took the item off its shelf and called it. The item ends, goes back on
+ * the shelf at the last level, or moves into the batch of its key.
+ */
+static __noinline __used void item_shelved(void *frame)
+{
+	__u64 *f = frame;
+	__u32 how = again;
+
+	again = 0;
+	item_note((struct bpf_testmod_item *)f[2]);
+	f[0] = (__u64)item_ends_hosted;
+	if (how == AGAIN_SAME &&
+	    bpf_testmod_item_shelve(frame, (struct bpf_testmod_item *)f[2], 2))
+		return;
+	if (how == AGAIN_MOVE) {
+		bpf_testmod_item_batch_hosted(frame, (struct bpf_testmod_item *)f[2]);
+		return;
+	}
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+}
+
+/* The same for an item out of a batch, with a frame of the program. */
+static __noinline __used void item_batched(void *frame)
+{
+	__u64 *f = frame;
+	__u32 how = again;
+
+	again = 0;
+	item_note((struct bpf_testmod_item *)f[2]);
+	if (how == AGAIN_SAME) {
+		f[0] = (__u64)item_ends;
+		bpf_testmod_item_batch(frame, (struct bpf_testmod_item *)f[2]);
+		return;
+	}
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/*
+ * A syscall program took the item from its desk and called it where it may sleep. The
+ * continuation sleeps: it waits for the close of the queues to start if the test wants that,
+ * and the item waits for a moment.
+ */
+static __noinline __used void item_at_desk(void *frame)
+{
+	__u64 *f = frame;
+
+	if (wait_for_close)
+		closing_seen = bpf_testmod_item_closing_nap();
+	item_note((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_nap((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+/* The same for a frame in the item. */
+static __noinline __used void item_at_desk_hosted(void *frame)
+{
+	__u64 *f = frame;
+
+	item_note((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_nap((struct bpf_testmod_item *)f[2]);
+	bpf_testmod_item_done((struct bpf_testmod_item *)f[2]);
+}
+
+/*
+ * The level of an item on its shelf is in its id. The shelf has three levels, so it declines
+ * an item whose id ends in 3.
+ */
+static __always_inline int shelve(struct bpf_testmod_item *item, bool bare)
+{
+	__u64 *f;
+
+	if (bare)
+		f = bpf_kfunc_call_test_coro_host_bare(ITEM_FRAME_SIZE, (void *)item);
+	else
+		f = bpf_kfunc_call_test_coro_host(ITEM_FRAME_SIZE, (void *)item);
+	if (!f) {
+		bpf_testmod_item_abandon(item);
+		return -1;
+	}
+	f[0] = (__u64)item_shelved;
+	f[1] = (__u64)item_destroy_hosted;
+	f[2] = (__u64)item;
+	/* The shelf does not take the item: it goes on in line, and ends here. */
+	if (!bpf_testmod_item_shelve(f, item, bpf_testmod_item_id(item) & 3)) {
+		declined++;
+		bpf_testmod_item_abandon(item);
+	}
+	return 0;
+}
+
+SEC("struct_ops/start")
+int BPF_PROG(item_start, struct bpf_testmod_item *item)
+{
+	__u64 *f;
+
+	if (bpf_testmod_item_busy(item))
+		busy_at_start++;
+	if (way == WAY_SHELF)
+		return shelve(item, false);
+	if (way == WAY_SHELF_BARE)
+		return shelve(item, true);
+	if (way == WAY_BATCH_HOSTED || way == WAY_DESK_HOSTED) {
+		f = bpf_kfunc_call_test_coro_host(ITEM_FRAME_SIZE, (void *)item);
+		if (!f) {
+			bpf_testmod_item_abandon(item);
+			return -1;
+		}
+		f[1] = (__u64)item_destroy_hosted;
+		f[2] = (__u64)item;
+		if (way == WAY_DESK_HOSTED) {
+			f[0] = (__u64)item_at_desk_hosted;
+			bpf_testmod_item_desk_hosted(f, item);
+			return 0;
+		}
+		bpf_testmod_item_lend(item);
+		f[0] = (__u64)item_ends_hosted;
+		bpf_testmod_item_batch_hosted(f, item);
+		return 0;
+	}
+	f = bpf_coro_frame_alloc(ITEM_FRAME_SIZE, NULL);
+	if (!f) {
+		bpf_testmod_item_abandon(item);
+		return -1;
+	}
+	f[1] = (__u64)item_destroy;
+	f[2] = (__u64)item;
+	if (way == WAY_DESK) {
+		f[0] = (__u64)item_at_desk;
+		bpf_testmod_item_desk(f, item);
+		return 0;
+	}
+	bpf_testmod_item_lend(item);
+	f[0] = (__u64)item_batched;
+	bpf_testmod_item_batch(f, item);
+	return 0;
+}
+
+SEC(".struct_ops.link")
+struct bpf_testmod_item_ops item_ops = {
+	.start = (void *)item_start,
+};
+
+/*
+ * Take an item off the shelf of @key and resume it, or drop it. The test binds this program
+ * to the member start(), whose frames it calls. Returns 1 if the shelf has nothing for it.
+ */
+SEC("syscall")
+int take_shelf(void *ctx)
+{
+	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
+
+	if (!cont)
+		return 1;
+	if (drop_it) {
+		dropped++;
+		bpf_testmod_item_shelf_drop(cont);
+		return 0;
+	}
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/* The same program, bound to nothing: the shelf has no frame that it may call. */
+SEC("syscall")
+int take_shelf_unbound(void *ctx)
+{
+	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
+
+	if (!cont)
+		return 1;
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+SEC("syscall")
+int take_batch(void *ctx)
+{
+	struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(key);
+
+	if (!cont)
+		return 1;
+	if (drop_it) {
+		dropped++;
+		bpf_testmod_item_batch_drop(cont);
+		return 0;
+	}
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return 0;
+}
+
+/*
+ * The same for the desk of @key. Its continuation may sleep, so the program calls it outside
+ * a read section of RCU.
+ */
+SEC("syscall")
+int take_desk(void *ctx)
+{
+	struct bpf_testmod_item_at_desk *cont = bpf_testmod_item_desk_next(key);
+
+	if (!cont)
+		return 1;
+	if (drop_it) {
+		dropped++;
+		bpf_testmod_item_desk_drop(cont);
+		return 0;
+	}
+	coro_resume(cont);
+	return 0;
+}
+
+/*
+ * Take an item out of @queue of @key, and call the destroy function of its frame and not the
+ * resume function. A destroy function does not sleep, also in a frame of a desk, so the call
+ * is in a read section of RCU. Returns 1 if the queue has nothing for the program.
+ */
+SEC("syscall")
+int destroy_next(void *ctx)
+{
+	if (queue == BPF_TESTMOD_ITEM_SHELF) {
+		struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
+
+		if (!cont)
+			return 1;
+		bpf_rcu_read_lock();
+		coro_destroy(cont);
+		bpf_rcu_read_unlock();
+	} else if (queue == BPF_TESTMOD_ITEM_BATCH) {
+		struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(key);
+
+		if (!cont)
+			return 1;
+		bpf_rcu_read_lock();
+		coro_destroy(cont);
+		bpf_rcu_read_unlock();
+	} else {
+		struct bpf_testmod_item_at_desk *cont = bpf_testmod_item_desk_next(key);
+
+		if (!cont)
+			return 1;
+		bpf_rcu_read_lock();
+		coro_destroy(cont);
+		bpf_rcu_read_unlock();
+	}
+	return 0;
+}
+
+/*
+ * Take an item off the shelf of @key, and have the queues closed while the program holds the
+ * continuation. Returns how far the close has come before the program resumes the item: it
+ * cannot be over. Returns -1 if the shelf has nothing.
+ *
+ * The continuation ends the item, and the keeper stops counting it in the kfunc that ends it.
+ * The close is not over then either: it waits for that kfunc, which is to say for the read
+ * section in which the program called the continuation.
+ */
+SEC("syscall")
+int close_with_handle(void *ctx)
+{
+	struct bpf_testmod_item_on_shelf *cont = bpf_testmod_item_shelf_next(key);
+	int closing;
+
+	if (!cont)
+		return -1;
+	bpf_testmod_item_close_async();
+	closing = bpf_testmod_item_closing();
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	closing_after = bpf_testmod_item_closing();
+	bpf_rcu_read_unlock();
+	return closing;
+}
+
+/* The same for an item out of the batch of @key. */
+SEC("syscall")
+int close_with_batch_handle(void *ctx)
+{
+	struct bpf_testmod_item_in_batch *cont = bpf_testmod_item_batch_next(key);
+	int closing;
+
+	if (!cont)
+		return -1;
+	bpf_testmod_item_close_async();
+	closing = bpf_testmod_item_closing();
+	bpf_rcu_read_lock();
+	coro_resume(cont);
+	bpf_rcu_read_unlock();
+	return closing;
+}
+
+/*
+ * The same for an item from the desk of @key. The program does not sleep with the
+ * continuation. The continuation sleeps while the queues close, see wait_for_close.
+ *
+ * The program calls the continuation in no read section of RCU. The close waits for the
+ * kfunc that ended the item all the same: it waits for the program, which may sleep.
+ */
+SEC("syscall")
+int close_with_desk_handle(void *ctx)
+{
+	struct bpf_testmod_item_at_desk *cont = bpf_testmod_item_desk_next(key);
+
+	if (!cont)
+		return -1;
+	bpf_testmod_item_close_async();
+	coro_resume(cont);
+	closing_after = bpf_testmod_item_closing();
+	return 0;
+}
+
+SEC("syscall")
+int run_item(void *ctx)
+{
+	return bpf_testmod_item_run(item_id);
+}
+
+SEC("syscall")
+int item_result(void *ctx)
+{
+	return bpf_testmod_item_result(item_id);
+}
+
+/* The number of items that have not ended. */
+SEC("syscall")
+int items_live(void *ctx)
+{
+	return bpf_testmod_item_live_nr();
+}
+
+/* The number of items that wait in the instance of @queue for @key. */
+SEC("syscall")
+int waiting(void *ctx)
+{
+	return bpf_testmod_item_waiting(queue, key);
+}
+
+/* Start the close of the queues. The test waits for it with queues_closed(). */
+SEC("syscall")
+int close_queues(void *ctx)
+{
+	bpf_testmod_item_close_async();
+	return 0;
+}
+
+SEC("syscall")
+int open_queues(void *ctx)
+{
+	bpf_testmod_item_open();
+	return 0;
+}
+
+/* How far the close has come that a program started. Returns 2 when it is over. */
+SEC("syscall")
+int queues_closed(void *ctx)
+{
+	return bpf_testmod_item_closed();
+}
+
+/* The module takes an item back by its object. Returns 1 if the item waited on a shelf. */
+SEC("syscall")
+int take_back_item(void *ctx)
+{
+	return bpf_testmod_item_take_back(item_id);
+}
