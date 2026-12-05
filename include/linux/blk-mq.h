@@ -1303,4 +1303,25 @@ static inline bool blk_rq_passthrough_stats(struct request *rq,
 		return false;
 	return true;
 }
+
+/*
+ * A request as the host of a BPF coroutine frame, see "Requests as coroutine frames" in
+ * block/blk-mq-bpf.c.
+ */
+
+/* What a request lends a frame: hash, rb_node and elv, which only an elevator uses. */
+#define BLK_MQ_RQ_FRAME	(offsetofend(struct request, elv) - offsetof(struct request, hash))
+
+/* The frame that @rq hosts. */
+static inline void *blk_mq_rq_frame(struct request *rq)
+{
+	return &rq->hash;
+}
+
+/* The request that hosts @frame, for a driver that gets the frame back from a program. */
+static inline struct request *blk_mq_frame_rq(void *frame)
+{
+	return container_of(frame, struct request, hash);
+}
+
 #endif /* BLK_MQ_H */
