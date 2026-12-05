@@ -433,6 +433,8 @@ static int get_release(struct bpf_verifier_env *env, const struct bpf_insn *insn
 	env->log.level = 0;
 	err = bpf_add_kfunc_call(env, insn->imm, insn->off);
 	err = err ?: bpf_fetch_kfunc_arg_meta(env, insn->imm, insn->off, &meta);
+	/* the pad calls it as code of @type */
+	err = err ?: bpf_kfunc_desc_as_state(env, insn->imm, insn->off);
 	env->log.level = log_level;
 	env->pad_prog_type = 0;
 	if (err == -ENOMEM)
