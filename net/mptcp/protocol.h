@@ -7,6 +7,8 @@
 #ifndef __MPTCP_PROTOCOL_H
 #define __MPTCP_PROTOCOL_H
 
+#include <linux/bpf_computation_graph.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/random.h>
 #include <net/tcp.h>
 #include <net/inet_connection_sock.h>
@@ -393,6 +395,10 @@ struct mptcp_sock {
 	u32		backlog_len;
 	u32		backlog_unaccounted;
 	u32		copy;		/* SOCK_COPY_CONF() of a send, 0 for none */
+	u8		take;		/* its sends leave the push to the takes of the subflows */
+	u8		take_sending;	/* the owner is in the send that started the takes, under
+					 * the data lock
+					 */
 };
 
 #define mptcp_data_lock(sk) spin_lock_bh(&(sk)->sk_lock.slock)
@@ -556,6 +562,39 @@ DECLARE_PER_CPU(struct mptcp_delegated_action, mptcp_delegated_actions);
 #define MPTCP_DELEGATE_SNDBUF		3
 
 #define MPTCP_DELEGATE_ACTIONS_MASK	(~BIT(MPTCP_DELEGATE_SCHEDULED))
+
+/* The takes of subflows, see net/mptcp/take.c. */
+
+/* The instances of the queue "take". A program names one by its index. */
+#define MPTCP_TAKE_QUEUES	256
+/* The largest coroutine frame that a subflow lends, in bytes, behind the
+ * header of the frame.
+ */
+#define MPTCP_TAKE_FRAME	56
+
+struct mptcp_subflow_context;
+
+/**
+ * struct bpf_mptcp_take_ops - an extension that places the takes of subflows
+ * @take: The kernel calls it with a subflow that the scheduler of a connection
+ *	picked, at the node "scheduled" of the path "mptcp_take". The program
+ *	suspends the take into a queue with bpf_mptcp_take_enqueue(), for a BPF
+ *	thread to push, or leaves the push to the caller with
+ *	bpf_mptcp_take_push().
+ *
+ * The member runs under the data lock of the connection, with bottom halves
+ * off. It does not sleep. net/mptcp/take_graph.h has the graph of the path.
+ */
+struct bpf_mptcp_take_ops {
+	void (*take)(struct mptcp_subflow_context *subflow);
+};
+
+/* The handle of a continuation that bpf_mptcp_take_dequeue() took out of the
+ * queue "take".
+ */
+struct bpf_mptcp_take_cont {
+};
+
 /* MPTCP subflow context */
 struct mptcp_subflow_context {
 	struct	list_head node;/* conn_list of subflows */
@@ -649,6 +688,12 @@ struct mptcp_subflow_context {
 	void	(*tcp_error_report)(struct sock *sk);
 
 	struct	rcu_head rcu;
+
+	/* The take of the subflow, see net/mptcp/take.c. */
+	struct	bpf_coro_link take_link;	/* its place in the queue "take" */
+	u64	bpf_take_frame[(BPF_CORO_FRAME_HDR + MPTCP_TAKE_FRAME) / sizeof(u64)];
+	u64	take_stamp;		/* when the take was suspended */
+	bool	take_handed;		/* the entry suspended the take, under the data lock */
 };
 
 static inline struct mptcp_subflow_context *
@@ -865,7 +910,49 @@ void mptcp_info2sockaddr(const struct mptcp_addr_info *info,
 			 struct sockaddr_storage *addr,
 			 unsigned short family);
 #ifdef CONFIG_BPF_SYSCALL
+/* The key of the path "mptcp_take", see take_graph.h. */
+DECLARE_BPF_COMPUTE_KEY(mptcp_take);
+
 void mptcp_set_copy(struct mptcp_sock *msk, u32 conf);
+void mptcp_set_take(struct mptcp_sock *msk, bool take);
+bool mptcp_take_enter(struct mptcp_subflow_context *subflow);
+void __mptcp_take_cancel(struct mptcp_subflow_context *subflow);
+void mptcp_subflow_take(struct mptcp_subflow_context *subflow);
+
+/* End the take of a subflow that leaves its connection, see __mptcp_take_cancel().
+ * A take is suspended by an entry and ended by a thread or by the keeper, which
+ * the detach of the extension waits for. So no subflow has a take while no
+ * program of the path is loaded, and the close of a subflow makes no call.
+ */
+static inline void mptcp_take_cancel(struct mptcp_subflow_context *subflow)
+{
+	if (bpf_compute_path_active(mptcp_take))
+		__mptcp_take_cancel(subflow);
+}
+
+/* Whether the sends of a connection leave their pushes to takes. They do not
+ * while no program of the path is loaded. No extension is attached then, and
+ * the sender would push for each subflow itself, behind the data lock and a
+ * walk of the subflows.
+ */
+static inline bool mptcp_takes(const struct mptcp_sock *msk)
+{
+	return bpf_compute_path_active(mptcp_take) && READ_ONCE(msk->take);
+}
+#else
+static inline bool mptcp_take_enter(struct mptcp_subflow_context *subflow)
+{
+	return false;
+}
+
+static inline void mptcp_take_cancel(struct mptcp_subflow_context *subflow)
+{
+}
+
+static inline bool mptcp_takes(const struct mptcp_sock *msk)
+{
+	return false;
+}
 #endif
 struct mptcp_sched_ops *mptcp_sched_find(const char *name);
 int mptcp_validate_scheduler(struct mptcp_sched_ops *sched);
