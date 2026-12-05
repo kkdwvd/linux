@@ -13,7 +13,9 @@
 #include <linux/sched.h>
 #include <linux/static_call.h>
 #include <net/gro.h>
+#include <net/hotdata.h>
 #include <net/net_namespace.h>
+#include <net/xdp.h>
 #include <trace/events/napi.h>
 
 #include "dev.h"
@@ -1810,4 +1812,205 @@ static int __init rx_ext_init(void)
 	return ret ?: register_bpf_struct_ops(&bpf_bpf_rx_ops, bpf_rx_ops);
 }
 late_initcall(rx_ext_init);
+
+/*
+ * The round.
+ *
+ * An XDP program that suspends a request parks its coroutine frame for an XDP program to
+ * resume, see bpf_coro_park_xdp(), and keeps it where it likes, in a map that it owns. Any XDP
+ * program that holds such a frame may resume it, see check_coro_callx(), but nothing calls one
+ * when no packet comes. The round is an XDP program that the kernel calls for that: one loaded
+ * with the attach type BPF_XDP_ROUND, and bound to the program that parks, see
+ * claim_coro_maps(), so that it can take the frames out of that one's maps. A link attaches it,
+ * one at a time, for every device.
+ *
+ * A program asks for the round with bpf_xdp_round_due(), and the kernel calls it once the poll
+ * of a NAPI on that CPU is over: in __napi_poll(), after the driver's poll, wherever that runs,
+ * with bottom halves off and the network context of the poll, as XDP programs run. So a
+ * request that the program suspended in a poll has its next turn right behind it, on the same
+ * CPU, with no thread to wake.
+ *
+ * A round may ask again, as a request that it resumed and that parked once more does, or one
+ * that left requests waiting. What arrives meanwhile is to have its turn before the next round,
+ * so the kernel keeps the poll owed: where the driver let the NAPI go, it schedules it again,
+ * softirq polls it once more, and the next round runs behind that poll. Where nothing arrived,
+ * that poll would find nothing and cost the driver's completion again. In softirq the next
+ * round runs at once instead, NAPI_ROUND_AGAIN times at most and for no longer than softirq
+ * gives its polls, netdev_budget_usecs, and the poll is owed after that. Between two rounds the
+ * kernel looks at what net_rx_action() and softirq would: a NAPI on the CPU's poll list, where
+ * an interrupt puts the NAPI that it schedules and raises no softirq while net_rx_action() runs;
+ * the NAPI that was polled scheduled again; a task that wants the CPU, as the thread of a
+ * threaded NAPI that an arrival woke. NAPIs that net_rx_action() took off the list before this
+ * poll, and has not polled yet, are its own to know: they wait for the bound. In the thread of a
+ * threaded NAPI, or a BPF thread's poll, there is one round after a poll, and the thread polls
+ * its NAPI again before the next: what arrives there, on the thread's NAPI, softirq does not see.
+ * All of it is softirq's time: under its budget, and on ksoftirqd when softirq goes there.
+ *
+ * The round's context is an XDP buffer with no packet in it, on a receive queue of
+ * blackhole_netdev that is not registered: nothing to read or move, no frame to take, no
+ * headroom to lend, and a device for what asks the context for one. It returns 0, and what it
+ * returns is not looked at. It cannot redirect, see xdp_func_proto(): there is no packet, and
+ * no driver that would carry out the verdict.
+ *
+ * The round is a hook in the poll, under napi_poll_hook_key: the kernel's own poll, compiled
+ * for a kernel with no hook, stays as it is.
+ */
+DEFINE_PER_CPU(bool, napi_round_due);
+/* rounds one behind the other where nothing arrives, see above */
+#define NAPI_ROUND_AGAIN	64
+static struct bpf_prog __rcu *napi_round_prog;
+static struct xdp_rxq_info napi_round_rxq;
+/* where the buffer of the round would be */
+static u8 napi_round_empty[sizeof(long)] __aligned(sizeof(long));
+
+/**
+ * napi_round_run - the round, after a poll
+ * @napi: the NAPI that was polled
+ * @completed: the driver let @napi go in its poll
+ *
+ * Bottom halves off, in the network context of the poll.
+ */
+void napi_round_run(struct napi_struct *napi, bool completed)
+{
+	struct softnet_data *sd = this_cpu_ptr(&softnet_data);
+	unsigned long until = 0;
+	unsigned int again = 0;
+	struct bpf_prog *prog;
+	struct xdp_buff xdp;
+
+	/* the round can change nothing of it, see above */
+	xdp_init_buff(&xdp, 0, &napi_round_rxq);
+	xdp_prepare_buff(&xdp, napi_round_empty, 0, 0, true);
+	rcu_read_lock();
+	prog = rcu_dereference(napi_round_prog);
+	while (prog) {
+		__this_cpu_write(napi_round_due, false);
+		bpf_prog_run(prog, &xdp);
+		/* asks again, and the driver let the NAPI go: in softirq and with nothing to do first, at once */
+		if (!__this_cpu_read(napi_round_due) || !completed || sd->in_napi_threaded_poll ||
+		    napi_is_scheduled(napi) || !list_empty(&sd->poll_list) || need_resched() ||
+		    ++again >= NAPI_ROUND_AGAIN)
+			break;
+		if (!until)
+			until = jiffies + usecs_to_jiffies(READ_ONCE(net_hotdata.netdev_budget_usecs));
+		else if (time_after_eq(jiffies, until))
+			break;
+	}
+	rcu_read_unlock();
+	/* The poll stays owed while the round asks: the backlog has no device and its own ways. */
+	if (__this_cpu_read(napi_round_due) && completed && napi->dev && !napi_is_scheduled(napi))
+		napi_schedule(napi);
+}
+
+static void napi_round_detach(struct bpf_link *link)
+{
+	mutex_lock(&napi_ext_mutex);
+	if (rcu_access_pointer(napi_round_prog) == link->prog) {
+		rcu_assign_pointer(napi_round_prog, NULL);
+		/* no round runs it any more, and none begins */
+		synchronize_rcu();
+		static_branch_dec(&napi_poll_hook_key);
+	}
+	mutex_unlock(&napi_ext_mutex);
+}
+
+static int napi_round_link_detach(struct bpf_link *link)
+{
+	napi_round_detach(link);
+	return 0;
+}
+
+static void napi_round_link_dealloc(struct bpf_link *link)
+{
+	kfree(link);
+}
+
+static const struct bpf_link_ops napi_round_link_ops = {
+	.release = napi_round_detach,
+	.detach = napi_round_link_detach,
+	.dealloc = napi_round_link_dealloc,
+};
+
+/**
+ * bpf_xdp_round_link_attach - attach the round
+ * @attr: a BPF_LINK_CREATE with the attach type BPF_XDP_ROUND, no target and no flags
+ * @prog: an XDP program loaded with that attach type, not bound to a device
+ *
+ * Returns the link's fd, -EBUSY while another round is attached.
+ */
+int bpf_xdp_round_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+{
+	struct bpf_link_primer primer;
+	struct bpf_link *link;
+	int err;
+
+	if (attr->link_create.target_fd || attr->link_create.flags ||
+	    prog->expected_attach_type != BPF_XDP_ROUND || bpf_prog_is_dev_bound(prog->aux))
+		return -EINVAL;
+	link = kzalloc(sizeof(*link), GFP_USER);
+	if (!link)
+		return -ENOMEM;
+	bpf_link_init(link, BPF_LINK_TYPE_XDP_ROUND, &napi_round_link_ops, prog, BPF_XDP_ROUND);
+	err = bpf_link_prime(link, &primer);
+	if (err) {
+		kfree(link);
+		return err;
+	}
+	mutex_lock(&napi_ext_mutex);
+	if (rcu_access_pointer(napi_round_prog)) {
+		err = -EBUSY;
+	} else {
+		napi_round_rxq.dev = blackhole_netdev;
+		static_branch_inc(&napi_poll_hook_key);
+		rcu_assign_pointer(napi_round_prog, prog);
+	}
+	mutex_unlock(&napi_ext_mutex);
+	if (err) {
+		bpf_link_cleanup(&primer);
+		return err;
+	}
+	return bpf_link_settle(&primer);
+}
+
+__bpf_kfunc_start_defs();
+
+/**
+ * bpf_xdp_round_due - ask for the round on this CPU
+ *
+ * The round runs once the poll that the caller is in is over, or behind the next poll on this
+ * CPU, see "The round" above. Any context; asking again before it runs asks for one round.
+ *
+ * Return: 0, or -ENOENT while no round is attached.
+ */
+__bpf_kfunc int bpf_xdp_round_due(void)
+{
+	if (!rcu_access_pointer(napi_round_prog))
+		return -ENOENT;
+	this_cpu_write(napi_round_due, true);
+	return 0;
+}
+
+__bpf_kfunc_end_defs();
+
+BTF_KFUNCS_START(napi_round_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_xdp_round_due)
+BTF_KFUNCS_END(napi_round_kfunc_ids)
+
+static const struct btf_kfunc_id_set napi_round_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &napi_round_kfunc_ids,
+};
+
+static int __init napi_round_init(void)
+{
+	return register_btf_kfunc_id_set(BPF_PROG_TYPE_XDP, &napi_round_kfunc_set);
+}
+late_initcall(napi_round_init);
 #endif /* CONFIG_BPF_JIT */
+
+#ifndef CONFIG_BPF_JIT
+int bpf_xdp_round_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+{
+	return -EOPNOTSUPP;
+}
+#endif
