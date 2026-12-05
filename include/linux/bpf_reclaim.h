@@ -155,6 +155,8 @@ enum bpf_reclaim_stat {
 	 * that the RELOCK_ counters, TAKEN_BACK, EXPIRED, DROPPED and GATHER_DECLINED count.
 	 */
 	BPF_RECLAIM_STAT_DESTROYED,
+	/* Requests whose destroy function the kernel ran: a worker dropped their handle. */
+	BPF_RECLAIM_STAT_REQUESTS_DESTROYED,
 	BPF_RECLAIM_STAT_NR,
 };
 

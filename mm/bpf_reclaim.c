@@ -799,14 +799,32 @@ static void reclaim_ext_request_free(struct reclaim_ext_request *req)
 }
 
 /*
- * The keeper gives a request back that waited in the queue "scan": the extension is going
- * away. It is handed back.
+ * The keeper gives a request back: it waited in the queue "scan" when the extension went
+ * away, or a worker dropped its handle. It is handed back.
+ *
+ * For a handle that a worker dropped, the destroy function of the frame runs here: this is
+ * the work of the keeper, in a kernel thread and outside any program, and
+ * bpf_reclaim_scan_drop() kept the program of the frame. The destroy function was verified
+ * at "requested", in a task, as code that does not sleep. It ends the request with
+ * bpf_reclaim_scan_done(), which frees it: a request that ends at "requested" is handed
+ * back, so the end is the drop of the queue.
+ *
+ * A request that waited has no destroy function run. Its frame is in the request and holds
+ * nothing else, so it ends with the request. The keeper holds the program of such a frame
+ * while it waits and puts it before it calls this, so the code of the frame may be gone.
  */
 static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				     enum bpf_coro_queue_cause cause)
 {
+	struct reclaim_ext_request *req = container_of(link, struct reclaim_ext_request, link);
+
 	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK]);
-	reclaim_ext_request_free(container_of(link, struct reclaim_ext_request, link));
+	if (cause == BPF_CORO_QUEUE_DROP) {
+		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_DESTROYED]);
+		bpf_coro_destroy((void *)req->frame + BPF_CORO_FRAME_HDR);
+		return;
+	}
+	reclaim_ext_request_free(req);
 }
 
 /* The request of @link waits in the queue. It takes the pages of the next one. */
@@ -1479,19 +1497,22 @@ __bpf_kfunc struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(u32 key,
  * bpf_reclaim_scan_drop - give a continuation back that the program did not call
  * @cont: the handle
  *
- * The request is handed back: the kernel frees it, and its own enforcement of memory.high
- * holds for the memcg again. It does not sleep, so a landing pad can call it.
+ * The request is handed back. The kernel runs the destroy function of the frame in a kernel
+ * thread, with the request at "requested", and the destroy function ends the request. The
+ * kernel's own enforcement of memory.high holds for the memcg again. The call does not
+ * sleep, so a landing pad can call it.
  */
 __bpf_kfunc void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont)
 {
 	struct reclaim_ext_request *req = (void *)cont - BPF_CORO_FRAME_HDR -
 					  offsetof(struct reclaim_ext_request, frame);
 
-	/* The frames of the queue are all in requests, so the drop is in line, like an end. */
-	if (WARN_ON_ONCE(!bpf_coro_queue_done(&req->link)))
-		return;
-	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK]);
-	reclaim_ext_request_free(req);
+	/*
+	 * A kfunc runs inside a program and cannot destroy a frame, so the work of the keeper
+	 * does, see reclaim_ext_scan_dropped(). The program of the frame is kept until then.
+	 */
+	bpf_coro_keep(cont);
+	bpf_coro_queue_drop(&req->link);
 }
 
 /**

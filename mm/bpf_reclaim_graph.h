@@ -142,7 +142,11 @@
  * A request holds nothing, so it waits for as long as it takes. A request that a worker
  * drops with bpf_reclaim_scan_drop(), and one that waits when the extension goes away, are
  * handed back: the kernel frees them, and its own enforcement of memory.high holds for the
- * memcg again.
+ * memcg again. For a request that a worker drops, the kernel runs the destroy function of
+ * the frame first, in a kernel thread, with the request at "requested": the worker holds
+ * the code of the frame, so it is there. The destroy function ends the request. For a
+ * request that the keeper takes back while it waits, no code of the program runs: the frame
+ * is in the request and holds nothing else, and the keeper has let go of its program.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graphs, see scripts/Makefile.computation_graph.
