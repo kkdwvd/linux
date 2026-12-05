@@ -78,7 +78,9 @@
  *   where bpf_tcp_tx_enqueue() names no queue.
  * - Taking back. The frame holds nothing but its socket. So the kernel ends a pending
  *   invocation without the program: it forgets the frame and pushes. It does so for a
- *   lease that ran out and for a continuation that an executor drops.
+ *   lease that ran out, for a continuation that an executor drops, and for every pending
+ *   push when the extension is detached. A detach also waits for the continuations that
+ *   executors have in their hands.
  *
  * Unwinding. Where the kernel stops push() or a continuation, a landing pad in the text of
  * the program ends the invocation with bpf_tcp_tx_push(): the caller pushes at "owed", and
@@ -217,9 +219,9 @@ void tcp_bpf_tx_ext_free(struct sock *sk)
 }
 
 /*
- * The keeper gives a push back: its lease ran out, or an executor dropped its
- * continuation. The drop path of the queue hands the push back, so the kernel pushes here,
- * in a kworker, as the owner of the push would have.
+ * The keeper gives a push back: its lease ran out, an executor dropped its continuation,
+ * or the extension is detached. The drop path of the queue hands the push back, so the
+ * kernel pushes here, in a kworker, as the owner of the push would have.
  */
 static void tcp_tx_ext_handback(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				enum bpf_coro_queue_cause cause)
@@ -451,13 +453,16 @@ static int bpf_tcp_tx_ops_validate(void *kdata)
 static int bpf_tcp_tx_ops_reg(void *kdata, struct bpf_link *link)
 {
 	struct bpf_tcp_tx_ops *ops = kdata;
-	int err = 0;
+	int i, err = 0;
 
 	mutex_lock(&tcp_tx_ext_mutex);
 	if (rcu_access_pointer(tcp_tx_ext_ops)) {
 		err = -EBUSY;
 		goto out;
 	}
+	/* A detach closes the instances. This also ends a stall that the last one left. */
+	for (i = 0; i < TCP_BPF_TX_QUEUES; i++)
+		bpf_coro_instance_open(&tcp_tx_ext_queues[i].inst);
 	/* Before a socket can enter. */
 	static_call_update(tcp_tx_ext_push_call, ops->push);
 	rcu_assign_pointer(tcp_tx_ext_ops, ops);
@@ -470,11 +475,20 @@ out:
 /* Take the extension off the path. With tcp_tx_ext_mutex. */
 static void tcp_tx_ext_detach(void)
 {
+	int i;
+
 	static_branch_disable(&tcp_tx_ext_key);
 	rcu_assign_pointer(tcp_tx_ext_ops, NULL);
 	/* No push() runs any more, and none begins. So nothing suspends into the queue. */
 	synchronize_rcu();
 	static_call_update(tcp_tx_ext_push_call, tcp_tx_ext_no_push);
+	/*
+	 * The programs go away. The kernel takes back every push that waits, and pushes.
+	 * It waits for the continuations that executors have in their hands: each is called
+	 * or dropped at once, because a program does not sleep with one.
+	 */
+	for (i = 0; i < TCP_BPF_TX_QUEUES; i++)
+		bpf_coro_instance_close(&tcp_tx_ext_queues[i].inst);
 }
 
 static void bpf_tcp_tx_ops_unreg(void *kdata, struct bpf_link *link)
