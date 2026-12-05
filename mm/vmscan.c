@@ -1515,8 +1515,9 @@ reclaim_ext_enter(struct reclaim_ext_call *call, struct folio *folio,
  * Stage (c) has a folio that waited for the flush with a frame of the
  * extension. Lock it again, and resume its code at "ready" if the folio is
  * still what the extension was given: reclaim_ext_takes(), and what stage
- * (c) checks before it writes. Otherwise the frame is forgotten, and the
- * kernel's path takes the folio.
+ * (c) checks before it writes. Otherwise the kernel takes the folio back:
+ * the destroy function of the frame runs, and the kernel's path takes the
+ * folio.
  */
 static noinline enum reclaim_ext_verdict
 reclaim_ext_resume(struct reclaim_ext_call *call, struct folio *folio,

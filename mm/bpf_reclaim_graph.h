@@ -28,7 +28,8 @@
  *	  of the batch, and the kernel resumes the frame in stage (c) at "ready". The
  *	  kfunc says how many folios the batch may have: it sets the size of a batch that
  *	  the folio opens, and can only lower the size of one that it joins. A folio that
- *	  has no flush to wait for waits with the batch like the others.
+ *	  has no flush to wait for waits with the batch like the others. The kfunc does
+ *	  not decline, and the frame has a destroy function.
  *	- bpf_reclaim_finish() gives the folio to the kernel's own path. It joins the
  *	  staged batch, and stage (c) writes and frees it after the flush of the batch.
  *	- bpf_reclaim_keep() puts the folio back on the LRU. The kernel flushes first.
@@ -58,8 +59,11 @@
  *
  * The queue "gather" has no kfunc that takes a frame out: the kernel resumes every frame
  * itself, after the flush. A folio that stage (c) cannot lock again, or that was mapped
- * again while it was unlocked, is not resumed. The kernel's path completes it, which is
- * the drop of the queue.
+ * again while it was unlocked, is not resumed. The kernel takes it back: the scanning task
+ * runs the destroy function of the frame, with the folio at "unmapped", and the kernel's
+ * path completes the folio, which is the drop of the queue. A frame that no folio hosts
+ * cannot wait in the batch. Its folio is dropped in the same way when folio() has returned,
+ * which is what the queue does with an invocation that it has no room for.
  *
  * The queue "exec" is the way of a folio to another task, for its write. The keeper of
  * the kernel keeps it, see <linux/bpf_coro_queue.h>, with one instance for each key from 0
@@ -75,7 +79,15 @@
  * queue for as long as it may hold its lock, 20 ms. Then the keeper gives it back to its
  * scan, and the queue of that key takes no folio until an executor serves it again. A
  * folio that an executor drops with bpf_reclaim_drop() goes back to its scan as well. All
- * of these are the drop of the queue: the kernel's path completes the folio.
+ * of these are the drop of the queue: the scanning task runs the destroy function of the
+ * frame at its join, with the folio at "ready", and the kernel's path completes the folio.
+ *
+ * A destroy function ends the folio with an end kfunc, as the verifier requires. For a
+ * folio that the kernel takes back, the end changes nothing: the drop of the queue decides.
+ * The destroy function does not sleep, so it cannot write, and it cannot suspend. So every
+ * folio that a program suspended runs code of the program once more: its continuation, or
+ * its destroy function. The destroy function runs only where the kernel takes a folio back,
+ * and a folio that its code ends pays nothing for it.
  *
  * The staged batch and its stages are those of the series [1] [2]. A larger batch keeps more
  * folios locked for longer [3]. Earlier work batches the flush for a fixed number of folios
@@ -191,11 +203,13 @@ static const struct bpf_compute_resource reclaim_folio_res[] = {
 static const struct bpf_compute_queue reclaim_folio_queues[] = {
 	/*
 	 * The staged batch of the scanning task: stage (b) is one flush for all that wait.
-	 * 1024 is BPF_RECLAIM_GATHER_MAX, the largest batch that a folio can ask for.
+	 * 1024 is BPF_RECLAIM_GATHER_MAX, the largest batch that a folio can ask for. The
+	 * batch is flushed when it is full, so it has room for every folio with a frame of
+	 * its own. A frame that no folio hosts is dropped.
 	 */
 	[F_Q_GATHER] = BPF_COMPUTE_KERNEL_QUEUE("gather", RECLAIM_SCANNER,
 			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1024,
-			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
+			.full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_COMPLETE),
 	/*
 	 * The executors: one instance for each key. An instance takes 4096 folios, which is
 	 * the reserve of slots. Syscall programs serve it, in a task.
@@ -211,8 +225,7 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 	BPF_COMPUTE_OP("bpf_reclaim_flush", F_UNMAPPED, F_READY, .rel = BIT(F_TLB)),
 	/* Stage (b) for the batch: the folio waits for it, and goes on in stage (c). */
 	BPF_COMPUTE_ENQ("bpf_reclaim_gather", F_UNMAPPED, F_READY, F_Q_GATHER,
-			.rel = BIT(F_TLB),
-			.flags = BPF_COMPUTE_E_BATCHED | BPF_COMPUTE_E_DECLINES),
+			.rel = BIT(F_TLB), .flags = BPF_COMPUTE_E_BATCHED),
 	/* To an executor. Only the scanning task hands a folio over, so the join is its own. */
 	BPF_COMPUTE_ENQ("bpf_reclaim_enqueue", F_READY, F_READY, F_Q_EXEC,
 			.ctx = BPF_COMPUTE_CTX_SELF, .flags = BPF_COMPUTE_E_DECLINES),

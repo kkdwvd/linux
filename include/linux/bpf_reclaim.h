@@ -123,7 +123,7 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_FLUSHES_KEEP,	/* bpf_reclaim_keep() at "unmapped", before stage (b) */
 	BPF_RECLAIM_STAT_FRAMES,	/* frames that bpf_coro_frame_alloc_folio() gave */
 	BPF_RECLAIM_STAT_NO_SLOT,	/* and those that it did not have a slot for */
-	/* bpf_reclaim_gather() calls that declined: no folio hosts the frame. */
+	/* bpf_reclaim_gather() calls whose frame could not wait: no folio hosts it. */
 	BPF_RECLAIM_STAT_GATHER_DECLINED,
 	/* Continuations that the kernel resumed at "ready", after the flush of their batch. */
 	BPF_RECLAIM_STAT_RESUMED,
@@ -150,6 +150,11 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_REQUESTS_FOLDED,
 	/* Requests that were handed back: by scan(), by a worker, at the detach. */
 	BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK,
+	/*
+	 * Frames whose destroy function the kernel ran, because it took the folio back: those
+	 * that the RELOCK_ counters, TAKEN_BACK, EXPIRED, DROPPED and GATHER_DECLINED count.
+	 */
+	BPF_RECLAIM_STAT_DESTROYED,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -222,6 +227,9 @@ enum reclaim_ext_flush {
  * struct reclaim_ext_state - what the kernel knows about a folio that the extension has
  * @folio: the folio
  * @call: the shrink_folio_list() call that isolated it
+ * @refused: in the place of @call while @end is RECLAIM_EXT_END_REFUSED: the frame that
+ *	bpf_reclaim_gather() took and that cannot wait in the staged batch. The scanning
+ *	task destroys it when folio() has returned, and puts @call back first.
  * @node: the node of the path that the folio is at, see mm/bpf_reclaim_graph.h
  * @end: how the code ended the folio, an enum reclaim_ext_end. 0 while the code has it.
  * @write: what bpf_reclaim_write() left, an enum folio_write. Valid at the node "written".
@@ -235,7 +243,10 @@ enum reclaim_ext_flush {
  */
 struct reclaim_ext_state {
 	struct folio *folio;
-	struct reclaim_ext_call *call;
+	union {
+		struct reclaim_ext_call *call;
+		void *refused;
+	};
 	u8 node;
 	u8 end;
 	u8 write;
