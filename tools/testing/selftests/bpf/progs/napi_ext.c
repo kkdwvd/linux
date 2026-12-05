@@ -3,8 +3,9 @@
  * An extension on the path "napi", see net/core/napi_graph.h. The poll is a coroutine by
  * hand. Its frame is in the NAPI, the entry suspends it into the queue "softirq", and the
  * kernel resumes the continuation where softirq polls the NAPI. The continuation calls the
- * driver's poll. Or the entry ends the invocation and names the queue where the kernel
- * polls natively. See prog_tests/napi_ext.c.
+ * driver's poll. Or the entry suspends the poll into the queue "thread", and a program
+ * resumes the continuation, see progs/napi_ext_thread.h. Or the entry ends the invocation
+ * and names the queue where the kernel polls natively. See prog_tests/napi_ext.c.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -12,9 +13,11 @@
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 #include "napi_ext.h"
+#include "napi_ext_thread.h"
 
 extern void *bpf_coro_frame_alloc_napi(__u64 size, struct napi_struct *napi) __ksym;
 extern void bpf_napi_enqueue_softirq(void *frame) __ksym;
+extern bool bpf_napi_enqueue_thread(void *frame) __ksym;
 extern void bpf_napi_poll_native(struct napi_struct *napi) __ksym;
 extern int bpf_napi_poll_run(struct napi_struct *napi) __ksym;
 extern void bpf_napi_poll_at(struct napi_struct *napi, __u32 where) __ksym;
@@ -28,6 +31,13 @@ int where;
 int repoll_set;
 int repoll_mode;
 int repoll_where;
+/*
+ * Set by the test: what the continuation of a poll in the queue "thread" does. It polls,
+ * hands the poll back (MODE_HANDS_BACK), or is unwound (MODE_DIVES).
+ */
+int thread_cont;
+/* Set by the test: where the queue "thread" declines, the entry ends the poll natively. */
+int decline_native;
 
 /* Entries by reason. Of those, the ones in hard interrupt context and behind a thread's poll. */
 __u64 entries[2], hardirq, thread_repolls;
@@ -36,6 +46,15 @@ __u64 enqueued, resumed, polled, handed, native, no_frame, placed;
 __u64 softirq_destroyed;
 /* The work that bpf_napi_poll_run() returned, in sum */
 __u64 work;
+/*
+ * The queue "thread": the polls that it took and that it declined, the continuations that a
+ * program resumed and those of them that polled, and the frames whose destroy function a
+ * program called and those of them that polled. Then the task of the last continuation, and
+ * the continuations and destroy functions that softirq ran.
+ */
+__u64 thread_enqueued, declined, thread_resumed, thread_polled, destroyed, destroy_polled;
+__u32 thread_tid;
+__u64 thread_in_softirq;
 /* The NAPI of the last entry, and how far its frame is behind it */
 __u32 napi_id;
 __s64 frame_off;
@@ -92,6 +111,86 @@ static __noinline __used void poll_fn(void *frame)
 	__sync_fetch_and_add(&work, bpf_napi_poll_run((struct napi_struct *)f[2]));
 }
 
+/*
+ * The continuation at "due" of a poll that a program took out of the queue "thread". It is
+ * code of a syscall program: the task that called it runs it, with bottom halves off.
+ */
+static __noinline __used void thread_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&thread_resumed, 1);
+	thread_tid = bpf_get_current_pid_tgid();
+	if (bpf_in_serving_softirq())
+		__sync_fetch_and_add(&thread_in_softirq, 1);
+	if (f[3] == MODE_DIVES)
+		dives();
+	if (f[3] == MODE_HANDS_BACK) {
+		__sync_fetch_and_add(&handed, 1);
+		bpf_napi_poll_native((struct napi_struct *)f[2]);
+		return;
+	}
+	__sync_fetch_and_add(&thread_polled, 1);
+	__sync_fetch_and_add(&work, bpf_napi_poll_run((struct napi_struct *)f[2]));
+}
+
+/*
+ * A frame that waits for programs has a destroy function. The kernel does not call it: the
+ * frame is in the NAPI, and the kernel takes the poll back without the program. A program
+ * that holds the continuation can call it in place of the continuation. It finds the poll
+ * at "due" then, as the continuation does: it polls, or hands the poll back.
+ */
+static __noinline __used void thread_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&destroyed, 1);
+	if (bpf_in_serving_softirq())
+		__sync_fetch_and_add(&thread_in_softirq, 1);
+	if (f[3] == MODE_HANDS_BACK) {
+		bpf_napi_poll_native((struct napi_struct *)f[2]);
+		return;
+	}
+	__sync_fetch_and_add(&destroy_polled, 1);
+	__sync_fetch_and_add(&work, bpf_napi_poll_run((struct napi_struct *)f[2]));
+}
+
+/*
+ * Suspend the poll into the queue "thread". Where no thread takes it, the program has the
+ * NAPI and the frame still. It suspends the poll into the queue "softirq", or ends it
+ * natively.
+ */
+static __always_inline void enqueue_thread(struct napi_struct *napi)
+{
+	__u64 *f;
+
+	f = bpf_coro_frame_alloc_napi(32, napi);
+	if (!f) {
+		__sync_fetch_and_add(&no_frame, 1);
+		bpf_napi_poll_native(napi);
+		return;
+	}
+	f[0] = (__u64)thread_fn;
+	f[1] = (__u64)thread_destroy;
+	f[2] = (__u64)napi;
+	f[3] = thread_cont;
+	if (bpf_napi_enqueue_thread(f)) {
+		__sync_fetch_and_add(&thread_enqueued, 1);
+		return;
+	}
+	__sync_fetch_and_add(&declined, 1);
+	if (decline_native) {
+		bpf_napi_poll_native(napi);
+		return;
+	}
+	/* The destroy function that polls is for "due". The one of this frame is checked at "owed". */
+	f[0] = (__u64)poll_fn;
+	f[1] = (__u64)softirq_destroy;
+	f[3] = MODE_ENQUEUE;
+	__sync_fetch_and_add(&enqueued, 1);
+	bpf_napi_enqueue_softirq(f);
+}
+
 static __always_inline void enqueue(struct napi_struct *napi, int how)
 {
 	__u64 *f;
@@ -137,7 +236,12 @@ void BPF_PROG(schedule, struct napi_struct *napi, __u32 reason)
 		how = MODE_AT;
 		to = bpf_in_serving_softirq() ? BPF_NAPI_THREAD : BPF_NAPI_SOFTIRQ;
 	}
+	if (how == MODE_INSIDE_THREAD)
+		how = bpf_in_serving_softirq() ? MODE_THREAD : MODE_ENQUEUE;
 	switch (how) {
+	case MODE_THREAD:
+		enqueue_thread(napi);
+		return;
 	case MODE_NATIVE:
 		__sync_fetch_and_add(&native, 1);
 		bpf_napi_poll_native(napi);
