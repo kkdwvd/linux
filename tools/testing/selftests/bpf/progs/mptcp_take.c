@@ -216,10 +216,12 @@ static int worker(__u64 arg)
 }
 
 /*
- * Create and start a worker. The test binds this program to take(): the body of the worker
- * is code of this program, and it takes the frames of take() out.
+ * Create and start a worker. The body of the worker is code of this program, and it takes
+ * the frames of take() out. So the program names the program of take(): libbpf loads that
+ * one first, and binds this one to it.
  */
 SEC("syscall")
+__coro_prog(take_place)
 int create_worker(struct take_args *args)
 {
 	struct worker_slot *slot;

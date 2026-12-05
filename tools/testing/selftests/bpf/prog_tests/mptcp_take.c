@@ -638,7 +638,6 @@ void serial_test_mptcp_take(void)
 	int cg_fd, listen_fd = -1, tcp_listen = -1, i;
 	char byte;
 	struct netns_obj *netns = NULL;
-	struct bpf_program *exec;
 	struct mptcp_take *skel;
 
 	RUN_TESTS(mptcp_take_fail);
@@ -651,24 +650,14 @@ void serial_test_mptcp_take(void)
 	cg_fd = test__join_cgroup(CG_NAME);
 	if (!ASSERT_GE(cg_fd, 0, "join_cgroup"))
 		goto free;
-	skel = mptcp_take__open();
-	if (!ASSERT_OK_PTR(skel, "open"))
+	/*
+	 * The body of a worker calls the frames of take(). The program that creates the
+	 * workers names take() in its source, and the load binds the two.
+	 */
+	skel = mptcp_take__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_and_load"))
 		goto out;
 	t.skel = skel;
-	/*
-	 * The body of a worker calls the frames of take(), so the program that creates the
-	 * workers is bound to take(), and loaded after it.
-	 */
-	exec = skel->progs.create_worker;
-	if (!ASSERT_OK(bpf_program__set_load_strategy(exec, BPF_PROG_LOAD_STRATEGY_MANUAL),
-		       "set_load_strategy"))
-		goto out;
-	if (!ASSERT_OK(mptcp_take__load(skel), "load"))
-		goto out;
-	if (!ASSERT_OK(bpf_program__set_coro_prog_fd(exec, bpf_program__fd(skel->progs.take_place)),
-		       "set_coro_prog_fd") ||
-	    !ASSERT_OK(bpf_program__load(exec), "load create_worker"))
-		goto out;
 
 	skel->bss->queues[0] = Q0;
 	skel->bss->queues[1] = Q1;
