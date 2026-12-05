@@ -2414,61 +2414,18 @@ static bool nvme_xrp_go_on(struct bpf_xrp_req *req, struct nvme_ns *ns, bool fai
 }
 
 /*
- * The completion of a read of an XRP chain. It runs the XRP program of the bio on the
- * block, or resumes the coroutine frame that waits for the read. Unless the chain is over,
- * it then reads the next block with the same command, on the same queue and into the same
- * buffer, without the block layer. Returns true if the read goes on.
+ * Read the block at the byte offset @addr with the command of @rq again: the next read of an
+ * XRP chain, on the same queue and into the same buffer, without the block layer. @ns, @bio
+ * and @xrp are those of @rq. The caller has read them, and the completion reads nothing twice.
  */
-static bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *rq, __le16 status)
+static __always_inline void nvme_xrp_reissue(struct nvme_queue *nvmeq, struct request *rq,
+					     struct nvme_ns *ns, struct bio *bio,
+					     struct xrp_bio *xrp, u64 addr)
 {
 	struct nvme_iod *iod = blk_mq_rq_to_pdu(rq);
-	struct nvme_ns *ns = rq->q->queuedata;
-	struct bio *bio = rq->bio;
-	struct xrp_bio *xrp = bio->bi_xrp;
-	struct bpf_xrp_req *req = container_of(xrp, struct bpf_xrp_req, xrp);
-	bool failed = le16_to_cpu(status) >> 1;
-	void *frame = req->frame;
-	const void *block = NULL;
 	unsigned long flags;
 	sector_t sector;
-	u64 addr;
 
-	if (frame) {
-		/* The frame waits in "cq". Its continuation gets no block if the read failed. */
-		if (!failed)
-			block = req->buf ?: page_address(bio_first_page_all(bio));
-		req->frame = NULL;
-		nvme_xrp_run(req, frame, block);
-		if (!nvme_xrp_go_on(req, ns, failed))
-			return false;
-		addr = req->next;
-	} else {
-		struct bpf_xrp_kern ctx = {};
-		u32 ret;
-
-		/* Only read_xrp() has a program, and it runs until it takes the request. */
-		if (failed || req->rq || req->state != XRP_REQ_NEW)
-			return false;
-		ctx.data = page_address(bio_first_page_all(bio));
-		ctx.scratch = page_address(xrp->scratch_page);
-		ctx.req = req;
-		rcu_read_lock();
-		ret = bpf_prog_run(xrp->bpf_prog, &ctx);
-		rcu_read_unlock();
-		if (req->state != XRP_REQ_NEW) {
-			/* The program took the request, see bpf_xrp_req_from_ctx(). */
-			req->block = NULL;
-			if (!nvme_xrp_go_on(req, ns, false))
-				return false;
-			addr = req->next;
-		} else {
-			if (ret || ctx.done)
-				return false;
-			addr = ctx.next_addr[0];
-			if (addr & ((1ULL << ns->head->lba_shift) - 1))
-				return false;
-		}
-	}
 	sector = (addr >> SECTOR_SHIFT) + xrp->partition_start_sector;
 	xrp->count++;
 	bio->bi_iter.bi_sector = sector;
@@ -2479,7 +2436,102 @@ static bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *rq, __le
 	nvme_sq_copy_cmd(nvmeq, &iod->cmd);
 	nvme_write_sq_db(nvmeq, true);
 	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
+}
+
+/*
+ * The completion of a read that the frame of a coroutine waits for, in "cq". The frame is
+ * resumed, with no block if the read failed. Unless the chain is over, the driver then reads
+ * the block that the frame suspended into. Returns true if the read goes on.
+ */
+static noinline bool nvme_xrp_resubmit_frame(struct nvme_queue *nvmeq, struct request *rq,
+					     __le16 status)
+{
+	struct nvme_ns *ns = rq->q->queuedata;
+	struct bpf_xrp_req *req = container_of(rq->bio->bi_xrp, struct bpf_xrp_req, xrp);
+	bool failed = le16_to_cpu(status) >> 1;
+	void *frame = req->frame;
+	const void *block = NULL;
+
+	if (!failed)
+		block = req->buf ?: page_address(bio_first_page_all(rq->bio));
+	req->frame = NULL;
+	nvme_xrp_run(req, frame, block);
+	if (!nvme_xrp_go_on(req, ns, failed))
+		return false;
+	nvme_xrp_reissue(nvmeq, rq, ns, rq->bio, &req->xrp, req->next);
 	return true;
+}
+
+/*
+ * The XRP program of a read_xrp() took the request in this completion, see
+ * bpf_xrp_req_from_ctx(). Returns true if its frame waits for the block at req->next. Out of
+ * line: it happens once in a chain.
+ */
+static noinline bool nvme_xrp_taken(struct bpf_xrp_req *req, struct nvme_ns *ns)
+{
+	req->block = NULL;
+	return nvme_xrp_go_on(req, ns, false);
+}
+
+/*
+ * The completion of a read of a chain of read_xrp() that no frame waits for. The XRP program
+ * of the bio runs on the block. Unless it ends the chain, the driver reads the block that it
+ * names, or the block that its frame suspended into if it took the request. Returns true if
+ * the read goes on.
+ */
+static noinline bool nvme_xrp_resubmit_prog(struct nvme_queue *nvmeq, struct request *rq,
+					    __le16 status)
+{
+	struct nvme_ns *ns = rq->q->queuedata;
+	struct bio *bio = rq->bio;
+	struct xrp_bio *xrp = bio->bi_xrp;
+	struct bpf_xrp_req *req = container_of(xrp, struct bpf_xrp_req, xrp);
+	struct bpf_xrp_kern ctx = {};
+	u64 addr;
+	u32 ret;
+
+	/* Only read_xrp() has a program, and it runs until it takes the request. */
+	if (le16_to_cpu(status) >> 1 || req->rq || req->state != XRP_REQ_NEW)
+		return false;
+	ctx.data = page_address(bio_first_page_all(bio));
+	ctx.scratch = page_address(xrp->scratch_page);
+	ctx.req = req;
+	rcu_read_lock();
+	ret = bpf_prog_run(xrp->bpf_prog, &ctx);
+	rcu_read_unlock();
+	if (req->state != XRP_REQ_NEW) {
+		if (!nvme_xrp_taken(req, ns))
+			return false;
+		addr = req->next;
+	} else {
+		if (ret || ctx.done)
+			return false;
+		addr = ctx.next_addr[0];
+		if (addr & ((1ULL << ns->head->lba_shift) - 1))
+			return false;
+	}
+	nvme_xrp_reissue(nvmeq, rq, ns, bio, xrp, addr);
+	return true;
+}
+
+/*
+ * The completion of a read of an XRP chain. It resumes the coroutine frame that waits for
+ * the read, or runs the XRP program of the bio on the block. Unless the chain is over, the
+ * driver then reads the next block with the same command. Returns true if the read goes on.
+ *
+ * The two cases are functions of their own, and the completion has only the test between
+ * them. So a completion makes one call in either case, and a case does not pay for the stack
+ * of the other: the context of an XRP program is 264 bytes that are cleared for each run, and
+ * a frame needs none of it.
+ */
+static __always_inline bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *rq,
+					      __le16 status)
+{
+	struct bpf_xrp_req *req = container_of(rq->bio->bi_xrp, struct bpf_xrp_req, xrp);
+
+	if (req->frame)
+		return nvme_xrp_resubmit_frame(nvmeq, rq, status);
+	return nvme_xrp_resubmit_prog(nvmeq, rq, status);
 }
 
 static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
