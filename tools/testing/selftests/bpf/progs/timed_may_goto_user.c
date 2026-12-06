@@ -243,6 +243,54 @@ int spin_under_timer(void *ctx)
 }
 
 /*
+ * An async callback that never ends, while the prog that started it runs again and again on its
+ * cpu: in softirq, for each packet, when the prog is attached; here in the task of the test, which
+ * preempts the kworker of the callback. Each run is an invocation that interrupts the callback,
+ * and the callback is unwound when its own time is up, not 250 ms after the runs stop.
+ */
+struct interrupted_elem {
+	struct bpf_wq wq;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, int);
+	__type(value, struct interrupted_elem);
+} async_interrupted SEC(".maps");
+
+__u64 interrupted_began, interrupted_seen;
+int interrupted_runs;
+
+static int wq_interrupted_cb(void *map, int *key, void *val)
+{
+	interrupted_began = bpf_ktime_get_ns();
+	while (can_loop)
+		interrupted_seen = bpf_ktime_get_ns();
+	return 0;
+}
+
+SEC("tc")
+int wq_interrupted(void *ctx)
+{
+	struct interrupted_elem *e;
+	int key = 0;
+
+	/* a run while the callback spins */
+	if (interrupted_began) {
+		interrupted_runs++;
+		return 0;
+	}
+	e = bpf_map_lookup_elem(&async_interrupted, &key);
+	if (!e)
+		return 100;
+	if (bpf_wq_init(&e->wq, &async_interrupted, 0) ||
+	    bpf_wq_set_callback(&e->wq, wq_interrupted_cb, 0))
+		return 101;
+	return bpf_wq_start(&e->wq, 0) ? 102 : 0;
+}
+
+/*
  * Extension prog. A function that can unwind cannot be replaced: an extension ends in its main
  * prog. With a loop that may_goto stops that is replaced_global(). plain_global() cannot unwind.
  */

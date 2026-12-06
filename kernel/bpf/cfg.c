@@ -832,6 +832,154 @@ err_free:
 	return ret;
 }
 
+/* The subprog that the insn at @idx calls, if it never returns, see bpf_compute_might_return() */
+static const struct bpf_subprog_info *callee_never_returns(struct bpf_verifier_env *env, int idx)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[idx];
+	int callee;
+
+	if (!bpf_pseudo_call(insn))
+		return NULL;
+	callee = bpf_find_subprog(env, idx + insn->imm + 1);
+	if (callee < 0 || env->subprog_info[callee].might_return)
+		return NULL;
+	return &env->subprog_info[callee];
+}
+
+/* Is the insn at @idx a call of a subprog that never returns, see bpf_compute_might_return()? */
+bool bpf_call_never_returns(struct bpf_verifier_env *env, int idx)
+{
+	return callee_never_returns(env, idx);
+}
+
+/*
+ * Is the insn at @idx a call of a subprog that never returns and that comes back unwound or
+ * cancelled? A subprog that only traps does not come back at all, see subprog_might_return().
+ */
+bool bpf_call_only_unwinds(struct bpf_verifier_env *env, int idx)
+{
+	const struct bpf_subprog_info *callee = callee_never_returns(env, idx);
+
+	return callee && !callee->only_traps;
+}
+
+/*
+ * Might @subprog return to its caller? It does if a path from its first insn reaches an exit insn
+ * or an insn with a hidden exit, see bpf_insn_has_hidden_exit(). A path ends at unwind_exit, at a
+ * call of bpf_throw() or __bpf_trap(), and at a call of a subprog that never returns. After such a
+ * call the path continues only at the target of an unwind_goto of the program, where unwind_exit
+ * of the callee comes back. A cancellation adds no path: it enters no landing pad of the program.
+ *
+ * bpf_check_cfg() is more lenient. There the insn after such a call stays reachable, so that what
+ * a compiler leaves after a call that never returns is not rejected as unreachable code.
+ *
+ * A subprog that never returns 'only_traps' if no frame of it can be unwound or cancelled either:
+ * each of its paths ends at __bpf_trap() or at a call of such a subprog, and it has no loop and no
+ * other call into the program. A state that enters it gets to a trap, which is an error. So in a
+ * program that loads its calls are dead code.
+ */
+static bool subprog_might_return(struct bpf_verifier_env *env, int subprog,
+				 unsigned long *seen, int *stack)
+{
+	struct bpf_subprog_info *sub = &env->subprog_info[subprog];
+	struct bpf_insn *insns = env->prog->insnsi;
+	const struct bpf_subprog_info *callee;
+	struct bpf_iarray *succ;
+	int top = 0, t, i, pad;
+	bool traps = true;
+
+	bitmap_clear(seen, sub->start, sub[1].start - sub->start);
+	t = sub->start;
+	__set_bit(t, seen);
+	stack[top++] = t;
+	while (top) {
+		struct bpf_insn *insn;
+
+		t = stack[--top];
+		insn = &insns[t];
+		if (bpf_is_unwind_exit(insn)) {
+			traps = false;
+			continue;
+		}
+		if (insn->code == (BPF_JMP | BPF_EXIT) || bpf_insn_has_hidden_exit(insn))
+			return true;
+		if (bpf_is_trap_kfunc(insn))
+			continue;
+		callee = callee_never_returns(env, t);
+		if (callee) {
+			traps &= callee->only_traps;
+			if (!bpf_is_unwind_goto(&insns[t + 1]))
+				continue;
+			/* unwind_exit of the callee leads to the program's landing pad */
+			pad = t + 1 + bpf_jmp_offset(&insns[t + 1]) + 1;
+			if (!__test_and_set_bit(pad, seen))
+				stack[top++] = pad;
+			continue;
+		}
+		/* the kernel cancels the frame at bpf_throw(), and any other callee can unwind it */
+		if (bpf_is_throw_kfunc(insn) || bpf_pseudo_call(insn) || bpf_is_callx(insn) ||
+		    bpf_is_sync_callback_calling_insn(insn))
+			traps = false;
+		/* a call of bpf_throw() has no successor */
+		succ = bpf_insn_successors(env, t);
+		for (i = 0; i < succ->cnt; i++) {
+			/* a jump back can close a loop, in which the kernel can cancel the frame */
+			traps &= succ->items[i] > t;
+			if (__test_and_set_bit(succ->items[i], seen))
+				continue;
+			stack[top++] = succ->items[i];
+		}
+	}
+	sub->only_traps = traps;
+	return false;
+}
+
+/*
+ * Compute 'might_return' of every subprog. No subprog returns until a path shows that it does, and
+ * the subprogs are walked until nothing changes. Callees come first, so only a cycle of calls takes
+ * more than one walk. A subprog that stays unmarked never returns: it only throws, for example, or
+ * calls itself on every path. Of those, mark the ones that only trap ('only_traps').
+ */
+int bpf_compute_might_return(struct bpf_verifier_env *env)
+{
+	struct bpf_subprog_info *si = env->subprog_info;
+	int *stack, i, subprog, ret = 0;
+	bool changed, only_traps;
+	unsigned long *seen;
+
+	seen = bitmap_zalloc(env->prog->len, BPF_VERIFIER_GFP);
+	stack = kvmalloc_objs(*stack, env->prog->len, BPF_VERIFIER_GFP);
+	if (!seen || !stack) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < env->subprog_cnt; i++)
+		si[i].might_return = si[i].only_traps = false;
+	do {
+		changed = false;
+		/* a cycle of calls takes a round for each link */
+		ret = bpf_add_cost_and_check(env, env->cfg.cur_postorder, BPF_COST_SCAN);
+		if (ret)
+			goto out;
+		for (i = 0; i < env->subprog_cnt; i++) {
+			subprog = env->subprog_topo_order[i];
+			if (si[subprog].might_return)
+				continue;
+			only_traps = si[subprog].only_traps;
+			if (subprog_might_return(env, subprog, seen, stack)) {
+				si[subprog].might_return = true;
+				changed = true;
+			}
+			changed |= only_traps != si[subprog].only_traps;
+		}
+	} while (changed);
+out:
+	bitmap_free(seen);
+	kvfree(stack);
+	return ret;
+}
+
 struct dfs_state {
 	u32 traversed:1;
 	u32 next_succ:31;

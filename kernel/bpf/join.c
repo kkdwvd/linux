@@ -28,6 +28,48 @@ struct join {
 	int err;
 };
 
+/* A slot that a reference owns is no xreg: no dep is about it */
+#define JOIN_NO_XREG	U32_MAX
+
+/*
+ * How often a number in a slot that a reference owns is joined as it is before the bound that
+ * moved is widened, see join_slot_growth()
+ */
+#define BPF_SLOT_MAX_GROWTHS	16
+
+/*
+ * A slot that a reference owns can come around where no loop is. The continuation of a coroutine
+ * that suspends again is entered with what it left in the frame, see push_coro_resume_cb() in
+ * verifier.c, and the state at its entry is joined with the one that is there:
+ *
+ *	if (++f[2] < 3)				the test bounds the register, not the slot
+ *		keep(bpf_coro_park_xdp(f));	the continuation is entered with one more
+ *
+ * No header says that the number is on a cycle, and none has thresholds for it. Without an end
+ * the range grows by one with each walk of the continuation, until the pass is over its limit.
+ * So a number that has grown BPF_SLOT_MAX_GROWTHS times in the state that it is joined into
+ * is taken for one on such a cycle, and the bound that moved goes as far as it can, as at a
+ * header that has no threshold for it. A counter that the continuation tests before it stores
+ * it stays exact for that many walks.
+ */
+static void join_slot_growth(struct bpf_reg_state *dst, const struct bpf_reg_state *old)
+{
+	s64 min_threshold = S64_MIN, max_threshold = S64_MAX;
+
+	if (old->slot_grew < BPF_SLOT_MAX_GROWTHS) {
+		dst->slot_grew = old->slot_grew + 1;
+		return;
+	}
+	/* two pointers are compared by their offsets up to there */
+	if (dst->type != SCALAR_VALUE) {
+		if (reg_smax(dst) < BPF_MAX_VAR_OFF)
+			max_threshold = BPF_MAX_VAR_OFF - 1;
+		if (reg_smin(dst) > -BPF_MAX_VAR_OFF)
+			min_threshold = -BPF_MAX_VAR_OFF + 1;
+	}
+	scalar_widen(scalar_of(dst), scalar_of(old), min_threshold, max_threshold);
+}
+
 /*
  * A number can grow in each trip. The bound that moved goes to a threshold. The constants of
  * the loop give the thresholds:
@@ -60,7 +102,8 @@ static void join_range(struct join *j, struct bpf_reg_state *dst, const struct b
 			if (reg_smin(dst) > -BPF_MAX_VAR_OFF)
 				min_threshold = -BPF_MAX_VAR_OFF + 1;
 		}
-		in_deps = bpf_xreg_in_deps(j->env, j->dst, j->fr, j->xregno);
+		in_deps = j->xregno != JOIN_NO_XREG &&
+			  bpf_xreg_in_deps(j->env, j->dst, j->fr, j->xregno);
 		if (in_deps)
 			j->err = j->err ?: bpf_loop_collect_thresholds(j->env, loop);
 		/* at the constant or one before it, and the largest step or this step further */
@@ -79,6 +122,9 @@ static void join_range(struct join *j, struct bpf_reg_state *dst, const struct b
 		scalar_widen(scalar_of(dst), scalar_of(&old), min_threshold, max_threshold);
 out:
 		dst->grew_once = true;
+	} else if (!loop && j->xregno == JOIN_NO_XREG &&
+		   !scalar_equal(scalar_of(dst), scalar_of(&old))) {
+		join_slot_growth(dst, &old);
 	}
 	if (!bpf_scalar_subsumes(dst, &old) || !bpf_scalar_subsumes(dst, src))
 		scalar_set_unknown(scalar_of(dst));
@@ -236,6 +282,7 @@ int bpf_states_join(struct bpf_verifier_env *env, struct bpf_verifier_state *dst
 		    bool widen)
 {
 	struct join j = { .env = env, .dst = dst, .leftover_loop = leftover_loop, .widen = widen };
+	u32 i, k;
 
 	bpf_add_cost(env, bpf_xreg_cnt(dst), BPF_COST_XREG);
 	env->pkt_pair_cnt = 0;
@@ -246,6 +293,14 @@ int bpf_states_join(struct bpf_verifier_env *env, struct bpf_verifier_state *dst
 	for (j.fr = 0; j.fr <= dst->curframe; j.fr++)
 		join_func(&j, dst->frame[j.fr], src->frame[j.fr],
 			  bpf_frame_live_regs(env, dst, j.fr));
+	/*
+	 * The slots that a reference owns are joined like stack slots, see
+	 * bpf_reference_state.slots. The join_key has their number and their pointers.
+	 */
+	j.xregno = JOIN_NO_XREG;
+	for (i = 0; i < dst->acquired_refs; i++)
+		for (k = 0; k < dst->refs[i].nr_slots; k++)
+			join_slot(&j, &dst->refs[i].slots[k], &src->refs[i].slots[k]);
 	bpf_equations_post_join(env, dst, src);
 	dst->max_held_cnt = max(dst->max_held_cnt, src->max_held_cnt);
 	/*
