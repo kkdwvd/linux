@@ -37,7 +37,12 @@
  *    runs. Only an entry that gets the invocation and a queue that the kernel serves can
  *    provide them. A queue that programs resume cannot, and neither can a server: the
  *    verifier tracks the context of code, and such code would have the property for one
- *    invocation and act on another.
+ *    invocation and act on another. One member that gets no invocation can provide them:
+ *    an opener, which its entry marks. The properties describe the invocations that its
+ *    code opens, which enter the path inside the call that the code runs in. Its code has
+ *    no other invocation in line, because a continuation that it calls is code of its
+ *    queue. So an opener gets no invocation, and its path has an open. The mark is in the
+ *    entry and not in the path: a server of the same path does not get the properties.
  *
  * 5. Full queues. If a queue declines new invocations when it is full, the kfuncs that
  *    suspend into it must be able to decline. If it makes the caller wait, those kfuncs
@@ -125,6 +130,17 @@ static const char *compute_node_str(const struct bpf_computation_graph *g, u8 no
 static const char *compute_edge_str(const struct bpf_compute_edge *e)
 {
 	return e->kfunc ?: (e->kind == BPF_COMPUTE_PARK ? "park" : "a kernel operation");
+}
+
+/* Does a kfunc of the path open an invocation? */
+static bool compute_opens(const struct bpf_computation_graph *g)
+{
+	u32 i;
+
+	for (i = 0; i < g->nr_edges; i++)
+		if (g->edges[i].kind == BPF_COMPUTE_OPEN)
+			return true;
+	return false;
 }
 
 /* Does the edge move an invocation from one node to another? */
@@ -605,10 +621,20 @@ static void compute_check_entries(struct compute_check *c)
 			    !strcmp(n->ops, g->entries[j].ops) &&
 			    !strcmp(n->member, g->entries[j].member))
 				compute_bad(c, "%s.%s is listed as an entry twice", n->ops, n->member);
+		/* Rule 4: an opener has no invocation but those that its code opens. */
+		if (n->opener && n->node != BPF_COMPUTE_NONE)
+			compute_bad(c, "%s.%s is an opener, so it gets no invocation", n->ops,
+				    n->member);
+		if (n->opener && !compute_opens(g))
+			compute_bad(c, "%s.%s is an opener, but the path has no open", n->ops,
+				    n->member);
 		if (n->node == BPF_COMPUTE_NONE) {
-			/* Rule 4: the member gets no invocation that the properties could describe. */
-			if (n->ctx & BPF_COMPUTE_CTX_INVOCATION)
-				compute_bad(c, "%s.%s gets no invocation, so its context cannot have cpu, mm or self",
+			/*
+			 * Rule 4: the member gets no invocation. The properties can only describe
+			 * the invocations that the code of an opener opens.
+			 */
+			if ((n->ctx & BPF_COMPUTE_CTX_INVOCATION) && !n->opener)
+				compute_bad(c, "%s.%s gets no invocation and is no opener, so its context cannot have cpu, mm or self",
 					    n->ops, n->member);
 			continue;
 		}

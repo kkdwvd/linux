@@ -112,7 +112,9 @@ struct static_key_false;
  * invocation, and a queue that the kernel serves, can promise these properties: the kernel
  * knows which invocation it runs the code for. A queue that programs resume cannot promise
  * them, and neither can a server. A server would have the property for one invocation and
- * call the continuation of another.
+ * call the continuation of another. A member that is marked as an opener can promise them, see
+ * BPF_COMPUTE_OPENER: its code has no invocation in line but those that it opens, inside the
+ * call that it runs in.
  */
 #define BPF_COMPUTE_CTX_INVOCATION	\
 	(BPF_COMPUTE_CTX_CPU | BPF_COMPUTE_CTX_MM | BPF_COMPUTE_CTX_SELF)
@@ -401,8 +403,14 @@ struct bpf_compute_edge {
  *	invocation is the member's __ref argument of type pointer to @obj. There must be
  *	exactly one such argument.
  *	BPF_COMPUTE_NONE if the member gets no invocation. The kernel calls such a member to
- *	serve a queue, for example from a worker, and the entry only declares the context of
- *	that call.
+ *	serve a queue, for example from a worker, or to let it open its invocations, and
+ *	the entry only declares the context of that call.
+ * @opener: the member gets no invocation and opens its own with a BPF_COMPUTE_OPEN kfunc of
+ *	the path, which must have one. Only such a member can state properties of
+ *	BPF_COMPUTE_CTX_INVOCATION without an invocation: they hold for every invocation
+ *	that its code opens. Nothing checks that a marked member is no server of a queue,
+ *	because a server gets no invocation either: the subsystem marks no server, and
+ *	writes one with BPF_COMPUTE_SERVER().
  * @ctx: the context of the call
  *
  * A struct_ops member can be listed by one path only.
@@ -411,6 +419,7 @@ struct bpf_compute_entry {
 	const char *ops;
 	const char *member;
 	u8 node;
+	bool opener;
 	u32 ctx;
 };
 
@@ -647,6 +656,22 @@ struct bpf_computation_graph {
 		.member = _member,						\
 		.node = BPF_COMPUTE_NONE,					\
 		.ctx = (_ctx) + __BPF_COMPUTE_BAD((_ctx) & BPF_COMPUTE_CTX_INVOCATION), \
+	}
+
+/*
+ * The kernel calls @_ops.@_member without an invocation, in context @_ctx, and the code
+ * opens its invocations with a BPF_COMPUTE_OPEN kfunc of the path. @_ctx can have the
+ * properties of BPF_COMPUTE_CTX_INVOCATION, which then hold for every invocation that the
+ * code opens. The path must have an open. The entry is marked, so that no other member of
+ * the path can state these properties without an invocation.
+ */
+#define BPF_COMPUTE_OPENER(_ops, _member, _ctx)					\
+	{									\
+		.ops = _ops,							\
+		.member = _member,						\
+		.node = BPF_COMPUTE_NONE,					\
+		.opener = true,							\
+		.ctx = _ctx,							\
 	}
 
 /* The operation @_kfunc opens the invocations of the path @_child. Optional: .borrows. */

@@ -1035,8 +1035,9 @@ static void compute_show(struct seq_file *m, const struct bpf_computation_graph 
 			   test_bit(i, g->info->pad) ? " pad" : "");
 	}
 	for (i = 0, n = g->entries; i < g->nr_entries; i++, n++)
-		seq_printf(m, "  entry %s.%s at %s ctx=%s\n", n->ops, n->member,
-			   compute_node(g, n->node), bpf_compute_ctx_str(n->ctx, buf, sizeof(buf)));
+		seq_printf(m, "  entry %s.%s at %s ctx=%s%s\n", n->ops, n->member,
+			   compute_node(g, n->node), bpf_compute_ctx_str(n->ctx, buf, sizeof(buf)),
+			   n->opener ? " opener" : "");
 	for (i = 0, s = g->spawns; i < g->nr_spawns; i++, s++) {
 		seq_printf(m, "  spawn %s by %s", s->child, s->kfunc ?: "-");
 		if (!s->kfunc)
