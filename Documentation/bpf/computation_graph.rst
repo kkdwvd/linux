@@ -179,11 +179,14 @@ the time after the call.
 
 ``BPF_COMPUTE_CTX_CPU``, ``BPF_COMPUTE_CTX_MM`` and ``BPF_COMPUTE_CTX_SELF``
 describe one invocation: where it entered, and whether the call that brought
-it in still runs. ``BPF_COMPUTE_CTX_INVOCATION`` names the three. Only an
-entry that gets the invocation and a queue that the kernel serves can promise
-them, because there the kernel knows which invocation it runs the code for. A
-program queue and a server cannot promise them. A server would have the
-property for one invocation and then call the continuation of another.
+it in still runs. ``BPF_COMPUTE_CTX_INVOCATION`` names the three. An entry
+that gets the invocation and a queue that the kernel serves can promise them,
+because there the kernel knows which invocation it runs the code for. So can
+an entry that is marked as an opener, see 2.5: its code has no invocation in
+line but those that it opens, inside the call that it runs in. A program
+queue and a server cannot promise them, also in a path that has an opener. A
+server would have the property for one invocation and then call the
+continuation of another.
 
 A queue has ``BPF_COMPUTE_CTX_SELF`` if the entering task serves the queue
 itself before it returns, like a list that a scan fills and then walks. A
@@ -354,13 +357,24 @@ An edge can have three flags:
 An edge without a kfunc describes an operation that only the kernel runs. It
 is listed so that the graph knows which resources it acquires and releases.
 
-2.5 Entries and servers
------------------------
+2.5 Entries, servers and openers
+--------------------------------
 
 An entry names a struct_ops member that the kernel calls with an invocation.
 The invocation is the member's ``__ref`` argument that points to the object
 of the path. A server is a member that gets no invocation. The kernel calls
 it to serve a program queue, for example from a worker.
+
+An opener is a member that gets no invocation either: its code opens
+invocations with an open kfunc of the path, which the path must have.
+``BPF_COMPUTE_OPENER()`` writes its entry, and the entry carries the mark.
+Its context can have the properties of ``BPF_COMPUTE_CTX_INVOCATION``, which
+then hold for every invocation that its code opens. The mark is in the entry
+and not in the path, so only that member gets the properties. A server of the
+same path does not. Registration and the build refuse an opener that gets an
+invocation and an opener in a path that has no open. They cannot tell a
+server from an opener, because neither gets an invocation, so the subsystem
+marks no member that serves a queue.
 
 A program that is no struct_ops member has no entry. It gets an invocation
 from an open kfunc, see 2.4. A member can call an open kfunc too, to make a
@@ -435,7 +449,7 @@ registered.
 
 A program takes part in a path if one of these holds:
 
-- It is an entry or a server of the path.
+- It is an entry, an opener or a server of the path.
 - It calls a kfunc that is an edge of the path.
 - It is bound to a program that takes part, with ``coro_prog_fd`` or
   ``coro_prog_fds``. It calls the frames of that program.
@@ -522,13 +536,13 @@ hooks, and declares it in its other files with
 nothing, so the header of a graph can use them.
 
 The kernel counts the loaded programs that take part in the path by
-themselves: an entry or a server of the path, and a program that calls a
-kfunc that is an edge of the path or that the graph lists. A program counts
-once, from the moment the verifier sees that it takes part until the program
-is freed, also if its load fails. A program that is bound to such a program
-and an extension of one hold that program, so they are not counted. All of
-this happens when a program is loaded and when it is freed. A call of a
-kfunc and a resume count nothing.
+themselves: an entry, an opener or a server of the path, and a program that
+calls a kfunc that is an edge of the path or that the graph lists. A program
+counts once, from the moment the verifier sees that it takes part until the
+program is freed, also if its load fails. A program that is bound to such a
+program and an extension of one hold that program, so they are not counted.
+All of this happens when a program is loaded and when it is freed. A call of
+a kfunc and a resume count nothing.
 
 So the key is on while a program of the path may run, and it may be on
 when none is attached. The subsystem still tests its own state behind the
@@ -569,9 +583,11 @@ message. The rules are:
    counts for each instance of the queue, and for each object if the queue
    folds. A custom queue only takes invocations with an unlimited lease and
    has no levels.
-4. Only an entry that gets the invocation and a queue that the kernel serves
-   provide the properties of ``BPF_COMPUTE_CTX_INVOCATION``. A program queue
-   and a server do not.
+4. Only an entry that gets the invocation, a queue that the kernel serves,
+   and an entry that is marked as an opener provide the properties of
+   ``BPF_COMPUTE_CTX_INVOCATION``. An opener gets no invocation, and its path
+   has an open. A program queue and a server do not provide the properties,
+   also in a path that has an opener.
 5. If a full queue declines, its suspension kfuncs can decline. If it makes
    the caller wait, they are called in a task. The verifier also requires
    them to be ``KF_SLEEPABLE``.
@@ -778,8 +794,10 @@ The rules for the code of a queue are:
 - A kfunc runs inside a program, so it cannot destroy a frame itself. It
   puts the frame on a list with ``bpf_coro_destroy_later()``, and the queue
   destroys the list from its own context with ``bpf_coro_destroy_list()``.
-  The frame has the link, so this works when the queue is full and when no
-  memory is left.
+  The kernel may also destroy the list inside a kfunc of a member that is
+  marked as an opener, once the code that suspended the frame has returned to
+  that member, see the third case below. The frame has the link, so this
+  works when the queue is full and when no memory is left.
 - A dequeue kfunc hands a frame only to a program for which
   ``bpf_coro_resumed_by()`` returns true, and puts the program of the frame.
   The handle type is an empty struct, and the pointer is the frame.
@@ -817,9 +835,9 @@ The rules for the code of a queue are:
   continuation that suspends the invocation into such a kfunc again would
   nest without bound.
 
-A kfunc may still run frames of another path if it keeps both. It provides
+A kfunc may still run frames inside a program if it keeps both. It provides
 the context of their queue, or requires it from its caller. And the code
-that it runs cannot come back to it. There are two such cases:
+that it runs cannot come back to it. There are three such cases:
 
 - An operation of an opener may enter and serve its child path, see 2.6.
   Code of a child holds no invocation of the opener, so it cannot call the
@@ -828,9 +846,22 @@ that it runs cannot come back to it. There are two such cases:
 - A kfunc that a thread calls to poll a driver may resume the packets that
   the receive path held back during the poll. Code of the receive path
   cannot call the poll.
+- A kfunc of a member that is marked as an opener, see 2.5, may run frames
+  of its own path, if it takes what the member was entered with and no
+  invocation. The code that it runs holds an invocation and not that
+  argument, which no frame keeps, so it cannot call the kfunc. A kfunc that
+  resumes is sleepable if the continuations are, so its caller holds
+  nothing. A kfunc that only destroys may be called inside a section of its
+  caller: a destroy function does not sleep, begins and ends with nothing
+  held, and cannot suspend. In reclaim, ``bpf_reclaim_prepare_all()``
+  resumes the folios that wait for it, and ``bpf_reclaim_next()`` destroys
+  the frames that a queue refused, see Documentation/bpf/reclaim_graph.rst.
 
-The test module shows all of this except a host, see
-``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``.
+The test module shows the rules of this list. Its queues are in
+``tools/testing/selftests/bpf/test_kmods/bpf_testmod_graph.c``, and its hosts
+in ``bpf_testmod_item.c`` beside it, with the keeper. It has no kfunc that
+runs frames inside a program: it has graphs with an opener and with children
+only for the checks of registration. Reclaim has the third case.
 
 The keeper of a queue
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1214,7 +1245,10 @@ The properties of one invocation come from the kernel.
   context of code. So these properties hold only where the kernel runs code
   for one invocation that it knows: at an entry, and in a queue that the
   kernel serves. A server takes out the continuations of many invocations,
-  so its own context says nothing about theirs.
+  so its own context says nothing about theirs. An opener knows no
+  invocation either, but every invocation that its code holds entered inside
+  its call. Its entry carries the mark, so a server of the same path does
+  not get the properties.
 
 Leases and capacities are stated in the graph and enforced at run time.
   How long an invocation has waited and how many wait are facts of a run.
