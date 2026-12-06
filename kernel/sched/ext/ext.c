@@ -330,6 +330,55 @@ static void run_deferred(struct rq *rq);
 static bool task_dead_and_done(struct task_struct *p);
 static void scx_disable(struct scx_sched *sch, enum scx_exit_kind kind);
 
+/*
+ * Return true once @sch has failed, see scx_fail(). A BPF program that the
+ * kernel cancels has not finished its work, and it returns 0 unless it called
+ * bpf_throw(). Its scheduler fails, see bpf_scx_cancelled(). So a caller that
+ * would take 0 from a callback for success asks here. exit_kind cannot tell:
+ * scx_disable_workfn() replaces the claimed kind with SCX_EXIT_DONE before it
+ * waits for the enable path.
+ */
+static bool scx_has_failed(struct scx_sched *sch)
+{
+	return READ_ONCE(sch->failed);
+}
+
+/*
+ * Mark @sch as failed and stop calling its callbacks. After an error the state
+ * of the BPF scheduler cannot be trusted: a cancelled program may have left a
+ * lock of the scheduler locked, and later callbacks would spin on it under the
+ * rq lock. ops.exit() is still called. The callers of ops.cpu_acquire(),
+ * cpu_release(), cgroup_exit(), sub_attach() and sub_detach() do not test
+ * has_op and ask scx_has_failed() instead.
+ * The failure is recorded before has_op is cleared, see scx_set_has_ops().
+ * Lock-free and safe to call from any context including NMI.
+ */
+static void scx_fail(struct scx_sched *sch)
+{
+	smp_store_mb(sch->failed, true);
+	bitmap_zero(sch->has_op, SCX_OPI_END);
+}
+
+/*
+ * Set the has_op bits from @begin to @end - 1 for the callbacks that @ops
+ * implements. scx_fail() can run at the same time. It records the failure and
+ * then clears has_op, so set the bits first and then look for the failure: at
+ * least one of the two clears the bits.
+ */
+static void scx_set_has_ops(struct scx_sched *sch, const struct sched_ext_ops *ops,
+			    int begin, int end)
+{
+	int i;
+
+	for (i = begin; i < end; i++)
+		if (((void (**)(void))ops)[i])
+			set_bit(i, sch->has_op);
+	/* pairs with smp_store_mb() in scx_fail() */
+	smp_mb();
+	if (scx_has_failed(sch))
+		bitmap_zero(sch->has_op, SCX_OPI_END);
+}
+
 __printf(5, 6) bool __scx_exit(struct scx_sched *sch,
 			       enum scx_exit_kind kind, s64 exit_code,
 			       s32 exit_cpu, const char *fmt, ...)
@@ -3405,7 +3454,7 @@ static enum scx_dsp_verdict dispatch_one(struct rq *rq, struct task_struct *prev
 		 * core. This callback complements ->cpu_release(), which is
 		 * emitted in switch_class().
 		 */
-		if (root_sch->ops.cpu_acquire)
+		if (root_sch->ops.cpu_acquire && !scx_has_failed(root_sch))
 			SCX_CALL_OP(root_sch, cpu_acquire, rq, cpu, NULL);
 		rq->scx.cpu_released = false;
 	}
@@ -3704,7 +3753,7 @@ static void switch_class(struct rq *rq, struct task_struct *next)
 	 *  next time that dispatch_one() is invoked.
 	 */
 	if (!rq->scx.cpu_released) {
-		if (sch->ops.cpu_release) {
+		if (sch->ops.cpu_release && !scx_has_failed(sch)) {
 			struct scx_cpu_release_args args = {
 				.reason = preempt_reason_from_class(next_class),
 				.task = next,
@@ -6075,7 +6124,7 @@ static void scx_cgroup_exit(struct scx_sched *sch)
 		tg->scx.sched = NULL;
 		if (tg->scx.flags & SCX_TG_INITED) {
 			tg->scx.flags &= ~SCX_TG_INITED;
-			if (sch->ops.cgroup_exit)
+			if (sch->ops.cgroup_exit && !scx_has_failed(sch))
 				SCX_CALL_OP(sch, cgroup_exit, NULL, css->cgroup);
 		}
 	}
@@ -6096,7 +6145,7 @@ static int scx_cgroup_init(struct scx_sched *sch)
 		if ((tg->scx.flags & (SCX_TG_ONLINE | SCX_TG_INITED)) != SCX_TG_ONLINE)
 			continue;
 
-		if (sch->ops.cgroup_init) {
+		if (SCX_HAS_OP(sch, cgroup_init)) {
 			struct scx_cgroup_init_args args = {
 				.weight = tg->scx.weight,
 				.bw_period_us = tg->scx.bw_period_us,
@@ -6106,6 +6155,8 @@ static int scx_cgroup_init(struct scx_sched *sch)
 			};
 
 			ret = SCX_CALL_OP_RET(sch, cgroup_init, NULL, css->cgroup, &args);
+			if (!ret && scx_has_failed(sch))
+				ret = -ECANCELED;
 			if (ret) {
 				scx_error(sch, "ops.cgroup_init() failed (%d)", ret);
 				return ret;
@@ -7769,6 +7820,10 @@ static bool scx_claim_exit(struct scx_sched *sch, enum scx_exit_kind kind)
 	if (!atomic_try_cmpxchg(&sch->exit_kind, &none, kind))
 		return false;
 
+	/* an exit that is not an error keeps the scheduler's callbacks */
+	if (kind >= SCX_EXIT_ERROR)
+		scx_fail(sch);
+
 	if (kind == SCX_EXIT_PARENT) {
 		/* an ancestor is already sweeping the subtree */
 		WRITE_ONCE(sch->aborting, true);
@@ -8678,7 +8733,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	struct scx_sched *sch;
 	struct scx_task_iter sti;
 	struct task_struct *p;
-	int i, cpu, ret;
+	int cpu, ret;
 
 	mutex_lock(&scx_enable_mutex);
 
@@ -8783,6 +8838,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	 */
 	if (sch->is_cid_type && sch->ops_cid.init_cids) {
 		ret = SCX_CALL_OP_RET(sch, init_cids, NULL);
+		if (!ret && scx_has_failed(sch))
+			ret = -ECANCELED;
 		if (ret) {
 			ret = scx_ops_sanitize_err(sch, "init_cids", ret);
 			cpus_read_unlock();
@@ -8817,6 +8874,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	/* the cid caps and shards are live now, so ops.init() can query them */
 	if (sch->ops.init) {
 		ret = SCX_CALL_OP_RET(sch, init, NULL);
+		if (!ret && scx_has_failed(sch))
+			ret = -ECANCELED;
 		if (ret) {
 			ret = scx_ops_sanitize_err(sch, "init", ret);
 			cpus_read_unlock();
@@ -8832,9 +8891,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		goto err_disable;
 	}
 
-	for (i = SCX_OPI_CPU_HOTPLUG_BEGIN; i < SCX_OPI_CPU_HOTPLUG_END; i++)
-		if (((void (**)(void))ops)[i])
-			set_bit(i, sch->has_op);
+	scx_set_has_ops(sch, ops, SCX_OPI_CPU_HOTPLUG_BEGIN, SCX_OPI_CPU_HOTPLUG_END);
 
 	ret = check_hotplug_seq(sch, ops);
 	if (ret) {
@@ -8882,9 +8939,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 	 */
 	scx_bypass(sch, true);
 
-	for (i = SCX_OPI_NORMAL_BEGIN; i < SCX_OPI_NORMAL_END; i++)
-		if (((void (**)(void))ops)[i])
-			set_bit(i, sch->has_op);
+	scx_set_has_ops(sch, ops, SCX_OPI_NORMAL_BEGIN, SCX_OPI_NORMAL_END);
 
 	scx_ops_cid_sched_updated_enable(sch);
 
@@ -8950,6 +9005,8 @@ static void scx_root_enable_workfn(struct kthread_work *work)
 		scx_task_iter_unlock(&sti);
 
 		ret = __scx_init_task(sch, p, NULL, false);
+		if (!ret && scx_has_failed(sch))
+			ret = -ECANCELED;
 
 		scx_task_iter_relock(&sti, p);
 
@@ -9436,11 +9493,51 @@ static int bpf_scx_validate(void *kdata)
 }
 
 /*
- * @prog, an op of a scheduler or an async callback of one, was unwound.
- * The op returns 0 without having computed it, which would be taken for a
- * CPU or for success, so this is as fatal to the scheduler as scx_bpf_error().
- * The rq lock of the op's caller may be held here. scx_error() only
+ * Defined below. internal.h declares them only for CONFIG_EXT_SUB_SCHED, and
+ * scx_unknown_prog_cancelled() needs them without it too.
+ */
+static struct bpf_struct_ops bpf_sched_ext_ops, bpf_sched_ext_ops_cid;
+
+/*
+ * The kernel cancelled @prog, and scx_prog_sched() finds no scheduler for it.
+ * A program that is in no struct_ops map, or in more than one, can run for the
+ * root or for any sub-scheduler. Raise the error for the root, whose exit ends
+ * the sub-schedulers too. They exit because their parent does, which is not an
+ * error, so also stop the callbacks of all of them, see scx_fail().
+ * A program whose map is gone, or whose map has no live scheduler, is an async
+ * callback that has outlived its scheduler. The root may be another scheduler
+ * by now, so nobody is told.
+ */
+static void scx_unknown_prog_cancelled(const struct bpf_prog *prog)
+{
+	struct scx_sched *root, *pos;
+
+	if (bpf_prog_get_assoc_struct_ops(prog->aux, &bpf_sched_ext_ops) ||
+	    bpf_prog_get_assoc_struct_ops(prog->aux, &bpf_sched_ext_ops_cid) ||
+	    bpf_prog_assoc_struct_ops_gone(prog->aux))
+		return;
+	root = rcu_dereference(scx_root);
+	if (!root || READ_ONCE(root->dead))
+		return;
+	scx_error(root, "program %s (ops.%s, id %u) was unwound and its scheduler is not known; its stderr stream says why unless it called bpf_throw()",
+		  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
+	scx_for_each_descendant_pre(pos, root)
+		scx_fail(pos);
+}
+
+/*
+ * The kernel cancelled @prog, a callback of a scheduler or an async callback of
+ * one: it ended the program early, at a loop that ran out of time, at a fault
+ * in arena or at bpf_throw(). The program has not finished its work. It returns
+ * 0, the argument of bpf_throw() or the value of its exception callback, and
+ * the caller of the callback cannot rely on any of them. So this is as fatal to
+ * the scheduler as scx_bpf_error(), also when the program called bpf_throw().
+ *
+ * The rq lock of the callback's caller may be held here. scx_error() only
  * claims the exit and leaves the disabling to irq_work and the helper kthread.
+ * It claims nothing when the exit was claimed before, and the disable path of
+ * an exit that is not an error still calls the scheduler for each task. So
+ * stop its callbacks with scx_fail().
  */
 static void bpf_scx_cancelled(const struct bpf_prog *prog)
 {
@@ -9449,9 +9546,20 @@ static void bpf_scx_cancelled(const struct bpf_prog *prog)
 	guard(rcu)();
 
 	sch = scx_prog_sched(prog->aux);
-	if (sch)
-		scx_error(sch, "program %s (ops.%s, id %u) was unwound, see its stderr stream",
-			  prog->aux->name, prog->aux->attach_func_name, prog->aux->id);
+	if (unlikely(!sch)) {
+		scx_unknown_prog_cancelled(prog);
+		return;
+	}
+	/*
+	 * When the root takes no sub-schedulers, scx_prog_sched() returns it
+	 * for every program without a map, also for one whose map is gone. Such
+	 * a program has outlived its scheduler, and @sch is another one.
+	 */
+	if (bpf_prog_assoc_struct_ops_gone(prog->aux))
+		return;
+	if (!scx_error(sch, "program %s (ops.%s, id %u) was unwound; its stderr stream says why unless it called bpf_throw()",
+		       prog->aux->name, prog->aux->attach_func_name, prog->aux->id))
+		scx_fail(sch);
 }
 
 static s32 sched_ext_ops__select_cpu(struct task_struct *p, s32 prev_cpu, u64 wake_flags) { return -EINVAL; }
