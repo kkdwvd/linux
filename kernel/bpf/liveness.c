@@ -392,9 +392,7 @@ bpf_insn_successors(struct bpf_verifier_env *env, u32 idx)
 	 * from the subprogram, which is a hidden edge to its exit. A subprogram
 	 * with neither an exit insn nor bpf_throw() has no exit to model.
 	 */
-	if (unlikely((bpf_helper_call(insn) && insn->imm == BPF_FUNC_tail_call) ||
-		     (BPF_CLASS(insn->code) == BPF_LD &&
-		      (BPF_MODE(insn->code) == BPF_ABS || BPF_MODE(insn->code) == BPF_IND)))) {
+	if (unlikely(bpf_insn_has_hidden_exit(insn))) {
 		u32 exit_idx = bpf_find_containing_subprog(env, idx)->exit_idx;
 
 		if (exit_idx != U32_MAX)
@@ -1860,6 +1858,20 @@ static int record_arg_access(struct bpf_verifier_env *env,
 	return err;
 }
 
+/*
+ * Is the insn at @idx dead code after a call of a subprog that never returns, see
+ * bpf_compute_might_return()? The callee comes back to the call only when it unwinds or is
+ * cancelled. The frame then leaves through a generated pad, which finds the pointers of the frame
+ * in what is live at this insn. So for liveness the insn reads what the pad may read, as a call of
+ * bpf_throw() does. That does not apply where the program has an unwind_goto there, nor where a
+ * jump leads to the insn, nor after a call of a subprog that only traps: that call has no pad.
+ */
+static bool behind_call_without_return(struct bpf_verifier_env *env, int idx)
+{
+	return idx && bpf_call_only_unwinds(env, idx - 1) &&
+	       !bpf_is_unwind_goto(&env->prog->insnsi[idx]) && !bpf_is_jump_target(env, idx);
+}
+
 /* Record stack access for a given 'at' state of helper/kfunc/global subprog 'insn' */
 static int record_call_access(struct bpf_verifier_env *env,
 			      struct func_instance *instance,
@@ -2212,6 +2224,13 @@ redo:
 		err = record_load_store_access(env, instance, at_in[i], idx);
 		if (err)
 			goto err_free;
+
+		/* the generated pad of the call may read any stack slot of the frame */
+		if (behind_call_without_return(env, idx)) {
+			err = mark_stack_read_all(env, instance, instance->depth, idx, true);
+			if (err)
+				goto err_free;
+		}
 
 		if (BPF_CLASS(insn->code) == BPF_JMP && BPF_OP(insn->code) == BPF_CALL) {
 			err = record_call_access(env, instance, at_in[i], idx);
@@ -2842,6 +2861,10 @@ static void compute_insn_live_regs(struct bpf_verifier_env *env,
 		break;
 	}
 
+	/* the generated pad of the call may take a pointer from R6-R9 */
+	if (behind_call_without_return(env, insn - env->prog->insnsi))
+		use |= mask_widen(GENMASK(BPF_REG_9, BPF_REG_6));
+
 	info->def = def;
 	info->use = use;
 }
@@ -2980,11 +3003,19 @@ int bpf_compute_live_registers(struct bpf_verifier_env *env)
 		 */
 		insn_aux[i].zext_dst = def32 >= 0 && (mask_hi(out) & BIT(def32));
 	}
-	/* unwind_frame() compares states at this exit of the subprog, which may be dead code */
-	for (i = 0; i < env->subprog_cnt; i++)
-		if (env->subprog_info[i].exit_idx != U32_MAX)
-			insn_aux[env->subprog_info[i].exit_idx].live_regs_before |=
-				BIT(BPF_REG_0) | (bpf_ret_reg_pair(env, i) ? BIT(BPF_REG_2) : 0);
+	/*
+	 * unwind_frame() compares states at this exit of the subprog, which may be dead code. At a
+	 * call of bpf_throw() that stands for the exit R2 stays dead, see compute_insn_live_regs().
+	 */
+	for (i = 0; i < env->subprog_cnt; i++) {
+		u32 exit_idx = env->subprog_info[i].exit_idx;
+
+		if (exit_idx == U32_MAX)
+			continue;
+		insn_aux[exit_idx].live_regs_before |= BIT(BPF_REG_0);
+		if (bpf_ret_reg_pair(env, i) && insns[exit_idx].code == (BPF_JMP | BPF_EXIT))
+			insn_aux[exit_idx].live_regs_before |= BIT(BPF_REG_2);
+	}
 
 	/*
 	 * Forward pass: resolve stack access through FP-derived pointers.
