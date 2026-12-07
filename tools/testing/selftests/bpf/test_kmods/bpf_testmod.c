@@ -2322,6 +2322,7 @@ BTF_ID_FLAGS(func, bpf_testmod_job_active)
 BTF_ID_FLAGS(func, bpf_testmod_lot_cut)
 BTF_ID_FLAGS(func, bpf_testmod_lot_sell)
 BTF_ID_FLAGS(func, bpf_testmod_graph_spawns, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_testmod_graph_openers, KF_SLEEPABLE)
 /* The path "testmod_item", see bpf_testmod_item.c */
 BTF_ID_FLAGS(func, bpf_testmod_item_id)
 BTF_ID_FLAGS(func, bpf_testmod_item_nap, KF_SLEEPABLE)

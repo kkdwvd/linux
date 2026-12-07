@@ -875,6 +875,35 @@ static void test_spawns(struct computation_graph *skel)
 	}
 }
 
+/*
+ * The rule for a member that gets no invocation, which the build checks too. Only an opener
+ * states that its code runs inside the call that brought an invocation in: its entry is
+ * marked, it gets no invocation, and its path has an open kfunc. The mark is for that member
+ * alone: another member of the same path cannot state it without an invocation. The module
+ * tries to register a graph for each case, see enum bpf_testmod_graph_opener. The first
+ * breaks no rule and fails later, because its kfuncs and its member belong to the path
+ * "testmod_job": it shows that the others fail for their entries.
+ */
+static void test_openers(struct computation_graph *skel)
+{
+	static const struct {
+		enum bpf_testmod_graph_opener how;
+		int err;
+		const char *what;
+	} openers[] = {
+		{ BPF_TESTMOD_OPENER_MARKED, -EEXIST, "an opener of a path with an open" },
+		{ BPF_TESTMOD_OPENER_OTHER, -EINVAL, "a member beside it that is not marked" },
+		{ BPF_TESTMOD_OPENER_NO_OPEN, -EINVAL, "an opener of a path without an open" },
+		{ BPF_TESTMOD_OPENER_NODE, -EINVAL, "an opener that gets an invocation" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(openers); i++) {
+		skel->bss->opener_how = openers[i].how;
+		ASSERT_EQ(run(skel->progs.graph_openers), openers[i].err, openers[i].what);
+	}
+}
+
 void test_computation_graph(void)
 {
 	struct bpf_link *link = NULL;
@@ -935,6 +964,8 @@ void test_computation_graph(void)
 		test_kfunc_lists(skel);
 	if (test__start_subtest("spawns"))
 		test_spawns(skel);
+	if (test__start_subtest("openers"))
+		test_openers(skel);
 out:
 	bpf_link__destroy(link);
 	computation_graph__destroy(skel);

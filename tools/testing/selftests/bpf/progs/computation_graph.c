@@ -570,3 +570,13 @@ int graph_spawns(void *ctx)
 {
 	return bpf_testmod_graph_spawns(spawn_how);
 }
+
+/* The graph that graph_openers() asks the module to register, an enum bpf_testmod_graph_opener. */
+__u32 opener_how;
+
+/* Returns what the registration of that graph returned. */
+SEC("syscall")
+int graph_openers(void *ctx)
+{
+	return bpf_testmod_graph_openers(opener_how);
+}

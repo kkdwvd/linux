@@ -310,6 +310,22 @@ enum bpf_testmod_graph_spawn {
 	BPF_TESTMOD_SPAWN_OTHER,
 };
 
+/*
+ * The graphs that bpf_testmod_graph_openers() tries to register. Each has members that get
+ * no job and state that their code runs inside the call that brought a job in. None of them
+ * registers: the open and the members are those of the path "testmod_job".
+ */
+enum bpf_testmod_graph_opener {
+	/* serve() is marked as an opener, and the path has an open: the rules pass */
+	BPF_TESTMOD_OPENER_MARKED,
+	/* that, and start() states the same without a job and without the mark */
+	BPF_TESTMOD_OPENER_OTHER,
+	/* serve() is marked, and the path has no open */
+	BPF_TESTMOD_OPENER_NO_OPEN,
+	/* serve() is marked and gets a job */
+	BPF_TESTMOD_OPENER_NODE,
+};
+
 struct bpf_testmod_job_ops {
 	/* The kernel starts a job. The member owns it: it ends it, or suspends it. */
 	int (*start)(struct bpf_testmod_job *job);

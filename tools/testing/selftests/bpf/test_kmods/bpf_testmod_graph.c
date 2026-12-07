@@ -949,6 +949,74 @@ out:
 	return ret;
 }
 
+static const char *const bpf_testmod_opener_nodes[] = { "open" };
+
+/* The open comes last, so that a graph can leave it out. */
+static const struct bpf_compute_edge bpf_testmod_opener_edges[] = {
+	BPF_COMPUTE_END("bpf_testmod_job_done", 0, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_OPEN("bpf_testmod_job_open", 0, .ctx = BPF_COMPUTE_CTX_TASK),
+};
+
+/* A task, inside the call that brought the job in. */
+#define OPENER_CTX	(BPF_COMPUTE_CTX_TASK | BPF_COMPUTE_CTX_SELF)
+
+/* The entries of each graph of bpf_testmod_graph_openers(), and if it has the open. */
+static const struct {
+	struct bpf_compute_entry entries[2];
+	u8 nr_entries;
+	bool open;
+} bpf_testmod_openers[] = {
+	[BPF_TESTMOD_OPENER_MARKED] = {
+		{ BPF_COMPUTE_OPENER("bpf_testmod_job_ops", "serve", OPENER_CTX) }, 1, true,
+	},
+	[BPF_TESTMOD_OPENER_OTHER] = {
+		{
+			BPF_COMPUTE_OPENER("bpf_testmod_job_ops", "serve", OPENER_CTX),
+			/* BPF_COMPUTE_SERVER() does not compile with such a context. */
+			{ .ops = "bpf_testmod_job_ops", .member = "start",
+			  .node = BPF_COMPUTE_NONE, .ctx = OPENER_CTX },
+		}, 2, true,
+	},
+	[BPF_TESTMOD_OPENER_NO_OPEN] = {
+		{ BPF_COMPUTE_OPENER("bpf_testmod_job_ops", "serve", OPENER_CTX) }, 1,
+	},
+	[BPF_TESTMOD_OPENER_NODE] = {
+		{ { .ops = "bpf_testmod_job_ops", .member = "serve", .node = 0, .opener = true,
+		    .ctx = OPENER_CTX } }, 1, true,
+	},
+};
+
+/*
+ * Register a graph of jobs with one node whose members are as @how says, an enum
+ * bpf_testmod_graph_opener. Returns what registration returns, with the warning in the log.
+ * No such graph registers: one that did is removed, and 1 is returned.
+ */
+__bpf_kfunc int bpf_testmod_graph_openers(u32 how)
+{
+	struct bpf_computation_graph g = {
+		.name = "testmod_opener",
+		.owner = THIS_MODULE,
+		.obj = "bpf_testmod_job",
+		BPF_COMPUTE_NODES(bpf_testmod_opener_nodes),
+	};
+	int ret;
+
+	if (how >= ARRAY_SIZE(bpf_testmod_openers))
+		return -ERANGE;
+	g.entries = bpf_testmod_openers[how].entries;
+	g.nr_entries = bpf_testmod_openers[how].nr_entries;
+	/* A path with no open has no edge: no program gets a job of it. */
+	if (bpf_testmod_openers[how].open) {
+		g.edges = bpf_testmod_opener_edges;
+		g.nr_edges = ARRAY_SIZE(bpf_testmod_opener_edges);
+	}
+	ret = bpf_computation_graph_register(&g);
+	if (ret)
+		return ret;
+	bpf_computation_graph_unregister(&g);
+	return 1;
+}
+
 __bpf_kfunc_end_defs();
 
 static int bpf_testmod_job_ops__start(struct bpf_testmod_job *job__ref)
