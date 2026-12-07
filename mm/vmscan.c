@@ -544,7 +544,7 @@ static int reclaimer_offset(struct scan_control *sc)
  * We're allowed to run sleeping folio_lock() here because we know the caller has
  * __GFP_FS.
  */
-static void handle_write_error(struct address_space *mapping,
+static __always_inline void handle_write_error(struct address_space *mapping,
 				struct folio *folio, int error)
 {
 	folio_lock(folio);
@@ -690,9 +690,13 @@ typedef enum {
 
 /*
  * pageout is called by shrink_folio_list() for each dirty folio.
+ *
+ * Inline, so that reclaim_folio_write() is the code that it was: the write of
+ * an extension calls this as well, see reclaim_folio_write_unlock().
  */
-static pageout_t pageout(struct swap_io_ctx *ctx, struct address_space *mapping,
-		struct folio *folio, struct list_head *folio_list)
+static __always_inline pageout_t pageout(struct swap_io_ctx *ctx,
+		struct address_space *mapping, struct folio *folio,
+		struct list_head *folio_list)
 {
 	int res;
 
@@ -1197,6 +1201,48 @@ static enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
 		struct folio *folio, struct list_head *folio_list)
 {
 	return reclaim_folio_written(folio, pageout(ctx, folio_mapping(folio),
+						    folio, folio_list));
+}
+
+/*
+ * reclaim_folio_written() for the write of an extension. The code of an
+ * extension ends the folio later than the loop of shrink_folio_list() does,
+ * in another task or at the join of its scan, see mm/bpf_reclaim.c. So the
+ * write leaves the folio unlocked whatever pageout() did, and a task that
+ * needs the folio does not wait for that end. What this says is what the loop
+ * knows before it locks a folio again after its write. The end takes that
+ * lock, see reclaim_folio_finish().
+ */
+static enum folio_write reclaim_folio_written_unlock(struct folio *folio,
+		pageout_t out)
+{
+	switch (out) {
+	case PAGE_KEEP:
+		folio_unlock(folio);
+		return FOLIO_WRITE_KEEP;
+	case PAGE_ACTIVATE:
+		folio_unlock(folio);
+		return FOLIO_WRITE_ACTIVATE;
+	case PAGE_SUCCESS:
+		if (folio_test_writeback(folio) || folio_test_dirty(folio))
+			return FOLIO_WRITE_PENDING;
+		break;
+	case PAGE_CLEAN:
+		folio_unlock(folio);
+		break;
+	}
+	return FOLIO_WRITE_CLEAN;
+}
+
+/*
+ * reclaim_folio_write() for an extension: the same write, which leaves the
+ * folio unlocked for every outcome, see reclaim_folio_written_unlock().
+ */
+enum folio_write reclaim_folio_write_unlock(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list)
+{
+	return reclaim_folio_written_unlock(folio,
+					    pageout(ctx, folio_mapping(folio),
 						    folio, folio_list));
 }
 
@@ -2172,8 +2218,16 @@ static enum reclaim_done reclaim_folio_activate_unlocked(struct folio *folio,
 
 /*
  * reclaim_folio_end(), for the task of an extension that ends a folio. It
- * also ends a folio that is not locked, with a step that is for an extension
- * alone.
+ * also ends a folio that is not locked, with the two steps that are for an
+ * extension alone.
+ *
+ * RECLAIM_STEP_WRITTEN is a folio that its write left clean and unlocked, see
+ * reclaim_folio_written_unlock(). This does what the loop of
+ * shrink_folio_list() does after such a write, see reclaim_folio_written():
+ * it locks the folio if it can at once, checks that the folio is still clean,
+ * and frees it. A task may have locked the folio since the write, or mapped
+ * it again from the swap cache. Such a folio is kept: here, or where
+ * __remove_mapping() finds the references of that task.
  *
  * RECLAIM_STEP_ACTIVATE_UNLOCKED is a folio that is not locked and is to be
  * activated. It is activated under the lock if that can be taken at once, as
@@ -2184,10 +2238,21 @@ enum reclaim_done reclaim_folio_finish(struct folio *folio,
 		enum reclaim_step step, gfp_t gfp_mask,
 		struct mem_cgroup *target_memcg, unsigned int nr_pages)
 {
-	if (step == RECLAIM_STEP_ACTIVATE_UNLOCKED) {
+	switch (step) {
+	case RECLAIM_STEP_WRITTEN:
+		if (!folio_trylock(folio))
+			return RECLAIM_DONE_KEPT;
+		step = RECLAIM_STEP_FREE;
+		if (folio_test_dirty(folio) || folio_test_writeback(folio))
+			step = RECLAIM_STEP_KEEP_LOCKED;
+		break;
+	case RECLAIM_STEP_ACTIVATE_UNLOCKED:
 		if (!folio_trylock(folio))
 			return reclaim_folio_activate_unlocked(folio, nr_pages);
 		step = RECLAIM_STEP_ACTIVATE;
+		break;
+	default:
+		break;
 	}
 	return reclaim_folio_end(folio, step, gfp_mask, target_memcg, nr_pages);
 }
@@ -2222,6 +2287,8 @@ static noinline void reclaim_ext_enter(struct reclaim_ext_call *call,
 	call->l = l;
 	call->target = sc->target_mem_cgroup;
 	call->gfp_mask = sc->gfp_mask;
+	call->ctx = &l->ctx;
+	call->folio_list = l->folio_list;
 	reclaim_ext_list(call);
 }
 #else

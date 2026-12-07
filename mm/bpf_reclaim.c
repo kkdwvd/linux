@@ -17,9 +17,10 @@
  *
  * The stages. The kfuncs run the stages of shrink_folio_list() for a folio with the
  * functions that mm/vmscan.c has for its own loop: reclaim_list_prepare() is stage (a),
- * reclaim_list_reclaim() is stage (c), and reclaim_folio_finish() with
- * reclaim_list_account() is what the loop does with a folio that a stage is done with. So
- * the kernel's steps run for a folio of the extension as they run without one.
+ * reclaim_folio_write_unlock() is the write of stage (c), reclaim_list_reclaim() is that
+ * stage whole, and reclaim_folio_finish() with reclaim_list_account() is what the loop does
+ * with a folio that a stage is done with. So the kernel's steps run for a folio of the
+ * extension as they run without one.
  *
  * The state of a folio. While code of the extension has the folio, folio->lru.next names
  * a struct reclaim_ext_state. The folio is off every list then, so nothing else uses
@@ -33,15 +34,26 @@
  * counts it, see reclaim_ext_end(). An end does not sleep, and code may call it with
  * interrupts off. So it leaves to the scanning task what it cannot do there: the write of a
  * folio that the code gives to the kernel at "prepared", which sleeps, and with interrupts
- * off the work on a folio that is activated, which takes locks of mm that are not taken so.
- * Such a folio waits on a list of the call until the task is in a kfunc that may sleep or
- * back in the kernel, see reclaim_ext_later(). Only the folio that waits for its write is
- * locked there.
+ * off the work on a folio that is freed or activated, which takes locks of mm that are not
+ * taken so. Such a folio waits on a list of the call until the task is in a kfunc that may
+ * sleep or back in the kernel, see reclaim_ext_later(). Only the folio that waits for its
+ * write is locked there.
  *
- * Sleeping. bpf_reclaim_prepare() sleeps, so a list() that calls it is sleepable. A folio
- * that has a write to do is locked from stage (a) until its end, and a fault on it waits
- * for the lock. A folio that has no write to do is not kept locked: the kernel completes it
- * inside the kfunc that ran its stage (a), see reclaim_ext_decline().
+ * Sleeping. bpf_reclaim_prepare() and bpf_reclaim_write() sleep, so a list() that calls
+ * them is sleepable. A folio that has a write to do is locked from stage (a) until its
+ * write, and a fault on it waits for the lock. A folio that has no write to do is not kept
+ * locked: the kernel completes it inside the kfunc that ran its stage (a), see
+ * reclaim_ext_decline().
+ *
+ * No lock at "written". The write leaves the folio unlocked, whatever it did with it, see
+ * reclaim_folio_write_unlock() in mm/vmscan.c. The loop of the kernel has a folio in that
+ * state between its write, which unlocks the folio, and the lock that it takes at once to
+ * free it. Here that time is as long as the code lets the folio wait, for the scanning task
+ * after an end with interrupts off. The folio is off the LRU meanwhile, and the scan has
+ * its reference to it. A task that finds the folio in the swap cache locks it and maps it
+ * again without a wait. The end takes the lock if it gets it at once and frees a folio that
+ * is still clean and that nothing else uses, as the loop does, see reclaim_folio_finish().
+ * It puts every other folio back on the LRU.
  *
  * Page faults. The code holds locked, unmapped folios in a task that may have an address
  * space. A fault of that task on such a folio would wait for the lock that the task holds.
@@ -157,15 +169,29 @@ static enum reclaim_done reclaim_ext_settle(struct reclaim_ext_call *call, struc
 }
 
 /*
+ * The counter of an end at "written": @item, but for a folio that was to be freed and was
+ * not: a task has locked it, has mapped it again, or uses it otherwise, or it is dirty
+ * again. The kernel has put such a folio back.
+ */
+static u8 reclaim_ext_end_item(u8 item, enum reclaim_done done)
+{
+	if (item == BPF_RECLAIM_STAT_FREED && done != RECLAIM_DONE_FREED &&
+	    done != RECLAIM_DONE_RACED)
+		return BPF_RECLAIM_STAT_PUT_BACK;
+	return item;
+}
+
+/*
  * Does an end leave the work of @step on the folio to the scanning task? It does with
- * interrupts off, where the folio is to be activated. That work takes the locks of the
- * swap cache, which are taken with interrupts on. Code can have interrupts off where it
+ * interrupts off, where the folio is to be freed or activated. That work takes the locks of
+ * the swap cache and of the mapping, which are taken with interrupts on, and it may free a
+ * batch of folios, which flushes the TLB on other CPUs. Code can have interrupts off where it
  * ends a folio, in a section of its own. An unlock is safe there, and so are the lists of
  * the call.
  *
- * The folio is not locked while it waits for that task: the step is that of a folio that is
- * not locked, see reclaim_ext_end_step(), and the task takes the lock where it does the
- * work.
+ * The folio is not locked while it waits for that task: both steps are those of a folio
+ * that is not locked, see reclaim_ext_end_step(), and the task takes the lock where it does
+ * the work.
  *
  * The test is for interrupts alone. On PREEMPT_RT those locks sleep, and so does the lock of
  * the wait queue that an unlock takes where a task waits for the folio. An end in a section
@@ -174,7 +200,8 @@ static enum reclaim_done reclaim_ext_settle(struct reclaim_ext_call *call, struc
  */
 static bool reclaim_ext_end_later(enum reclaim_step step)
 {
-	return step == RECLAIM_STEP_ACTIVATE_UNLOCKED && irqs_disabled();
+	return (step == RECLAIM_STEP_WRITTEN || step == RECLAIM_STEP_ACTIVATE_UNLOCKED) &&
+	       irqs_disabled();
 }
 
 /*
@@ -194,6 +221,7 @@ static void reclaim_ext_later(struct reclaim_ext_call *call, struct folio *folio
 /* Do what the ends left to this task, see enum reclaim_ext_later. It sleeps. */
 static void reclaim_ext_later_run(struct reclaim_ext_call *call)
 {
+	enum reclaim_done done;
 	struct folio *folio;
 	int what;
 
@@ -207,6 +235,11 @@ static void reclaim_ext_later_run(struct reclaim_ext_call *call)
 			switch (what) {
 			case RECLAIM_EXT_LATER_WRITE:
 				reclaim_list_reclaim(call->l, folio);
+				break;
+			case RECLAIM_EXT_LATER_FREE:
+				done = reclaim_ext_settle(call, folio, RECLAIM_STEP_WRITTEN);
+				reclaim_ext_count(reclaim_ext_end_item(BPF_RECLAIM_STAT_FREED,
+								       done), 1);
 				break;
 			default:
 				reclaim_ext_settle(call, folio, RECLAIM_STEP_ACTIVATE_UNLOCKED);
@@ -244,7 +277,7 @@ static enum reclaim_step reclaim_ext_end_step(struct reclaim_ext_state *st, bool
 		if (!keep)
 			return RECLAIM_STEP_NONE;
 		return activate ? RECLAIM_STEP_ACTIVATE_UNLOCKED : RECLAIM_STEP_KEEP;
-	default:
+	case F_PREPARED:
 		if (!keep)
 			return RECLAIM_STEP_STAGE;
 		if (!activate)
@@ -257,6 +290,22 @@ static enum reclaim_step reclaim_ext_end_step(struct reclaim_ext_state *st, bool
 		 */
 		folio_unlock(st->folio);
 		return RECLAIM_STEP_ACTIVATE_UNLOCKED;
+	default:
+		break;
+	}
+	if (activate)
+		return RECLAIM_STEP_ACTIVATE_UNLOCKED;
+	if (keep)
+		return RECLAIM_STEP_KEEP;
+	switch (st->write) {
+	case FOLIO_WRITE_CLEAN:
+		/* Free it, if it is still clean and nothing else has it. */
+		return RECLAIM_STEP_WRITTEN;
+	case FOLIO_WRITE_ACTIVATE:
+		/* The kernel activates a folio that nothing took. */
+		return RECLAIM_STEP_ACTIVATE_UNLOCKED;
+	default:
+		return RECLAIM_STEP_KEEP;
 	}
 }
 
@@ -340,8 +389,12 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 	step = reclaim_ext_end_step(st, keep, keep && activate);
 	if (keep)
 		item = BPF_RECLAIM_STAT_KEPT;
-	else
+	else if (node != F_WRITTEN)
 		item = BPF_RECLAIM_STAT_STAGED;
+	else if (st->write == FOLIO_WRITE_CLEAN)
+		item = BPF_RECLAIM_STAT_FREED;
+	else
+		item = BPF_RECLAIM_STAT_PUT_BACK;
 	call->cur = NULL;
 	switch (step) {
 	case RECLAIM_STEP_NONE:
@@ -350,6 +403,14 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 		break;
 	case RECLAIM_STEP_STAGE:
 		reclaim_ext_later(call, folio, RECLAIM_EXT_LATER_WRITE);
+		break;
+	case RECLAIM_STEP_WRITTEN:
+		if (unlikely(reclaim_ext_end_later(step))) {
+			/* The task counts how the free ended when it has done it. */
+			reclaim_ext_later(call, folio, RECLAIM_EXT_LATER_FREE);
+			return;
+		}
+		item = reclaim_ext_end_item(item, reclaim_ext_settle(call, folio, step));
 		break;
 	default:
 		/* No stage has seen a folio that the code puts back at "isolated". */
@@ -362,6 +423,27 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 		break;
 	}
 	reclaim_ext_count(item, 1);
+}
+
+/*
+ * A write kfunc is done with the folio of @st, which is at "written" now, and not locked.
+ * @write says what is left to do with the folio. Returns the outcome that the kfunc
+ * reports.
+ */
+static u32 reclaim_ext_wrote(struct reclaim_ext_state *st, enum folio_write write)
+{
+	st->write = write;
+	st->node = F_WRITTEN;
+	switch (write) {
+	case FOLIO_WRITE_CLEAN:
+		return BPF_RECLAIM_STORED;
+	case FOLIO_WRITE_PENDING:
+		return BPF_RECLAIM_WRITTEN;
+	case FOLIO_WRITE_ACTIVATE:
+		return BPF_RECLAIM_REFUSED;
+	default:
+		return BPF_RECLAIM_NOT_WRITTEN;
+	}
 }
 
 /*
@@ -387,7 +469,7 @@ static bool reclaim_ext_stage(struct reclaim_ext_call *call, struct reclaim_ext_
 
 /**
  * reclaim_ext_list - enter the extension with the list of a shrink_folio_list() call
- * @call: the call, with @open, @list, @l, @target and @gfp_mask set
+ * @call: the call, with @open, @list, @l, @target, @gfp_mask, @ctx and @folio_list set
  *
  * list() of the extension takes folios off the list. When it has returned, the kernel has
  * the folios that the code left to it: they are back on the list, in the order in which the
@@ -496,6 +578,41 @@ __bpf_kfunc bool bpf_reclaim_prepare(struct folio *folio)
 }
 
 /**
+ * bpf_reclaim_write - write a folio out
+ * @folio: the folio, at the node "prepared"
+ *
+ * This is pageout(): zswap or the swap device takes the folio. It may sleep. The folio is
+ * at "written" afterwards.
+ *
+ * The folio is not locked at "written", whatever the write did. It is off the LRU, and the
+ * scan has its reference to it, so the code can still name it. A task that finds the folio
+ * in the swap cache meanwhile locks it and maps it again, without a wait for the end. The
+ * outcome is what the kernel knows when the write returns. The end looks again: it frees
+ * the folio only if it is still clean and nothing else uses it, see bpf_reclaim_finish().
+ *
+ * The write is part of the swap writes of the scan.
+ *
+ * Returns an enum bpf_reclaim_outcome.
+ */
+__bpf_kfunc u32 bpf_reclaim_write(struct folio *folio)
+{
+	struct reclaim_ext_state *st = reclaim_ext_state(folio);
+	struct reclaim_ext_call *call = st->call;
+
+	/*
+	 * The folio may have been poisoned while it was locked. The kernel does not read
+	 * such a folio, see stage (c) of shrink_folio_list().
+	 */
+	if (folio_contain_hwpoisoned_page(folio)) {
+		folio_unlock(folio);
+		return reclaim_ext_wrote(st, FOLIO_WRITE_KEEP);
+	}
+	reclaim_ext_count(BPF_RECLAIM_STAT_WRITTEN, 1);
+	return reclaim_ext_wrote(st, reclaim_folio_write_unlock(call->ctx, folio,
+								call->folio_list));
+}
+
+/**
  * bpf_reclaim_finish - give a folio to the kernel, which runs the rest of its path
  * @folio: the folio, at any node
  *
@@ -503,9 +620,17 @@ __bpf_kfunc bool bpf_reclaim_prepare(struct folio *folio)
  * takes a folio that never came off the list. A folio that bpf_reclaim_prepare() declined
  * for is complete already, and this ends the invocation. At "prepared" the kernel writes
  * the folio and ends it when the task is next in a kfunc of list() that may sleep or back
- * in the kernel.
+ * in the kernel. At "written" the kfunc does what the kernel does after its write. The
+ * folio is not locked there. A folio that the write left clean is locked if that works at
+ * once, and freed if it is still clean and nothing else uses it: BPF_RECLAIM_STAT_FREED. It
+ * goes back on the LRU if a task has locked it, has mapped it again or holds a reference to
+ * it, or if it is dirty again: BPF_RECLAIM_STAT_PUT_BACK. A folio that nothing took is
+ * activated, and any other folio goes back on the LRU.
  *
- * The kfunc does not sleep, and code may call it with interrupts off.
+ * The kfunc does not sleep, and code may call it with interrupts off. The work on a folio
+ * that is freed or activated is the scanning task's then, as the write at "prepared" is.
+ * A folio at "written" is not locked while it waits for that task, and the task ends it as
+ * above.
  *
  * This is the end that a landing pad calls.
  */
@@ -521,14 +646,14 @@ __bpf_kfunc void bpf_reclaim_finish(struct folio *folio)
  *	Any other value is bpf_reclaim_finish().
  *
  * The calling task does the work on the folio. A folio is locked at "prepared" and not at
- * "isolated". The kernel activates a folio that is not locked as well: the folio is off the
- * LRU, so nothing else moves it between the lists. Only the swap space of the folio needs
- * the lock. An activation frees it where swap is nearly full or the folio is mlocked, and
- * for a folio that is not locked it does so only if the kernel can lock the folio at once.
- * A folio that bpf_reclaim_prepare() declined for is complete already, as the kernel
- * decided there, and this ends the invocation. With interrupts off the scanning task
- * activates the folio when it may sleep next, see reclaim_ext_later(), and the folio is not
- * locked while it waits for that.
+ * "isolated" or "written". The kernel activates a folio that is not locked as well: the
+ * folio is off the LRU, so nothing else moves it between the lists. Only the swap space of
+ * the folio needs the lock. An activation frees it where swap is nearly full or the folio
+ * is mlocked, and for a folio that is not locked it does so only if the kernel can lock the
+ * folio at once. A folio that bpf_reclaim_prepare() declined for is complete already, as
+ * the kernel decided there, and this ends the invocation. With interrupts off the scanning
+ * task activates the folio, see bpf_reclaim_finish(), and the folio is not locked while it
+ * waits for that.
  */
 __bpf_kfunc void bpf_reclaim_keep(struct folio *folio, u32 how)
 {
@@ -604,6 +729,7 @@ static struct bpf_reclaim_ops __bpf_reclaim_ops_stubs = {
 BTF_KFUNCS_START(reclaim_ext_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_finish, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_reclaim_keep, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_reclaim_write, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_reclaim_cgroup_id)
 BTF_ID_FLAGS(func, bpf_reclaim_nr_pages)
 BTF_KFUNCS_END(reclaim_ext_kfunc_ids)

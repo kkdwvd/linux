@@ -1233,7 +1233,14 @@ unsigned long reclaim_pages(struct list_head *folio_list);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					    struct list_head *folio_list);
 
-/* What reclaim_folio_write() left to do with a folio. */
+struct swap_io_ctx;
+
+/*
+ * What the write of a folio left to do with it. reclaim_folio_write() leaves
+ * the folio locked where a value says so, for the loop of shrink_folio_list().
+ * The writes of an extension leave it unlocked for every value, see
+ * reclaim_folio_write_unlock().
+ */
 enum folio_write {
 	/* Not written, and locked. Keep it. */
 	FOLIO_WRITE_KEEP,
@@ -1241,11 +1248,17 @@ enum folio_write {
 	FOLIO_WRITE_ACTIVATE,
 	/* Written, and unlocked: under writeback, or dirty again. Keep it. */
 	FOLIO_WRITE_PENDING,
-	/* Written at once and locked again, but dirty or under writeback. Keep it. */
+	/*
+	 * Written at once and locked again, but dirty or under writeback. Keep it.
+	 * Only reclaim_folio_write() says this: it is what the lock finds.
+	 */
 	FOLIO_WRITE_REDIRTIED,
 	/* Clean, and locked. Try to free it. */
 	FOLIO_WRITE_CLEAN,
 };
+
+enum folio_write reclaim_folio_write_unlock(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list);
 
 /* What shrink_folio_list() does with a folio that a stage is done with. */
 enum reclaim_step {
@@ -1268,9 +1281,14 @@ enum reclaim_step {
 	/* Unlocked, as the stage found it. The loop of shrink_folio_list() takes it. */
 	RECLAIM_STEP_LEAVE,
 	/*
-	 * Unlocked. Activate it. Only an extension ends a folio so, see
-	 * reclaim_folio_finish(): the loop of shrink_folio_list() has no such step.
+	 * The two steps of a folio that an extension ends unlocked, see
+	 * reclaim_folio_finish(). The loop of shrink_folio_list() has neither.
+	 *
+	 * Unlocked after a write that left it clean. Free it if it can be locked at
+	 * once and is still clean, and keep it otherwise.
 	 */
+	RECLAIM_STEP_WRITTEN,
+	/* Unlocked. Activate it. */
 	RECLAIM_STEP_ACTIVATE_UNLOCKED,
 };
 

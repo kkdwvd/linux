@@ -13,12 +13,12 @@
  *
  * The kernel enters bpf_reclaim_ops.list() once for each list, before its own loop. The
  * member gets no folio. Its code takes the folios off the list, one invocation each, and the
- * path has two boundaries for a folio: before stages (a) and (b), and before the write.
- * Stages (a) and (b) are one operation of the kernel, so no code of a program runs between
- * an unmap and its flush. When list() returns, the kernel's loop takes every folio that is
- * still on the list and every folio that the code left to it. A scan that demotes enters
- * list() a second time for the folios that it could not demote: they are a list of their
- * own.
+ * path has three boundaries for a folio: before stages (a) and (b), before the write, and
+ * before the end. Stages (a) and (b) are one operation of the kernel, so no code of a
+ * program runs between an unmap and its flush. When list() returns, the kernel's loop takes
+ * every folio that is still on the list and every folio that the code left to it. A scan
+ * that demotes enters list() a second time for the folios that it could not demote: they
+ * are a list of their own.
  *
  * What a program may do at each node:
  *
@@ -39,9 +39,28 @@
  *	and it is dirty: it has a write to do. It stays locked from stage (a) on, and a
  *	fault on it waits for the lock. A program is here in list() after
  *	bpf_reclaim_prepare().
+ *	- bpf_reclaim_write() runs pageout(), which may sleep, and moves the folio to
+ *	  "written". It returns what the write did, an enum bpf_reclaim_outcome.
  *	- bpf_reclaim_finish() gives the folio to the kernel, which runs stage (c) for it
  *	  when the task may sleep next.
  *	- bpf_reclaim_keep() puts the folio back on the LRU.
+ *
+ * written
+ *	pageout() has run. The folio is not locked: the write released the lock, whatever it
+ *	did. The folio is clean, or under writeback, or it was not taken. A program can rely
+ *	on this much here: the folio is off the LRU, and the scan has its reference to it,
+ *	so the folio stays and the program can name it. It cannot rely on the folio staying
+ *	as the write left it. A task that finds the folio in the swap cache locks it and
+ *	maps it again, without a wait for the program, and then the end puts the folio back
+ *	on the LRU. The kernel's own loop has a folio in this state between its write and
+ *	the lock that it takes to free the folio.
+ *	- bpf_reclaim_finish() does what the kernel does after its write. It locks a clean
+ *	  folio if it can at once, and takes it off its mapping and frees it if it is still
+ *	  clean and nothing else uses it. Any other folio goes back on the LRU.
+ *	- bpf_reclaim_keep() puts the folio back on the LRU and does not free it.
+ *	Both leave the work to the scanning task where it has interrupts off and the folio
+ *	is to be freed or activated: the task does it when it may sleep next. The folio is
+ *	not locked while it waits for that task either.
  *
  * bpf_reclaim_nr_pages() and bpf_reclaim_cgroup_id() read the folio at every node.
  *
@@ -72,6 +91,7 @@
 enum {
 	F_ISOLATED,	/* off the LRU and off the list of its scan, not locked */
 	F_PREPARED,	/* after stages (a) and (b): locked, unmapped, flushed, a write to do */
+	F_WRITTEN,	/* after pageout() */
 };
 
 /* resources */
@@ -90,6 +110,7 @@ enum {
 static const char *const reclaim_folio_nodes[] = {
 	[F_ISOLATED] = "isolated",
 	[F_PREPARED] = "prepared",
+	[F_WRITTEN] = "written",
 };
 
 static const struct bpf_compute_resource reclaim_folio_res[] = {
@@ -109,12 +130,17 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 	/* Stages (a) and (b) for this folio alone. It declines for a folio with no write to do. */
 	BPF_COMPUTE_OP("bpf_reclaim_prepare", F_ISOLATED, F_PREPARED, .acq = BIT(F_LOCK),
 		       .ctx = RECLAIM_SCANNER, .flags = BPF_COMPUTE_E_DECLINES),
+	/* The write of stage (c): pageout(), which may sleep. */
+	BPF_COMPUTE_OP("bpf_reclaim_write", F_PREPARED, F_WRITTEN, .rel = BIT(F_LOCK),
+		       .ctx = RECLAIM_TASK),
 	/* The kernel runs the rest of its own path from the node that the folio is at. */
 	BPF_COMPUTE_END("bpf_reclaim_finish", BPF_COMPUTE_ANY, .ctx = RECLAIM_TASK),
 	/* Back on the LRU, not reclaimed. */
 	BPF_COMPUTE_END("bpf_reclaim_keep", F_ISOLATED, .ctx = RECLAIM_TASK,
 			.flags = BPF_COMPUTE_E_ABANDON),
 	BPF_COMPUTE_END("bpf_reclaim_keep", F_PREPARED, .ctx = RECLAIM_TASK,
+			.flags = BPF_COMPUTE_E_ABANDON),
+	BPF_COMPUTE_END("bpf_reclaim_keep", F_WRITTEN, .ctx = RECLAIM_TASK,
 			.flags = BPF_COMPUTE_E_ABANDON),
 	BPF_COMPUTE_READ("bpf_reclaim_nr_pages"),
 	BPF_COMPUTE_READ("bpf_reclaim_cgroup_id"),

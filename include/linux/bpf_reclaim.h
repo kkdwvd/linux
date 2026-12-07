@@ -14,6 +14,7 @@ struct folio;
 struct mem_cgroup;
 struct reclaim_ext_call;
 struct reclaim_list;
+struct swap_io_ctx;
 
 /* Why the folio is being reclaimed: what the scan is. */
 enum bpf_reclaim_why {
@@ -28,6 +29,28 @@ enum bpf_reclaim_why {
 enum bpf_reclaim_keep_how {
 	BPF_RECLAIM_KEEP,	/* on the LRU as it is */
 	BPF_RECLAIM_ACTIVATE,	/* on the LRU, activated */
+};
+
+/*
+ * What bpf_reclaim_write() did. The folio is not locked afterwards, for every outcome: this
+ * is what the kernel knows when the write returns, and the end of the folio looks again.
+ */
+enum bpf_reclaim_outcome {
+	/*
+	 * The kernel did not write the folio, and it is dirty: something holds a reference to
+	 * it, or a page of it is poisoned. bpf_reclaim_finish() puts it back on the LRU.
+	 */
+	BPF_RECLAIM_NOT_WRITTEN,
+	/*
+	 * The write is complete and the folio is clean: zswap has it, a swap device that
+	 * writes at once has it, or it was all zero. bpf_reclaim_finish() frees it, unless a
+	 * task has taken it since.
+	 */
+	BPF_RECLAIM_STORED,
+	/* The folio went to the swap device. The write is under way, or the folio is dirty again. */
+	BPF_RECLAIM_WRITTEN,
+	/* Nothing took the folio, and it is dirty again. The kernel activates such a folio. */
+	BPF_RECLAIM_REFUSED,
 };
 
 /**
@@ -52,7 +75,7 @@ struct bpf_reclaim_list {
  *	that the code left to it. The kernel enters the member a second time for the same
  *	scan if it could not demote some of the folios: they are the list then. The member
  *	runs in the scanning task, with PF_MEMALLOC set and with page faults disabled. It may
- *	be sleepable, and must be to prepare a folio.
+ *	be sleepable, and must be to prepare or to write a folio.
  */
 struct bpf_reclaim_ops {
 	void (*list)(struct bpf_reclaim_list *list);
@@ -66,7 +89,10 @@ enum bpf_reclaim_stat {
 	 */
 	BPF_RECLAIM_STAT_SCANNED,
 	BPF_RECLAIM_STAT_ENTRIES,	/* folios that bpf_reclaim_next() gave out */
-	/* Folios that the code left to the kernel, with bpf_reclaim_finish(). */
+	/*
+	 * Folios that the code left to the kernel before their write, with
+	 * bpf_reclaim_finish() at "isolated" or "prepared".
+	 */
 	BPF_RECLAIM_STAT_STAGED,
 	/*
 	 * Ended with bpf_reclaim_keep(), at any node. A folio that the kernel had completed
@@ -82,6 +108,23 @@ enum bpf_reclaim_stat {
 	 * them.
 	 */
 	BPF_RECLAIM_STAT_UNPREPARED,
+	/*
+	 * Folios that bpf_reclaim_write() gave to pageout(). The outcome that the kfunc returns
+	 * says what the write made of the folio. A folio that is poisoned is not given.
+	 */
+	BPF_RECLAIM_STAT_WRITTEN,
+	/*
+	 * Ended at "written" with bpf_reclaim_finish(), and freed. The write left it clean, and
+	 * it was still clean and unused when the end locked it.
+	 */
+	BPF_RECLAIM_STAT_FREED,
+	/*
+	 * Ended at "written" with bpf_reclaim_finish(), and put back on the LRU. The write did
+	 * not leave it clean. Or the kernel could not free it: the folio is not locked at
+	 * "written", and a task has locked it, mapped it again from the swap cache or taken a
+	 * reference to it since the write, or it is dirty again.
+	 */
+	BPF_RECLAIM_STAT_PUT_BACK,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -90,6 +133,8 @@ enum bpf_reclaim_stat {
  * @folio: the folio
  * @call: the shrink_folio_list() call that took it off its list
  * @node: the node of the path that the folio is at, see mm/bpf_reclaim_graph.h
+ * @write: what bpf_reclaim_write() left, an enum folio_write. Valid at the node "written",
+ *	where the folio is not locked for any value.
  * @step: what stage (a) of the kernel made of the folio, an enum reclaim_step.
  *	RECLAIM_STEP_NONE before the stage. For a folio that the stage found no write to
  *	do for, the kernel has completed the folio, see reclaim_ext_decline() in
@@ -105,6 +150,7 @@ struct reclaim_ext_state {
 	struct folio *folio;
 	struct reclaim_ext_call *call;
 	u8 node;
+	u8 write;
 	u8 step;
 	u8 done;
 };
@@ -117,6 +163,8 @@ struct reclaim_ext_state {
 enum reclaim_ext_later {
 	/* Stage (c) of the kernel, which sleeps. The folio is locked, at "prepared". */
 	RECLAIM_EXT_LATER_WRITE,
+	/* Free a folio that its write left clean, if it still is, and count how that ended. */
+	RECLAIM_EXT_LATER_FREE,
 	/* Activate a folio. */
 	RECLAIM_EXT_LATER_ACTIVATE,
 	RECLAIM_EXT_LATER_NR,
@@ -129,6 +177,8 @@ enum reclaim_ext_later {
  * @l: the call, as mm/vmscan.c has it
  * @target: the memcg that the scan reclaims for, or NULL
  * @gfp_mask: the allocation that the scan reclaims for
+ * @ctx: the swap writes of the call
+ * @folio_list: the list of the call, which takes the parts of a folio that a write splits
  * @here: the state of the folio that code of the extension has in line
  * @cur: @here while the code has a folio in line, NULL once it has ended the folio. The
  *	code has one folio in line at a time.
@@ -146,6 +196,8 @@ struct reclaim_ext_call {
 	struct reclaim_list *l;
 	struct mem_cgroup *target;
 	gfp_t gfp_mask;
+	struct swap_io_ctx *ctx;
+	struct list_head *folio_list;
 	struct reclaim_ext_state here;
 	struct reclaim_ext_state *cur;
 	struct list_head native;
