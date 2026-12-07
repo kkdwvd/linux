@@ -1467,37 +1467,53 @@ struct reclaim_list {
 
 /*
  * Does the call keep folios locked besides the one that a stage works on? The
- * staged batch has those that wait for their flush.
+ * staged batch has those that wait for their flush. An extension that walked
+ * the list, with the record @call, has those that it gave to its executors.
+ * @call is NULL in the instance of shrink_folio_list() that has no extension,
+ * which so has no code for one here.
  */
-static __always_inline bool reclaim_list_holds(struct reclaim_list *l)
+static __always_inline bool reclaim_list_holds(struct reclaim_list *l,
+					       struct reclaim_ext_call *call)
 {
-	return !list_empty(&l->staged.unflushed);
+	if (!list_empty(&l->staged.unflushed))
+		return true;
+	return call && reclaim_ext_holds(call);
 }
 
 /*
  * The loop of the kernel is about to wait, and it does not wait while other
- * folios stay locked. It flushes the TLB and unlocks the staged batch.
+ * folios stay locked. It flushes the TLB and unlocks the staged batch. The
+ * folios that executors hold for an extension come back as well: the call
+ * joins here, and every folio of the call has ended when the join returns.
  */
-static __always_inline void reclaim_list_unlock(struct reclaim_list *l)
+static __always_inline void reclaim_list_unlock(struct reclaim_list *l,
+						struct reclaim_ext_call *call)
 {
 	staged_folios_flush(&l->staged);
+	if (call && reclaim_ext_holds(call))
+		reclaim_ext_join(call);
 }
 
 /*
  * Allocate swap space for a folio in stage (a). The stage of the kernel waits
- * for a discard if it has to, with no other folio of the call locked. For an
- * extension, @ext, -EBUSY says that the allocation would wait.
+ * for a discard if it has to, with no other folio of the call locked. -EBUSY
+ * says that the allocation would wait, and that the stage has to give up its
+ * own folio first: for an extension, @ext, which leaves the folio, and for the
+ * stage of the kernel while an extension holds folios, see the join in
+ * reclaim_folio_prepare().
  */
 static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
-		struct folio *folio, bool ext)
+		struct folio *folio, bool ext, struct reclaim_ext_call *call)
 {
 	int ret;
 
 	if (ext)
 		return folio_alloc_swap(folio, false);
-	ret = folio_alloc_swap(folio, !reclaim_list_holds(l));
+	ret = folio_alloc_swap(folio, !reclaim_list_holds(l, call));
 	if (ret != -EBUSY)
 		return ret;
+	if (call && reclaim_ext_holds(call))
+		return -EBUSY;
 
 	/*
 	 * Don't wait for synchronous discard I/O while keeping other folios
@@ -1518,8 +1534,11 @@ static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
  * counts for the folio.
  *
  * Without @ext the stage waits where it has to, for writeback and for a
- * discard, after it has flushed and unlocked the staged batch. It drops a
- * poisoned folio, and puts one that it waited for back on the list.
+ * discard, after it has flushed and unlocked the staged batch and has the
+ * folios back that an extension holds: @call is the record of the extension
+ * that walked the list before, or NULL. It drops a poisoned folio. A folio
+ * that it waited for, or that it unlocked to join, goes back on the list, and
+ * the stage tries it again.
  *
  * With @ext an extension has the folio, and holds other folios locked that
  * are not in the staged batch. The stage neither waits nor takes the folio
@@ -1531,7 +1550,8 @@ static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
  */
 static __always_inline enum reclaim_step
 reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
-		      unsigned int *nr_pagesp, bool *unmappedp, bool ext)
+		      unsigned int *nr_pagesp, bool *unmappedp, bool ext,
+		      struct reclaim_ext_call *call)
 {
 	struct list_head *folio_list = l->folio_list;
 	bool ignore_references = l->ignore_references;
@@ -1687,9 +1707,10 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 			folio_unlock(folio);
 			/*
 			 * Don't wait for writeback while keeping
-			 * staged folios locked.
+			 * staged folios locked, or folios that an
+			 * extension holds.
 			 */
-			reclaim_list_unlock(l);
+			reclaim_list_unlock(l, call);
 			folio_wait_writeback(folio);
 			/* then go back and try same folio again */
 			list_add_tail(&folio->lru, folio_list);
@@ -1748,12 +1769,14 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 			    split_folio_to_list(folio, folio_list))
 				goto activate_locked;
 		}
-		ret = reclaim_folio_alloc_swap(l, folio, ext);
+		ret = reclaim_folio_alloc_swap(l, folio, ext, call);
 		if (ret) {
 			int __maybe_unused order = folio_order(folio);
 
 			if (ext && ret == -EBUSY)
 				goto leave_locked;
+			if (call && ret == -EBUSY)
+				goto join_locked;
 			if (!folio_test_large(folio))
 				goto activate_locked_split;
 			if (ret != -E2BIG)
@@ -1769,9 +1792,11 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 			}
 #endif
 			count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-			ret = reclaim_folio_alloc_swap(l, folio, ext);
+			ret = reclaim_folio_alloc_swap(l, folio, ext, call);
 			if (ext && ret == -EBUSY)
 				goto leave_locked;
+			if (call && ret == -EBUSY)
+				goto join_locked;
 			if (ret)
 				goto activate_locked_split;
 		}
@@ -1838,6 +1863,22 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 	step = RECLAIM_STEP_STAGE;
 	goto out;
 
+join_locked:
+	/*
+	 * The swap allocation would wait for a discard, and an extension holds
+	 * folios locked. They come back at the join, which writes folios, runs
+	 * code of the extension and waits for executors. So the stage gives up
+	 * its own folio first, as where it waits for writeback: it unlocks the
+	 * folio, joins, and tries the same folio again. Nothing is held then,
+	 * and the allocation waits for the discard. The folio is counted as
+	 * scanned when the stage has it again.
+	 */
+	folio_unlock(folio);
+	sc->nr_scanned -= nr_pages;
+	reclaim_list_unlock(l, call);
+	list_add_tail(&folio->lru, folio_list);
+	step = RECLAIM_STEP_DONE;
+	goto out;
 leave_locked:
 	folio_unlock(folio);
 	step = RECLAIM_STEP_LEAVE;
@@ -2080,7 +2121,8 @@ reclaim_folio_settle(struct reclaim_list *l, struct folio *folio,
  * What follows is for an extension that walks the list of a
  * shrink_folio_list() call in place of the loop of the kernel, see
  * mm/bpf_reclaim.c. It runs in the scanning task, between the entry of the
- * extension and its return.
+ * extension and its return or at the join of the call, but for
+ * reclaim_folio_finish(), which any task calls that has the folio.
  */
 
 /* Take the folio off the list that the loop of the kernel would take next. */
@@ -2132,7 +2174,7 @@ bool reclaim_list_prepare(struct reclaim_list *l, struct folio *folio,
 	unsigned int nr_pages;
 	bool unmapped;
 
-	*step = reclaim_folio_prepare(l, folio, &nr_pages, &unmapped, true);
+	*step = reclaim_folio_prepare(l, folio, &nr_pages, &unmapped, true, NULL);
 	if (*step == RECLAIM_STEP_LEAVE) {
 		/* The loop of the kernel counts the folio when it takes it. */
 		l->sc->nr_scanned = nr_scanned;
@@ -2376,7 +2418,7 @@ retry:
 			list_del(&folio->lru);
 
 			step = reclaim_folio_prepare(&l, folio, &nr_pages,
-						     &unmapped, false);
+						     &unmapped, false, ext);
 			if (step == RECLAIM_STEP_STAGE) {
 				staged_folios_add(&l.staged, folio, unmapped);
 				continue;
@@ -2385,6 +2427,15 @@ retry:
 		reclaim_folio_settle(&l, folio, step, nr_pages);
 	}
 	/* 'folio_list' is always empty here */
+
+	/*
+	 * The folios that an extension gave to its executors come back. This is
+	 * the join of the call. It is before the demotion, so a second pass has
+	 * a join of its own. The loop joins earlier where it has to wait, see
+	 * reclaim_list_unlock().
+	 */
+	if (ext && ext->open)
+		reclaim_ext_join(ext);
 
 	/* Migrate folios selected for demotion */
 	nr_demoted = demote_folio_list(&l.demote_folios, pgdat, memcg);

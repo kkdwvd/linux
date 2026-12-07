@@ -12,8 +12,9 @@
  * task: kswapd, a direct reclaimer, a task over the limit of its memcg, a writer of
  * memory.reclaim. PF_MEMALLOC is set, and no lock is held. The code takes folios off the
  * list with bpf_reclaim_next(). When it returns, the loop of the kernel takes the folios
- * that are still on the list and those that the code left to it. A call that could not
- * demote some of its folios enters list() a second time, with those folios as its list.
+ * that are still on the list and those that the code left to it. Then the call joins, see
+ * reclaim_ext_join(). A call that could not demote some of its folios enters list() a
+ * second time, with those folios as its list, and joins again.
  *
  * The stages. The kfuncs run the stages of shrink_folio_list() for a folio with the
  * functions that mm/vmscan.c has for its own loop: reclaim_list_prepare() is stage (a),
@@ -33,14 +34,16 @@
  * which has room for one. And the kernel knows which folio a frame holds that no folio
  * hosts.
  *
- * The ends. An end kfunc does the work on the folio, puts it on the lists of the call and
- * counts it, see reclaim_ext_end(). An end does not sleep, and code may call it with
- * interrupts off. So it leaves to the scanning task what it cannot do there: the write of a
- * folio that the code gives to the kernel at "prepared", which sleeps, and with interrupts
- * off the work on a folio that is freed or activated, which takes locks of mm that are not
- * taken so. Such a folio waits on a list of the call until the task is in a kfunc that may
- * sleep or back in the kernel, see reclaim_ext_later(). Only the folio that waits for its
- * write is locked there.
+ * The ends. An end kfunc does the work on the folio in the task that calls it, see
+ * reclaim_ext_end(). In the scanning task it also puts the folio on the lists of the call
+ * and counts it. An end does not sleep, and code may call it with interrupts off. So it
+ * leaves to the scanning task what it cannot do there: the write of a folio that the code
+ * gives to the kernel at "prepared", which sleeps, and with interrupts off the work on a
+ * folio that is freed or activated, which takes locks of mm that are not taken so. Such a
+ * folio waits on a list of the call until the task is in a kfunc that may sleep or back in
+ * the kernel, see reclaim_ext_later(). Only the folio that waits for its write is locked
+ * there. An executor leaves the lists and the counts to the scan of the folio, and this
+ * work as well, see below.
  *
  * Sleeping. bpf_reclaim_prepare(), bpf_reclaim_prepare_all() and the writes sleep, so a
  * list() that calls them is sleepable. A folio that has a write to do is locked from stage
@@ -79,11 +82,29 @@
  * bpf_reclaim_finish() there, see reclaim_ext_destroy(). reclaim_ext_resume() says why the
  * kernel may run code of the extension inside a kfunc here.
  *
+ * Executors. bpf_reclaim_enqueue() suspends a frame into the queue "exec" of a key, which
+ * the keeper of the kernel keeps, see <linux/bpf_coro_queue.h>. The folio is off every list
+ * while it is there, and folio->lru.next keeps naming its state. An executor is a task that
+ * runs a syscall program which is bound to list(). In a round, see
+ * bpf_reclaim_round_begin(), it takes continuations out and calls them. The continuation
+ * writes the folio and ends it. The end kfunc does the work on the folio in the executor:
+ * it takes the folio off the swap cache, or activates it. Then it gives the
+ * folio back to its scan: it says in the slot what it did, sets @back, and wakes the
+ * scanning task. The scan does the rest at its join, see reclaim_ext_back(): it counts the
+ * folio and puts it on its lists. So the executors add the write and the end to a scan, and
+ * the scan stays the only task that knows what it reclaimed.
+ *
+ * The scanning task is the only one that reads or changes the lists of its call and that
+ * gives a slot back to the reserve. Once a folio is in the queue, an executor may have it,
+ * so the scanning task does not look at its state before @back is set. An executor does
+ * not touch the slot after it has set @back.
+ *
  * One extension is attached at a time, to the whole system. With none attached the
  * kernel's path only has jump labels more than a kernel without this file.
  */
 #include <linux/bpf.h>
 #include <linux/bpf_coro.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/bpf_reclaim.h>
 #include <linux/bpf_verifier.h>
 #include <linux/btf.h>
@@ -97,11 +118,19 @@
 #include <linux/percpu.h>
 #include <linux/poison.h>
 #include <linux/rcupdate.h>
+#include <linux/rcuwait.h>
 #include <linux/sched.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/mm.h>
+#include <linux/slab.h>
+#include <linux/swap.h>
+#include <linux/swap_ops.h>
 #include <linux/uaccess.h>
 #include <linux/wait_bit.h>
+#include <linux/workqueue.h>
 
 #include "internal.h"
+#include "swap.h"
 #include "bpf_reclaim_graph.h"
 
 DEFINE_STATIC_KEY_FALSE(reclaim_ext_key);
@@ -111,18 +140,57 @@ static DEFINE_MUTEX(reclaim_ext_mutex);
 /* The calls that are open. A detach waits for them. */
 static atomic_t reclaim_ext_calls_open;
 
-/* A slot has the state of its folio, the header of the frame and the frame. */
+/* How a folio comes back to its scan from the executors, see reclaim_ext_back(). */
+enum reclaim_ext_back {
+	/* No code ended it: the keeper or a drop gave it back, or the join took it back. */
+	RECLAIM_EXT_BACK_NONE,
+	/* Its code ended it, and left the work on the folio to the scanning task, see @step. */
+	RECLAIM_EXT_BACK_STEP,
+	/* Its code ended it, and the executor did the work on the folio. */
+	RECLAIM_EXT_BACK_DONE,
+};
+
+/* A slot has the state of its folio, the header of the frame, the frame, and the link. */
 #define RECLAIM_EXT_SLOT	320
 static_assert(sizeof(struct reclaim_ext_slot) <= RECLAIM_EXT_SLOT);
 /*
- * The slots that are in use at once: the folios that wait for a flush in every scan, and
- * what each CPU keeps in its cache, 16 slots. The scans share the reserve, so a scan finds
- * no slot while the others have them.
+ * The slots that are in use at once: the folios that wait in a queue of their scan or in
+ * the queue "exec", and what each CPU keeps in its cache, 16 slots. The first number is the
+ * capacity that the graph gives a key of the queue "exec", see RECLAIM_EXEC_CAP. The scans
+ * share the reserve, so a scan finds no slot while the others have them, also when no key
+ * is full.
  */
-#define RECLAIM_EXT_NR_SLOTS	(4096 + 16 * num_possible_cpus())
+#define RECLAIM_EXT_NR_SLOTS	(RECLAIM_EXEC_CAP + 16 * num_possible_cpus())
 
 /* The slots of the extension that is attached, if its programs take frames. */
 static struct bpf_coro_reserve *reclaim_ext_slots;
+
+static void reclaim_ext_exec_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
+				     enum bpf_coro_queue_cause cause);
+
+/* The queue "exec", as the keeper keeps it, and its instance for each key. */
+static struct bpf_coro_queue reclaim_ext_exec = {
+	.graph = &reclaim_folio_graph,
+	.queue = F_Q_EXEC,
+	.drop = reclaim_ext_exec_dropped,
+};
+static struct bpf_coro_instance reclaim_ext_execs[BPF_RECLAIM_KEYS];
+
+/**
+ * struct bpf_reclaim_round - the round of an executor, see bpf_reclaim_round_begin()
+ * @call: what current->reclaim_ext_call names during the round. It has @round set.
+ * @ctx: the swap writes of the round, which go out as one batch
+ * @noreclaim: the PF_MEMALLOC that the task had before the round
+ */
+struct bpf_reclaim_round {
+	struct reclaim_ext_call call;
+	struct swap_io_ctx ctx;
+	unsigned int noreclaim;
+};
+
+/* The handle of a continuation that bpf_reclaim_dequeue() took out of the queue "exec". */
+struct bpf_reclaim_cont {
+};
 
 struct reclaim_ext_stats {
 	u64 v[BPF_RECLAIM_STAT_NR];
@@ -214,11 +282,13 @@ static void reclaim_ext_call_open(struct reclaim_ext_call *call)
 {
 	int i;
 
+	call->round = false;
 	call->destroying = false;
 	call->resuming = false;
 	call->cur = NULL;
 	reclaim_ext_slots_init(&call->prepare);
 	call->nr_prepare = 0;
+	reclaim_ext_slots_init(&call->queued);
 	INIT_LIST_HEAD(&call->native);
 	for (i = 0; i < RECLAIM_EXT_LATER_NR; i++)
 		INIT_LIST_HEAD(&call->later[i]);
@@ -239,13 +309,54 @@ void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanne
 	this_cpu_add(reclaim_ext_stats.v[BPF_RECLAIM_STAT_SCANNED], nr_scanned);
 	if (!call->open)
 		return;
-	/* list() has left no folio with the call. */
-	WARN_ON_ONCE(call->cur || call->prepare.first || !list_empty(&call->native) ||
-		     call->nr_later || !llist_empty(&call->refused));
+	/* list() has left no folio with the call, and the join has every folio back. */
+	WARN_ON_ONCE(call->cur || call->prepare.first || call->queued.first ||
+		     !list_empty(&call->native) || call->nr_later ||
+		     !llist_empty(&call->refused));
 	current->reclaim_ext_call = NULL;
 	call->open = false;
 	if (atomic_dec_and_test(&reclaim_ext_calls_open))
 		wake_up_var(&reclaim_ext_calls_open);
+}
+
+/*
+ * Give a folio that was with the executors back to its scan. The caller has the folio: an
+ * executor that ends or drops it, or the keeper.
+ *
+ * The scanning task is woken only if it sleeps. It names itself in the slot before it looks
+ * at @back for the last time, see reclaim_ext_join_one(). So it sees @back, or it is seen here.
+ * A task that works on its list, takes folios back or spins is not there, and this is a
+ * store and a load in the slot. The wake-up is in a read section of RCU, which keeps the
+ * task for it: the task may leave the join, return and exit once it sees @back.
+ *
+ * The scanning task may also give the slot to another folio as soon as it sees @back, so
+ * nothing here touches the state or the call after that, and the waiter that this finds may
+ * be the task of that folio, which looks at its folios again. The slots themselves stay
+ * until the detach, and the close of the queue waits for the callers of this function, see
+ * bpf_coro_queue_synchronize().
+ */
+static void reclaim_ext_give_back(struct reclaim_ext_slot *slot)
+{
+	smp_store_mb(slot->back, true);
+	if (rcuwait_active(&slot->wait))
+		rcuwait_wake_up(&slot->wait);
+}
+
+/*
+ * The keeper gives a folio back that waited in the queue "exec": its 10 s are over, or the
+ * BPF kthread that served the key has ended, see BPF_CORO_QUEUE_SERVER. The key is stalled
+ * either way until an executor asks again, and the folio counts as expired either way: the
+ * extension has one count for the folios that nobody came for. No code of the extension has
+ * run for the folio since it went in, so the scan finds it as it gave it. The scan runs the
+ * destroy function of the frame at its join, and its own path takes the folio. This is in
+ * the work of the instance, in a kernel thread.
+ */
+static void reclaim_ext_exec_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
+				     enum bpf_coro_queue_cause cause)
+{
+	if (cause == BPF_CORO_QUEUE_LEASE || cause == BPF_CORO_QUEUE_SERVER)
+		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_EXPIRED]);
+	reclaim_ext_give_back(container_of(link, struct reclaim_ext_slot, link));
 }
 
 /*
@@ -410,6 +521,40 @@ static enum reclaim_step reclaim_ext_end_step(struct reclaim_ext_state *st, bool
 }
 
 /*
+ * An executor ends a folio. The keeper learns that the continuation is over. The executor
+ * does the work of @step on the folio, but for stage (c), whose write may add to the list
+ * of the scan, and for what an end does not do with interrupts off, see
+ * reclaim_ext_end_later(). Then the scan of the folio gets it back, and the slot says what
+ * is left to do, see reclaim_ext_back().
+ */
+static noinline void reclaim_ext_end_out(struct reclaim_ext_state *st, enum reclaim_step step,
+					 u8 item)
+{
+	struct reclaim_ext_slot *slot = container_of(st, struct reclaim_ext_slot, st);
+	struct reclaim_ext_call *call = st->call;
+	struct folio *folio = st->folio;
+
+	/* Only a taken link gets here: the keeper runs no code for a frame in a slot. */
+	if (WARN_ON_ONCE(!bpf_coro_queue_done(&slot->link)))
+		return;
+	slot->item = item;
+	if (step == RECLAIM_STEP_STAGE || reclaim_ext_end_later(step)) {
+		slot->step = step;
+		slot->how = RECLAIM_EXT_BACK_STEP;
+	} else {
+		/* The folio may be freed below. The call stays until its join has the folio. */
+		slot->nr_pages = folio_nr_pages(folio);
+		slot->done = reclaim_folio_finish(folio, step, call->gfp_mask, call->target,
+						  slot->nr_pages);
+		slot->item = reclaim_ext_end_item(item, slot->done);
+		slot->how = RECLAIM_EXT_BACK_DONE;
+	}
+	/* The executor has no folio any more, see bpf_reclaim_dequeue(). */
+	pagefault_enable();
+	reclaim_ext_give_back(slot);
+}
+
+/*
  * Stage (a) found no write to do for the folio of @st, and the TLB is flushed. The kernel
  * completes the folio here, inside the kfunc that ran the stage: it does what the stage
  * decided, and unlocks a folio that its own loop goes on with. So nothing of the folio is
@@ -473,9 +618,10 @@ static void reclaim_ext_end_declined(struct reclaim_ext_state *st)
 
 /*
  * Code ends a folio: bpf_reclaim_finish(), or bpf_reclaim_keep() with @keep and @activate.
- * The task does the work on the folio, but for what it leaves for later, see
- * reclaim_ext_later(). It puts the folio on the lists of its call and counts it, and the
- * slot of the folio goes back to the reserve.
+ * The calling task does the work on the folio, but for what it leaves to the scanning task,
+ * see reclaim_ext_later(). The scanning task also puts the folio on the lists of its call
+ * and counts it, and the slot of the folio goes back to the reserve. An executor gives the
+ * folio back to its scan, see reclaim_ext_end_out().
  *
  * A folio that the kernel takes back is ended by the destroy function of its frame. The
  * kernel completes such a folio from the node that it is at, whichever end the function
@@ -484,7 +630,8 @@ static void reclaim_ext_end_declined(struct reclaim_ext_state *st)
 static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activate)
 {
 	struct reclaim_ext_call *call = st->call;
-	bool taken = call->destroying;
+	/* The call is on the stack of the scanning task: an executor does not ask it this. */
+	bool taken = !st->out && call->destroying;
 	struct folio *folio = st->folio;
 	enum reclaim_step step;
 	u8 node = st->node, item;
@@ -505,6 +652,10 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 		item = BPF_RECLAIM_STAT_FREED;
 	else
 		item = BPF_RECLAIM_STAT_PUT_BACK;
+	if (unlikely(st->out)) {
+		reclaim_ext_end_out(st, step, item);
+		return;
+	}
 	/* The state is not read from here on: its slot may be another folio's. */
 	reclaim_ext_state_put(st);
 	call->cur = NULL;
@@ -635,12 +786,13 @@ static void reclaim_ext_returned(struct reclaim_ext_call *call)
  * Run the destroy function of the frame. It is code of the extension: it releases what the
  * frame holds and ends the folio. The end is bpf_reclaim_finish() here, see
  * reclaim_ext_end(): the kernel's path completes the folio from the node that it is at,
- * which is the drop of the queue "prepare".
+ * which is the drop of the queues "prepare" and "exec".
  *
  * The destroy function was verified for the node that the folio was suspended at, in the
  * context of its queue, as code that does not sleep. The caller is the scanning task, in
- * the call that has the folio: that is the context of "prepare". The task is in the kernel
- * or in bpf_reclaim_prepare_all(), where list() holds nothing, see reclaim_ext_resume().
+ * the call that has the folio: that is the context of "prepare", and a task as "exec" asks.
+ * The task is in the kernel or in bpf_reclaim_prepare_all(), where list() holds nothing,
+ * see reclaim_ext_resume().
  *
  * The call is open, so the extension is attached and its program stays. bpf_coro_keep()
  * finds a reference, and bpf_coro_destroy() gives it up.
@@ -653,6 +805,7 @@ static noinline void reclaim_ext_destroy(struct reclaim_ext_call *call,
 {
 	void *frame = reclaim_ext_slot_frame(slot);
 
+	slot->st.out = false;
 	call->cur = &slot->st;
 	call->destroying = true;
 	bpf_coro_keep(frame);
@@ -667,7 +820,8 @@ static noinline void reclaim_ext_destroy(struct reclaim_ext_call *call,
 /*
  * Resume the frame of @slot in the scanning task, with its folio at the node that the state
  * names. The continuation may sleep. The call is open, so the extension cannot go away.
- * The continuation ends the folio, so the slot may be another folio's when this returns.
+ * The continuation ends the folio or suspends it again, so the slot may be another folio's
+ * when this returns.
  *
  * The caller is bpf_reclaim_prepare_all(), which list() calls. A kfunc does not run frames
  * inside the program that calls it as a rule, see "Frames in the queues of a computation
@@ -679,7 +833,8 @@ static noinline void reclaim_ext_destroy(struct reclaim_ext_call *call,
  * - The depth. The code that is resumed cannot come back to the kfunc. The kfunc takes the
  *   list, which is an argument of list(), and the verifier lets no argument of a member wait
  *   in a frame, see coro_ref_outlives_call(). The kfuncs that take the list also check
- *   @resuming and @destroying of the call.
+ *   @resuming and @destroying of the call. A continuation that suspends again does so into
+ *   "exec", which nothing serves inside the kfunc.
  * - A continuation that the kernel unwinds. Its landing pads end the folio, with
  *   bpf_reclaim_finish(), and release what else the frame held, and the cancellation ends
  *   here, see __bpf_coro_run(): list() goes on behind the kfunc as after a continuation
@@ -689,6 +844,7 @@ static noinline void reclaim_ext_destroy(struct reclaim_ext_call *call,
 static void reclaim_ext_resume(struct reclaim_ext_call *call, struct reclaim_ext_slot *slot,
 			       enum bpf_reclaim_stat item)
 {
+	slot->st.out = false;
 	call->cur = &slot->st;
 	call->resuming = true;
 	pagefault_disable();
@@ -726,10 +882,11 @@ static bool reclaim_ext_stage(struct reclaim_ext_call *call, struct reclaim_ext_
  *
  * list() of the extension takes folios off the list. When it has returned, the kernel has
  * the folios that the code left to it: they are back on the list, in the order in which the
- * code took them, or with the stage of the loop that takes them next.
+ * code took them, or with the stage of the loop that takes them next. The folios that the
+ * code gave to executors are with the call, see reclaim_ext_join().
  *
- * A call that could not demote some of its folios comes here a second time, with those
- * folios as its list.
+ * A call that could not demote some of its folios comes here a second time, after its join,
+ * with those folios as its list.
  *
  * The list stays as it is if no extension is attached, and in a scan that nests.
  */
@@ -762,6 +919,145 @@ void reclaim_ext_list(struct reclaim_ext_call *call)
 	call->nr_prepare = 0;
 	reclaim_ext_later_run(call);
 	reclaim_list_leave(call->l, &call->native);
+}
+
+/*
+ * How long a scan waits at its join for an executor that has a folio in its hands, before
+ * it sleeps. The executor is writing the folio on another CPU, and a page is compressed in
+ * less time than a task takes to sleep and wake. A start value that is not measured.
+ */
+#define RECLAIM_EXT_JOIN_SPIN_NS	(50 * NSEC_PER_USEC)
+
+/*
+ * Find a folio of @call that is back from the executors. With @take, take back the first
+ * one that no executor has taken out. Returns where the slot hangs in the list of the call.
+ */
+static struct reclaim_ext_slot **reclaim_ext_join_find(struct reclaim_ext_call *call, bool take)
+{
+	struct reclaim_ext_slot *slot, **pp;
+
+	for (pp = &call->queued.first; (slot = *pp); pp = &slot->next) {
+		if (smp_load_acquire(&slot->back))
+			return pp;
+		if (take && bpf_coro_queue_take_back(&slot->link)) {
+			reclaim_ext_count(BPF_RECLAIM_STAT_TAKEN_BACK, 1);
+			return pp;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Get one folio back that the call gave to executors, and take it off the list of the call.
+ * A folio that no executor has taken out is taken back here, one for each call, so that the
+ * executors go on with the others while this task works on it. If neither is there,
+ * executors have every folio that is left in their hands. The task waits for one of them,
+ * for RECLAIM_EXT_JOIN_SPIN_NS without a sleep and then asleep. Only a task that sleeps is
+ * woken, see reclaim_ext_give_back().
+ *
+ * The task walks the folios that are left before each sleep and after it. Those are one for
+ * each continuation that an executor is running, and not what the call gave out: whatever
+ * still waited in a queue was taken back above.
+ */
+static struct reclaim_ext_slot *reclaim_ext_join_one(struct reclaim_ext_call *call)
+{
+	struct reclaim_ext_slot *slot, **pp;
+	u64 until;
+
+	pp = reclaim_ext_join_find(call, true);
+	/* A folio does not go back into the queue, so from here on only @back changes. */
+	until = pp ? 0 : local_clock() + RECLAIM_EXT_JOIN_SPIN_NS;
+	while (!pp) {
+		if (local_clock() < until && !need_resched()) {
+			cpu_relax();
+			pp = reclaim_ext_join_find(call, false);
+			continue;
+		}
+		/*
+		 * The task names itself in the folios that it waits for before it looks at
+		 * @back, so that the wake-up of a folio that comes is not lost. Its name is
+		 * gone before a slot leaves the call.
+		 */
+		for (slot = call->queued.first; slot; slot = slot->next)
+			prepare_to_rcuwait(&slot->wait);
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		pp = reclaim_ext_join_find(call, false);
+		if (!pp)
+			schedule();
+		__set_current_state(TASK_RUNNING);
+		for (slot = call->queued.first; slot; slot = slot->next)
+			rcu_assign_pointer(slot->wait.task, NULL);
+	}
+	slot = *pp;
+	*pp = slot->next;
+	if (!slot->next)
+		call->queued.tail = pp;
+	return slot;
+}
+
+/*
+ * A folio is back from the executors. Do what is left to its scan: the slot says how the
+ * folio comes back, see enum reclaim_ext_back.
+ */
+static void reclaim_ext_back(struct reclaim_ext_call *call, struct reclaim_ext_slot *slot)
+{
+	struct folio *folio = slot->st.folio;
+	/* What an executor did with the folio, or what it left to do, by @how. */
+	enum reclaim_done done = slot->done;
+	enum reclaim_step step = slot->step;
+	u32 nr_pages = slot->nr_pages;
+	u8 how = slot->how, item = slot->item;
+
+	if (how == RECLAIM_EXT_BACK_NONE) {
+		/*
+		 * No code has ended the folio, so the destroy function of its frame runs. Its
+		 * end leaves the folio to stage (c), see reclaim_ext_later().
+		 */
+		reclaim_ext_destroy(call, slot);
+		return;
+	}
+	/* The executor's code ended the folio. The scan counts the end and has the lists. */
+	reclaim_ext_slot_put(call, slot);
+	if (how == RECLAIM_EXT_BACK_DONE) {
+		reclaim_list_account(call->l, folio, done, nr_pages);
+	} else if (step == RECLAIM_STEP_STAGE) {
+		reclaim_list_reclaim(call->l, folio);
+	} else {
+		/* The end had interrupts off, see reclaim_ext_end_later(). */
+		item = reclaim_ext_end_item(item, reclaim_ext_settle(call, folio, step));
+	}
+	reclaim_ext_count(item, 1);
+}
+
+/**
+ * reclaim_ext_join - the join of a shrink_folio_list() call with the folios that left it
+ * @call: the call, which is open. list() has returned. The loop of the kernel has no folio
+ *	left, or it joins early and has unlocked the folio that its stage works on.
+ *
+ * The call gets the folios back that it gave to executors, one at a time, see
+ * reclaim_ext_join_one(). A folio that an executor ended is counted and put on the lists of
+ * the call. A folio that no code ended is written here: one that no executor took out, that
+ * an executor dropped, or that the keeper gave back. The destroy function of its frame runs
+ * first, see reclaim_ext_destroy(), and then stage (c) takes the folio.
+ *
+ * The loop of the kernel joins earlier where it has to wait for a folio of its own, for
+ * writeback or for a discard: it does not wait while other folios stay locked, see
+ * reclaim_list_unlock() in mm/vmscan.c. Those are the folios that executors have, see
+ * reclaim_ext_holds(). The folio that it waits for is unlocked there, so the join holds no
+ * folio of the loop while it writes, runs code of the extension and waits for executors.
+ * The loop has folios left on its list then, and goes on with them after the join. The join
+ * after the loop finds nothing to do. A call that enters list() a second time joins a
+ * second time.
+ */
+void reclaim_ext_join(struct reclaim_ext_call *call)
+{
+	for (;;) {
+		cond_resched();
+		reclaim_ext_later_run(call);
+		if (!call->queued.first)
+			break;
+		reclaim_ext_back(call, reclaim_ext_join_one(call));
+	}
 }
 
 __bpf_kfunc_start_defs();
@@ -1009,6 +1305,166 @@ __bpf_kfunc u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list)
 }
 
 /**
+ * bpf_reclaim_enqueue - give a folio to the executors of a key
+ * @frame__coro_offer: the frame of a folio at "prepared", with the folio in it
+ * @key: the key, below BPF_RECLAIM_KEYS
+ * @aux: the program
+ *
+ * The frame waits in the queue "exec" of @key. An executor takes its continuation out with
+ * bpf_reclaim_dequeue() and calls it at "prepared", where it writes and ends the folio. The
+ * kernel does not wake anyone: the code wakes its executor, with bpf_task_wake() for one.
+ *
+ * The scan gets the folio back at its join when the executor has ended it, and counts it.
+ * It also gets back a folio that no executor took out: at its join, where it writes the
+ * folio itself, or after 10 s in the queue. After those 10 s the queue of @key declines
+ * until an executor asks it for a continuation again. For a folio that comes back without
+ * an end, the scanning task runs the destroy function of the frame at its join, with the
+ * folio at "prepared". The destroy function ends the folio, and the end is
+ * bpf_reclaim_finish() there: the kernel's path takes the folio.
+ *
+ * Only the scanning task calls this: in list(), or in a continuation that
+ * bpf_reclaim_prepare_all() resumed.
+ *
+ * Returns true if the frame waits. Returns false if no folio hosts the frame, if @key is
+ * out of range, or if the queue of @key does not take the folio: it has RECLAIM_EXEC_CAP
+ * folios, or its executors did not serve it in time. The folio is at "prepared" as before
+ * then, and the code goes on with it.
+ */
+__bpf_kfunc bool bpf_reclaim_enqueue(void *frame__coro_offer, u32 key, struct bpf_prog_aux *aux)
+{
+	struct reclaim_ext_slot *slot = reclaim_ext_frame_slot(frame__coro_offer);
+	struct reclaim_ext_state *st;
+	struct reclaim_ext_call *call;
+
+	if (!slot)
+		return false;
+	if (key >= BPF_RECLAIM_KEYS) {
+		reclaim_ext_count(BPF_RECLAIM_STAT_ENQUEUE_DECLINED, 1);
+		return false;
+	}
+	st = &slot->st;
+	call = st->call;
+	/* The link is idle: the slot is new, or a queue declined it. */
+	memset(&slot->link, 0, sizeof(slot->link));
+	slot->back = false;
+	slot->how = RECLAIM_EXT_BACK_NONE;
+	/* An executor may run the continuation as soon as the frame is in the queue. */
+	st->out = true;
+	call->cur = NULL;
+	if (bpf_coro_queue_enqueue_hosted(&reclaim_ext_execs[key], &slot->link, frame__coro_offer,
+					  0, aux->prog)) {
+		st->out = false;
+		call->cur = st;
+		reclaim_ext_count(BPF_RECLAIM_STAT_ENQUEUE_DECLINED, 1);
+		return false;
+	}
+	reclaim_ext_slots_add(&call->queued, slot);
+	reclaim_ext_count(BPF_RECLAIM_STAT_ENQUEUED, 1);
+	return true;
+}
+
+/**
+ * bpf_reclaim_round_begin - begin a round of an executor
+ *
+ * A round is the time in which a task serves the queue "exec". The task has PF_MEMALLOC in
+ * it, as a scanning task has: what the writes allocate comes from the reserves, and does
+ * not start a scan. The swap writes of the round are batched as those of a scan are, see
+ * swap_add_folio(): a batch goes out when it has SWAP_CLUSTER_MAX folios, when the next
+ * folio does not follow the last one on the device, and at once on a device that is
+ * synchronous. What is left goes out when bpf_reclaim_dequeue() finds nothing and when the
+ * round ends, so fewer than SWAP_CLUSTER_MAX folios wait for that.
+ *
+ * It sleeps, for the memory of the round, so an executor begins its round before it takes
+ * a continuation out.
+ *
+ * Returns the round, which the program ends with bpf_reclaim_round_end(). Returns NULL if
+ * the task is in a round or reclaims already, or if there is no memory for the round.
+ */
+__bpf_kfunc struct bpf_reclaim_round *bpf_reclaim_round_begin(void)
+{
+	struct bpf_reclaim_round *round;
+
+	if (current->reclaim_ext_call || (current->flags & PF_MEMALLOC))
+		return NULL;
+	round = kzalloc(sizeof(*round), GFP_KERNEL);
+	if (!round)
+		return NULL;
+	round->call.round = true;
+	round->call.ctx = &round->ctx;
+	current->reclaim_ext_call = &round->call;
+	/* For lockdep the task reclaims from here on, like kswapd in balance_pgdat(). */
+	fs_reclaim_acquire(GFP_KERNEL);
+	round->noreclaim = memalloc_noreclaim_save();
+	return round;
+}
+
+/**
+ * bpf_reclaim_round_end - end a round
+ * @round: the round of this task
+ *
+ * The swap writes of the round go out, which may sleep. This is the end that a landing pad
+ * calls.
+ */
+__bpf_kfunc void bpf_reclaim_round_end(struct bpf_reclaim_round *round)
+{
+	swap_write_submit(&round->ctx);
+	memalloc_noreclaim_restore(round->noreclaim);
+	fs_reclaim_release(GFP_KERNEL);
+	current->reclaim_ext_call = NULL;
+	kfree(round);
+}
+
+/**
+ * bpf_reclaim_dequeue - take a continuation out of the queue "exec" of a key
+ * @key: the key, below BPF_RECLAIM_KEYS
+ * @aux: the program, which is bound to list() of the extension
+ *
+ * The task is in a round. It calls the continuation, which is at "prepared" and may sleep, or
+ * gives it back with bpf_reclaim_drop(). Until the folio has ended or the handle is
+ * dropped, the task holds a folio that may be of its own address space, locked until its
+ * write, so it runs with page faults disabled, like list().
+ *
+ * Returns the handle of the continuation of the folio that waited longest. Returns NULL if
+ * none waits for this program, if @key is out of range, or outside a round. The swap writes
+ * of the round go out when none waits, which may sleep.
+ */
+__bpf_kfunc struct bpf_reclaim_cont *bpf_reclaim_dequeue(u32 key, struct bpf_prog_aux *aux)
+{
+	struct reclaim_ext_call *round = current->reclaim_ext_call;
+	struct bpf_coro_link *link;
+
+	if (key >= BPF_RECLAIM_KEYS || !round || !round->round)
+		return NULL;
+	link = bpf_coro_queue_dequeue(&reclaim_ext_execs[key], aux);
+	if (!link) {
+		swap_write_submit(round->ctx);
+		return NULL;
+	}
+	pagefault_disable();
+	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_DEQUEUED]);
+	return link->frame;
+}
+
+/**
+ * bpf_reclaim_drop - give a continuation back that the program did not call
+ * @cont: the handle
+ *
+ * The folio goes back to its scan, which runs the destroy function of the frame at its join.
+ * Its own path takes the folio then. It does not sleep, so a landing pad can call it.
+ */
+__bpf_kfunc void bpf_reclaim_drop(struct bpf_reclaim_cont *cont)
+{
+	struct reclaim_ext_slot *slot = reclaim_ext_frame_slot(cont);
+
+	/* The frames of the queue are all in slots, so the drop is in line, like an end. */
+	if (WARN_ON_ONCE(!slot) || WARN_ON_ONCE(!bpf_coro_queue_done(&slot->link)))
+		return;
+	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_DROPPED]);
+	pagefault_enable();
+	reclaim_ext_give_back(slot);
+}
+
+/**
  * bpf_reclaim_write - write a folio out
  * @folio: the folio, at the node "prepared"
  *
@@ -1021,20 +1477,22 @@ __bpf_kfunc u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list)
  * outcome is what the kernel knows when the write returns. The end looks again: it frees
  * the folio only if it is still clean and nothing else uses it, see bpf_reclaim_finish().
  *
- * The write is part of the swap writes of the scan.
+ * The write is part of the swap writes of the task: of the scan in the scanning task, and
+ * of the round in an executor. An executor that is not in a round does not write.
  *
  * Returns an enum bpf_reclaim_outcome.
  */
 __bpf_kfunc u32 bpf_reclaim_write(struct folio *folio)
 {
 	struct reclaim_ext_state *st = reclaim_ext_state(folio);
-	struct reclaim_ext_call *call = st->call;
+	/* The call of the scan in the scanning task, the round in an executor. */
+	struct reclaim_ext_call *call = current->reclaim_ext_call;
 
 	/*
 	 * The folio may have been poisoned while it was locked. The kernel does not read
 	 * such a folio, see stage (c) of shrink_folio_list().
 	 */
-	if (folio_contain_hwpoisoned_page(folio)) {
+	if (unlikely(!call) || folio_contain_hwpoisoned_page(folio)) {
 		folio_unlock(folio);
 		return reclaim_ext_wrote(st, FOLIO_WRITE_KEEP);
 	}
@@ -1050,13 +1508,14 @@ __bpf_kfunc u32 bpf_reclaim_write(struct folio *folio)
  * At "isolated" the loop of the kernel takes the folio when list() has returned, as it
  * takes a folio that never came off the list. A folio that bpf_reclaim_prepare() declined
  * for is complete already, and this ends the invocation. At "prepared" the kernel writes
- * the folio and ends it when the task is next in a kfunc of list() that may sleep or back
- * in the kernel. At "written" the kfunc does what the kernel does after its write. The
- * folio is not locked there. A folio that the write left clean is locked if that works at
- * once, and freed if it is still clean and nothing else uses it: BPF_RECLAIM_STAT_FREED. It
- * goes back on the LRU if a task has locked it, has mapped it again or holds a reference to
- * it, or if it is dirty again: BPF_RECLAIM_STAT_PUT_BACK. A folio that nothing took is
- * activated, and any other folio goes back on the LRU.
+ * the folio and ends it, in the scanning task: when that task is next in a kfunc of list()
+ * that may sleep or back in the kernel, and at its join for a folio of an executor. At
+ * "written" the calling task does what the kernel does after its write. The folio is not
+ * locked there. A folio that the write left clean is locked if that works at once, and
+ * freed if it is still clean and nothing else uses it: BPF_RECLAIM_STAT_FREED. It goes back
+ * on the LRU if a task has locked it, has mapped it again or holds a reference to it, or if
+ * it is dirty again: BPF_RECLAIM_STAT_PUT_BACK. A folio that nothing took is activated, and
+ * any other folio goes back on the LRU.
  *
  * The kfunc does not sleep, and code may call it with interrupts off. The work on a folio
  * that is freed or activated is the scanning task's then, as the write at "prepared" is.
@@ -1154,8 +1613,8 @@ static struct bpf_reclaim_ops __bpf_reclaim_ops_stubs = {
 };
 
 /*
- * The edges of the path that a task takes which has a folio. The graph says where code may
- * call each of them.
+ * The edges of the path that every task takes which has a folio: the scanning task and the
+ * executors. The graph says where code may call each of them.
  */
 BTF_KFUNCS_START(reclaim_ext_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_finish, KF_RELEASE)
@@ -1164,13 +1623,16 @@ BTF_ID_FLAGS(func, bpf_reclaim_write, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_reclaim_cgroup_id)
 BTF_ID_FLAGS(func, bpf_reclaim_nr_pages)
 BTF_ID_FLAGS(func, bpf_coro_frame_alloc_folio, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_reclaim_enqueue, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
 BTF_KFUNCS_END(reclaim_ext_kfunc_ids)
 
 BTF_ID_LIST_SINGLE(reclaim_ext_host_id, func, bpf_coro_frame_alloc_folio)
 
 /*
- * What list() does with its list and with a folio at "isolated". Two of them sleep, so a
- * list() that prepares is sleepable.
+ * What list() does with its list and with a folio at "isolated". These are for code of the
+ * struct_ops alone: a syscall program, and with it an executor and a continuation of the
+ * queue "exec", does not call them. Two of them sleep, so a list() that prepares is
+ * sleepable.
  */
 BTF_KFUNCS_START(reclaim_ext_list_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_next, KF_ACQUIRE | KF_RET_NULL)
@@ -1189,9 +1651,14 @@ static const struct btf_kfunc_id_set reclaim_ext_kfunc_set = {
 	.set = &reclaim_ext_kfunc_ids,
 };
 
-/* For syscall programs: the counters. */
+/* For syscall programs: the counters and the executors. */
 BTF_KFUNCS_START(reclaim_ext_sys_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_stat)
+BTF_ID_FLAGS(func, bpf_reclaim_round_begin, KF_ACQUIRE | KF_RET_NULL | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_round_end, KF_RELEASE | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_dequeue,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_drop, KF_RELEASE)
 BTF_KFUNCS_END(reclaim_ext_sys_kfunc_ids)
 
 static const struct btf_kfunc_id_set reclaim_ext_sys_kfunc_set = {
@@ -1245,7 +1712,7 @@ static int reclaim_ext_prog_frames(struct bpf_prog *prog, void *data)
 static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 {
 	const struct bpf_reclaim_ops *ops = kdata;
-	int err = 0, cpu;
+	int err = 0, cpu, key;
 	bool frames = false;
 
 	mutex_lock(&reclaim_ext_mutex);
@@ -1260,6 +1727,10 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 	 * An extension that takes frames has its slots, allocated here in the attaching task.
 	 * list() is a plain function that may start a coroutine for each folio, so the frames
 	 * are asked for in code that it calls.
+	 *
+	 * The reserve zeroes the slots. So nobody waits for a folio in a slot that is free,
+	 * and an enqueue has nothing to set for it: a scanning task names itself in its slots
+	 * only while it sleeps at its join, see reclaim_ext_join_one().
 	 */
 	bpf_struct_ops_for_each_prog(kdata, reclaim_ext_prog_frames, &frames);
 	if (frames) {
@@ -1269,6 +1740,9 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 			goto out;
 		}
 	}
+	/* All of this before a list can enter. */
+	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
+		bpf_coro_instance_open(&reclaim_ext_execs[key]);
 	rcu_assign_pointer(reclaim_ext_ops, ops);
 	static_branch_inc(&reclaim_ext_key);
 out:
@@ -1279,6 +1753,9 @@ out:
 /* Take the extension off. The caller holds reclaim_ext_mutex. */
 static void reclaim_ext_detach(void)
 {
+	bool wait = false;
+	int key;
+
 	rcu_assign_pointer(reclaim_ext_ops, NULL);
 	/* No call is opened any more: a call is opened in a read section of RCU. */
 	synchronize_rcu();
@@ -1287,6 +1764,19 @@ static void reclaim_ext_detach(void)
 	 * stays on until they have. list() runs in an open call.
 	 */
 	wait_var_event(&reclaim_ext_calls_open, !atomic_read(&reclaim_ext_calls_open));
+	/*
+	 * And the queues are empty and stay so. The shut lets the timer and the work of each
+	 * instance come to rest before the slots go.
+	 */
+	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
+		wait |= bpf_coro_instance_shut(&reclaim_ext_execs[key]);
+	/*
+	 * One grace period for the instances that ask for it, and not one for each: for a
+	 * kfunc that ended a folio and still runs, and for a BPF kthread that served a key
+	 * and ends.
+	 */
+	if (wait)
+		bpf_coro_queue_synchronize(&reclaim_ext_exec);
 	static_branch_dec(&reclaim_ext_key);
 	/* Every folio has ended, so every slot is back. */
 	if (reclaim_ext_slots) {
@@ -1318,7 +1808,7 @@ static struct bpf_struct_ops bpf_bpf_reclaim_ops = {
 
 static int __init reclaim_ext_init(void)
 {
-	int ret;
+	int ret, key;
 
 	/* The graph first: the verifier checks every program of the path against it. */
 	ret = bpf_computation_graph_register(&reclaim_folio_graph);
@@ -1327,12 +1817,29 @@ static int __init reclaim_ext_init(void)
 		return 0;
 	if (ret)
 		return ret;
+	/*
+	 * The keeper gives folios back from this workqueue. Their scans wait for them, so it
+	 * has a thread that runs when memory is short.
+	 */
+	reclaim_ext_exec.wq = alloc_workqueue("reclaim_ext", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	if (!reclaim_ext_exec.wq)
+		return -ENOMEM;
+	ret = bpf_coro_queue_init(&reclaim_ext_exec);
+	if (ret)
+		return ret;
+	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
+		bpf_coro_instance_init(&reclaim_ext_execs[key], &reclaim_ext_exec);
 	/* A folio lends its frame to code of the struct_ops, and the kernel resumes it there. */
 	ret = ret ?: bpf_coro_register_host_type(reclaim_ext_host_id[0], BPF_RECLAIM_FRAME_ROOM,
 						 false, BPF_PROG_TYPE_STRUCT_OPS);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &reclaim_ext_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
 					       &reclaim_ext_list_kfunc_set);
+	/*
+	 * The continuations of the queue "exec" run in syscall programs, so the edges that an
+	 * executor takes are there for that type too. The graph says where code may call each.
+	 */
+	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &reclaim_ext_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &reclaim_ext_sys_kfunc_set);
 	return ret ?: register_bpf_struct_ops(&bpf_bpf_reclaim_ops, bpf_reclaim_ops);
 }
