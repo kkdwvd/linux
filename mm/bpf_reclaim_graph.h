@@ -14,11 +14,11 @@
  * The kernel enters bpf_reclaim_ops.list() once for each list, before its own loop. The
  * member gets no folio. Its code takes the folios off the list, one invocation each, and the
  * path has three boundaries for a folio: before stages (a) and (b), before the write, and
- * before the end. Stages (a) and (b) are one operation of the kernel, so no code of a
- * program runs between an unmap and its flush. When list() returns, the kernel's loop takes
- * every folio that is still on the list and every folio that the code left to it. A scan
- * that demotes enters list() a second time for the folios that it could not demote: they
- * are a list of their own.
+ * before the end. Stages (a) and (b) are one operation of the kernel for all the folios
+ * that wait for it, so no code of a program runs between an unmap and its flush. When
+ * list() returns, the kernel's loop takes every folio that is still on the list and every
+ * folio that the code left to it. A scan that demotes enters list() a second time for the
+ * folios that it could not demote: they are a list of their own.
  *
  * What a program may do at each node:
  *
@@ -30,6 +30,11 @@
  *	  has no write to do. The kernel completes such a folio inside the kfunc, as it
  *	  decided: nothing stays locked, and the code has the invocation left, at
  *	  "isolated", which it ends. No edge that it takes there changes the folio.
+ *	- bpf_reclaim_prepare_enqueue() suspends the frame of the folio into the queue
+ *	  "prepare" of the list. bpf_reclaim_prepare_all() runs stage (a) for every folio
+ *	  that waits there, then one flush for all of them, and resumes each folio that
+ *	  has a write to do at "prepared", in the order in which they came. The kfunc does
+ *	  not decline, and the frame has a destroy function.
  *	- bpf_reclaim_finish() leaves the folio to the kernel's loop, which takes it after
  *	  list() has returned.
  *	- bpf_reclaim_keep() puts the folio back on the LRU.
@@ -38,7 +43,8 @@
  *	The folio is locked, in the swap cache and unmapped, its TLB entries are flushed,
  *	and it is dirty: it has a write to do. It stays locked from stage (a) on, and a
  *	fault on it waits for the lock. A program is here in list() after
- *	bpf_reclaim_prepare().
+ *	bpf_reclaim_prepare(), and in a continuation that bpf_reclaim_prepare_all()
+ *	resumed. The continuation may sleep.
  *	- bpf_reclaim_write() runs pageout(), which may sleep, and moves the folio to
  *	  "written". It returns what the write did, an enum bpf_reclaim_outcome.
  *	- bpf_reclaim_finish() gives the folio to the kernel, which runs stage (c) for it
@@ -63,11 +69,35 @@
  *	not locked while it waits for that task either.
  *
  * bpf_reclaim_nr_pages() and bpf_reclaim_cgroup_id() read the folio at every node.
+ * bpf_coro_frame_alloc_folio() gives the folio a coroutine frame at every node.
  *
  * list() gets no invocation, and every invocation that its code has in line is one that
  * it opened with bpf_reclaim_next(), inside the call. So list() promises that its code runs
  * in the scanning task, inside the shrink_folio_list() call that has the folio, and the
  * edges that need that task ask for it.
+ *
+ * The queue "prepare" has no kfunc that takes a frame out. The kernel resumes the frames
+ * inside bpf_reclaim_prepare_all(), which list() calls: the code that it resumes holds no
+ * list, so it cannot come back to the kfunc. The kfunc is sleepable, so list() holds
+ * nothing where it calls it, and the continuations run in the context of the queue. A folio
+ * that has no write to do after stage (a) is not resumed. The kernel completes it and takes
+ * it back: the scanning task runs the destroy function of the frame, with the folio at
+ * "isolated", which is the drop of the queue. So does a folio that still waits when list()
+ * returns, and the kernel's loop takes that folio. A frame that the queue does not take is
+ * dropped as well: one that no folio hosts, one that finds BPF_RECLAIM_PREPARE_MAX folios
+ * waiting, and one whose folio bpf_reclaim_prepare() declined for. The kernel destroys it
+ * when the code that suspended it has returned to list(): inside the next kfunc that takes
+ * the list, which may be bpf_reclaim_next(), or when list() returns. bpf_reclaim_next()
+ * does not sleep, so the destroy function may run inside a section of list() there, with
+ * interrupts off for one: it is code that does not sleep and that leaves what it takes.
+ *
+ * A destroy function ends the folio with an end kfunc, as the verifier requires. Where the
+ * kernel runs it, the end is bpf_reclaim_finish(), whichever kfunc the code calls: the
+ * kernel completes the folio from the node that it is at. The destroy function does not
+ * sleep, so it cannot write, and it cannot suspend. So every folio that a program suspended
+ * runs code of the program once more: its continuation, or its destroy function. The
+ * destroy function runs only where the kernel takes a folio back, and a folio that its
+ * code ends pays nothing for it.
  *
  * The stages and the staged batch are those of the series [1] [2]. A larger batch keeps more
  * folios locked for longer [3]. Earlier work batches the flush for a fixed number of folios
@@ -100,6 +130,11 @@ enum {
 	F_LOCK,
 };
 
+/* queues */
+enum {
+	F_Q_PREPARE,
+};
+
 /* A task. No edge asks for PF_MEMALLOC: the scanning task has it from its scan. */
 #define RECLAIM_TASK	BPF_COMPUTE_CTX_TASK
 /* The task that scans, inside the shrink_folio_list() call that has the folio. */
@@ -114,13 +149,28 @@ static const char *const reclaim_folio_nodes[] = {
 };
 
 static const struct bpf_compute_resource reclaim_folio_res[] = {
-	/* The folio is off the LRU, with the reference that the list of its scan had to it. */
+	/*
+	 * The folio is off the LRU, with the reference that the list of its scan had to it.
+	 * The queue "prepare" has its lease from the 30 s, and the scanning task serves it
+	 * before its call returns.
+	 */
 	[F_R_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 30 * RECLAIM_S),
 	/*
 	 * The folio lock. A fault on the folio sleeps on it. The 10 s are a start value and
 	 * are not measured.
 	 */
 	[F_LOCK] = BPF_COMPUTE_RESOURCE("lock", 10 * RECLAIM_S),
+};
+
+static const struct bpf_compute_queue reclaim_folio_queues[] = {
+	/*
+	 * The folios of a list that wait for stages (a) and (b): bpf_reclaim_prepare_all()
+	 * is one flush for all that wait. 1024 is BPF_RECLAIM_PREPARE_MAX. A frame that finds
+	 * the queue full, or that no folio hosts, is dropped.
+	 */
+	[F_Q_PREPARE] = BPF_COMPUTE_KERNEL_QUEUE("prepare", RECLAIM_SCANNER,
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1024,
+			.full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_COMPLETE),
 };
 
 static const struct bpf_compute_edge reclaim_folio_edges[] = {
@@ -130,6 +180,10 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 	/* Stages (a) and (b) for this folio alone. It declines for a folio with no write to do. */
 	BPF_COMPUTE_OP("bpf_reclaim_prepare", F_ISOLATED, F_PREPARED, .acq = BIT(F_LOCK),
 		       .ctx = RECLAIM_SCANNER, .flags = BPF_COMPUTE_E_DECLINES),
+	/* Stages (a) and (b) for all that wait: the folio goes on in bpf_reclaim_prepare_all(). */
+	BPF_COMPUTE_ENQ("bpf_reclaim_prepare_enqueue", F_ISOLATED, F_PREPARED, F_Q_PREPARE,
+			.acq = BIT(F_LOCK), .ctx = BPF_COMPUTE_CTX_SELF,
+			.flags = BPF_COMPUTE_E_BATCHED),
 	/* The write of stage (c): pageout(), which may sleep. */
 	BPF_COMPUTE_OP("bpf_reclaim_write", F_PREPARED, F_WRITTEN, .rel = BIT(F_LOCK),
 		       .ctx = RECLAIM_TASK),
@@ -144,6 +198,7 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 			.flags = BPF_COMPUTE_E_ABANDON),
 	BPF_COMPUTE_READ("bpf_reclaim_nr_pages"),
 	BPF_COMPUTE_READ("bpf_reclaim_cgroup_id"),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_folio"),
 };
 
 static const struct bpf_compute_entry reclaim_folio_entries[] = {
@@ -155,10 +210,12 @@ static const struct bpf_compute_entry reclaim_folio_entries[] = {
 };
 
 /*
- * The kfunc of the extension that takes no folio: the counters. A program that calls it is
- * a program of the path.
+ * The kfuncs of the extension that take no folio: the batch of stages (a)
+ * and (b) for the folios that wait in "prepare", and the counters.
+ * A program that calls one is a program of the path.
  */
 static const char *const reclaim_folio_kfuncs[] = {
+	"bpf_reclaim_prepare_all",
 	"bpf_reclaim_stat",
 };
 
@@ -173,6 +230,7 @@ static struct bpf_computation_graph reclaim_folio_graph = {
 	.held = BIT(F_R_ISOLATED),
 	BPF_COMPUTE_NODES(reclaim_folio_nodes),
 	BPF_COMPUTE_RESOURCES(reclaim_folio_res),
+	BPF_COMPUTE_QUEUES(reclaim_folio_queues),
 	BPF_COMPUTE_EDGES(reclaim_folio_edges),
 	BPF_COMPUTE_ENTRIES(reclaim_folio_entries),
 	BPF_COMPUTE_KFUNCS(reclaim_folio_kfuncs),

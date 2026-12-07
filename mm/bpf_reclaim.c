@@ -27,8 +27,11 @@
  * folio->lru. The kfuncs find the node of the folio there, and what a stage made of it.
  *
  * One folio in line. The scanning task has one folio at a time that code of the extension
- * holds, @cur of the call. bpf_reclaim_next() gives no folio while the code has one. The
- * state of the folio is in the call, which has room for one.
+ * holds without a suspended frame, @cur of the call: the folio of list(), of a continuation
+ * that the kernel resumed, or of a destroy function that it runs. bpf_reclaim_next() gives
+ * no folio while the code has one. The state of a folio without a frame is in the call,
+ * which has room for one. And the kernel knows which folio a frame holds that no folio
+ * hosts.
  *
  * The ends. An end kfunc does the work on the folio, puts it on the lists of the call and
  * counts it, see reclaim_ext_end(). An end does not sleep, and code may call it with
@@ -39,11 +42,11 @@
  * sleep or back in the kernel, see reclaim_ext_later(). Only the folio that waits for its
  * write is locked there.
  *
- * Sleeping. bpf_reclaim_prepare() and bpf_reclaim_write() sleep, so a list() that calls
- * them is sleepable. A folio that has a write to do is locked from stage (a) until its
- * write, and a fault on it waits for the lock. A folio that has no write to do is not kept
- * locked: the kernel completes it inside the kfunc that ran its stage (a), see
- * reclaim_ext_decline().
+ * Sleeping. bpf_reclaim_prepare(), bpf_reclaim_prepare_all() and the writes sleep, so a
+ * list() that calls them is sleepable. A folio that has a write to do is locked from stage
+ * (a) until its write, and a fault on it waits for the lock. A folio that has no write to
+ * do is not kept locked: the kernel completes it inside the kfunc that ran its stage (a),
+ * see reclaim_ext_decline().
  *
  * No lock at "written". The write leaves the folio unlocked, whatever it did with it, see
  * reclaim_folio_write_unlock() in mm/vmscan.c. The loop of the kernel has a folio in that
@@ -62,15 +65,31 @@
  * Scans do not nest. A scan that starts in a task whose own scan is in the extension does
  * not enter the extension. The kernel's path takes its folios.
  *
+ * Frames. A folio can host one coroutine frame, see bpf_coro_frame_alloc_folio(). The frame
+ * is in a slot of a reserve that the attach allocates, because reclaim cannot allocate. The
+ * state of the folio is in the slot from then on. The slot goes back to the reserve where
+ * the folio ends.
+ *
+ * The batch. bpf_reclaim_prepare_enqueue() suspends the frame of a folio into the queue
+ * "prepare" of its call, which is a list of slots. bpf_reclaim_prepare_all() runs stage (a)
+ * for each folio that waits there, flushes the TLB once, and resumes the frames of the
+ * folios that have a write to do at "prepared", inside the kfunc. The folios stay locked
+ * across the flush. The kernel takes the others back, as it takes back every frame that it
+ * does not resume: it runs the destroy function of the frame, whose end is
+ * bpf_reclaim_finish() there, see reclaim_ext_destroy(). reclaim_ext_resume() says why the
+ * kernel may run code of the extension inside a kfunc here.
+ *
  * One extension is attached at a time, to the whole system. With none attached the
  * kernel's path only has jump labels more than a kernel without this file.
  */
 #include <linux/bpf.h>
+#include <linux/bpf_coro.h>
 #include <linux/bpf_reclaim.h>
 #include <linux/bpf_verifier.h>
 #include <linux/btf.h>
 #include <linux/btf_ids.h>
 #include <linux/cgroup.h>
+#include <linux/llist.h>
 #include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -91,6 +110,19 @@ static const struct bpf_reclaim_ops __rcu *reclaim_ext_ops;
 static DEFINE_MUTEX(reclaim_ext_mutex);
 /* The calls that are open. A detach waits for them. */
 static atomic_t reclaim_ext_calls_open;
+
+/* A slot has the state of its folio, the header of the frame and the frame. */
+#define RECLAIM_EXT_SLOT	320
+static_assert(sizeof(struct reclaim_ext_slot) <= RECLAIM_EXT_SLOT);
+/*
+ * The slots that are in use at once: the folios that wait for a flush in every scan, and
+ * what each CPU keeps in its cache, 16 slots. The scans share the reserve, so a scan finds
+ * no slot while the others have them.
+ */
+#define RECLAIM_EXT_NR_SLOTS	(4096 + 16 * num_possible_cpus())
+
+/* The slots of the extension that is attached, if its programs take frames. */
+static struct bpf_coro_reserve *reclaim_ext_slots;
 
 struct reclaim_ext_stats {
 	u64 v[BPF_RECLAIM_STAT_NR];
@@ -119,16 +151,79 @@ static struct reclaim_ext_state *reclaim_ext_state(const struct folio *folio)
 	return (struct reclaim_ext_state *)folio->lru.next;
 }
 
+/* Is the state in a slot? Then the folio has a frame. */
+static bool reclaim_ext_framed(const struct reclaim_ext_state *st)
+{
+	return st != &st->call->here;
+}
+
+static void *reclaim_ext_slot_frame(struct reclaim_ext_slot *slot)
+{
+	return (void *)slot->frame + BPF_CORO_FRAME_HDR;
+}
+
+/* The slot of a frame, or NULL for a frame that no folio hosts. */
+static struct reclaim_ext_slot *reclaim_ext_frame_slot(void *frame)
+{
+	struct reclaim_ext_slot *slot = bpf_coro_frame_host(frame, struct reclaim_ext_slot, frame);
+	struct bpf_coro_reserve *slots = reclaim_ext_slots;
+
+	return slots && bpf_coro_reserve_owns(slots, slot) ? slot : NULL;
+}
+
+/* A folio of @call that has a frame has ended: its slot goes back. The scanning task. */
+static void reclaim_ext_slot_put(struct reclaim_ext_call *call, struct reclaim_ext_slot *slot)
+{
+	bpf_coro_reserve_put(reclaim_ext_slots, slot);
+}
+
+/* The folio of @st has ended. Its slot goes back, if it has one. */
+static void reclaim_ext_state_put(struct reclaim_ext_state *st)
+{
+	if (reclaim_ext_framed(st))
+		reclaim_ext_slot_put(st->call, container_of(st, struct reclaim_ext_slot, st));
+}
+
+static void reclaim_ext_slots_init(struct reclaim_ext_slots *q)
+{
+	q->first = NULL;
+	q->tail = &q->first;
+}
+
+static void reclaim_ext_slots_add(struct reclaim_ext_slots *q, struct reclaim_ext_slot *slot)
+{
+	slot->next = NULL;
+	*q->tail = slot;
+	q->tail = &slot->next;
+}
+
+static struct reclaim_ext_slot *reclaim_ext_slots_pop(struct reclaim_ext_slots *q)
+{
+	struct reclaim_ext_slot *slot = q->first;
+
+	if (slot) {
+		q->first = slot->next;
+		if (!q->first)
+			q->tail = &q->first;
+	}
+	return slot;
+}
+
 /* The call enters the extension for the first time. Only @open was set before. */
 static void reclaim_ext_call_open(struct reclaim_ext_call *call)
 {
 	int i;
 
+	call->destroying = false;
+	call->resuming = false;
 	call->cur = NULL;
+	reclaim_ext_slots_init(&call->prepare);
+	call->nr_prepare = 0;
 	INIT_LIST_HEAD(&call->native);
 	for (i = 0; i < RECLAIM_EXT_LATER_NR; i++)
 		INIT_LIST_HEAD(&call->later[i]);
 	call->nr_later = 0;
+	init_llist_head(&call->refused);
 	call->open = true;
 	atomic_inc(&reclaim_ext_calls_open);
 	current->reclaim_ext_call = call;
@@ -145,7 +240,8 @@ void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanne
 	if (!call->open)
 		return;
 	/* list() has left no folio with the call. */
-	WARN_ON_ONCE(call->cur || !list_empty(&call->native) || call->nr_later);
+	WARN_ON_ONCE(call->cur || call->prepare.first || !list_empty(&call->native) ||
+		     call->nr_later || !llist_empty(&call->refused));
 	current->reclaim_ext_call = NULL;
 	call->open = false;
 	if (atomic_dec_and_test(&reclaim_ext_calls_open))
@@ -186,8 +282,9 @@ static u8 reclaim_ext_end_item(u8 item, enum reclaim_done done)
  * interrupts off, where the folio is to be freed or activated. That work takes the locks of
  * the swap cache and of the mapping, which are taken with interrupts on, and it may free a
  * batch of folios, which flushes the TLB on other CPUs. Code can have interrupts off where it
- * ends a folio, in a section of its own. An unlock is safe there, and so are the lists of
- * the call.
+ * ends a folio: in a section of its own, and in a destroy function that the kernel runs
+ * inside bpf_reclaim_next(), which list() may call in such a section. An unlock is safe
+ * there, and so are the lists of the call.
  *
  * The folio is not locked while it waits for that task: both steps are those of a folio
  * that is not locked, see reclaim_ext_end_step(), and the task takes the lock where it does
@@ -207,9 +304,9 @@ static bool reclaim_ext_end_later(enum reclaim_step step)
 /*
  * An end leaves a folio to the scanning task, in that task. The folio waits on a list of
  * the call until the task is where it may sleep, with interrupts on: in
- * bpf_reclaim_prepare(), which is sleepable, or back in the kernel, see
- * reclaim_ext_later_run(). A folio that waits for its write is locked, as it is at
- * "prepared". No other folio is.
+ * bpf_reclaim_prepare() or bpf_reclaim_prepare_all(), which are sleepable, or back in the
+ * kernel, see reclaim_ext_later_run(). A folio that waits for its write is locked, as it
+ * is at "prepared". No other folio is.
  */
 static void reclaim_ext_later(struct reclaim_ext_call *call, struct folio *folio,
 			      enum reclaim_ext_later what)
@@ -240,6 +337,9 @@ static void reclaim_ext_later_run(struct reclaim_ext_call *call)
 				done = reclaim_ext_settle(call, folio, RECLAIM_STEP_WRITTEN);
 				reclaim_ext_count(reclaim_ext_end_item(BPF_RECLAIM_STAT_FREED,
 								       done), 1);
+				break;
+			case RECLAIM_EXT_LATER_TAKEN:
+				reclaim_ext_settle(call, folio, RECLAIM_STEP_WRITTEN);
 				break;
 			default:
 				reclaim_ext_settle(call, folio, RECLAIM_STEP_ACTIVATE_UNLOCKED);
@@ -356,6 +456,7 @@ static void reclaim_ext_end_declined(struct reclaim_ext_state *st)
 	enum reclaim_step step = st->step;
 	enum reclaim_done done = st->done;
 
+	reclaim_ext_state_put(st);
 	call->cur = NULL;
 	switch (step) {
 	case RECLAIM_STEP_LEAVE:
@@ -373,11 +474,17 @@ static void reclaim_ext_end_declined(struct reclaim_ext_state *st)
 /*
  * Code ends a folio: bpf_reclaim_finish(), or bpf_reclaim_keep() with @keep and @activate.
  * The task does the work on the folio, but for what it leaves for later, see
- * reclaim_ext_later(). It puts the folio on the lists of its call and counts it.
+ * reclaim_ext_later(). It puts the folio on the lists of its call and counts it, and the
+ * slot of the folio goes back to the reserve.
+ *
+ * A folio that the kernel takes back is ended by the destroy function of its frame. The
+ * kernel completes such a folio from the node that it is at, whichever end the function
+ * calls, and the code has nothing counted for it.
  */
 static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activate)
 {
 	struct reclaim_ext_call *call = st->call;
+	bool taken = call->destroying;
 	struct folio *folio = st->folio;
 	enum reclaim_step step;
 	u8 node = st->node, item;
@@ -386,8 +493,11 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 		reclaim_ext_end_declined(st);
 		return;
 	}
+	keep &= !taken;
 	step = reclaim_ext_end_step(st, keep, keep && activate);
-	if (keep)
+	if (taken)
+		item = BPF_RECLAIM_STAT_NR;
+	else if (keep)
 		item = BPF_RECLAIM_STAT_KEPT;
 	else if (node != F_WRITTEN)
 		item = BPF_RECLAIM_STAT_STAGED;
@@ -395,6 +505,8 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 		item = BPF_RECLAIM_STAT_FREED;
 	else
 		item = BPF_RECLAIM_STAT_PUT_BACK;
+	/* The state is not read from here on: its slot may be another folio's. */
+	reclaim_ext_state_put(st);
 	call->cur = NULL;
 	switch (step) {
 	case RECLAIM_STEP_NONE:
@@ -407,7 +519,8 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 	case RECLAIM_STEP_WRITTEN:
 		if (unlikely(reclaim_ext_end_later(step))) {
 			/* The task counts how the free ended when it has done it. */
-			reclaim_ext_later(call, folio, RECLAIM_EXT_LATER_FREE);
+			reclaim_ext_later(call, folio, taken ? RECLAIM_EXT_LATER_TAKEN :
+							      RECLAIM_EXT_LATER_FREE);
 			return;
 		}
 		item = reclaim_ext_end_item(item, reclaim_ext_settle(call, folio, step));
@@ -422,7 +535,8 @@ static void reclaim_ext_end(struct reclaim_ext_state *st, bool keep, bool activa
 			reclaim_ext_settle(call, folio, step);
 		break;
 	}
-	reclaim_ext_count(item, 1);
+	if (item != BPF_RECLAIM_STAT_NR)
+		reclaim_ext_count(item, 1);
 }
 
 /*
@@ -444,6 +558,145 @@ static u32 reclaim_ext_wrote(struct reclaim_ext_state *st, enum folio_write writ
 	default:
 		return BPF_RECLAIM_NOT_WRITTEN;
 	}
+}
+
+/*
+ * A frame cannot wait in the queue that its code suspended it into: no folio hosts it, so
+ * it has no slot to wait in, or the queue takes no more. The kernel has the frame all the
+ * same. It destroys the frame when the code that suspended it has returned, and the destroy
+ * function ends the folio. This is the drop of the queue "prepare".
+ *
+ * The frame waits with the call until the task is back in the kernel or in a kfunc that
+ * only list() calls, see reclaim_ext_refused_destroy(). The folio that the frame holds is
+ * the one that the code had in line, and no other code gets a folio before the frame is
+ * destroyed.
+ *
+ * bpf_reclaim_prepare_enqueue() also refuses the frame of a folio that bpf_reclaim_prepare()
+ * declined for. The kernel has completed that folio, and its frame has nothing to wait for.
+ */
+static noinline void reclaim_ext_refuse(void *frame)
+{
+	struct reclaim_ext_call *call = current->reclaim_ext_call;
+
+	/* The program of the frame runs now. The reference is for when it has returned. */
+	bpf_coro_keep(frame);
+	reclaim_ext_count(BPF_RECLAIM_STAT_DESTROYED, 1);
+	bpf_coro_destroy_later(frame, &call->refused);
+}
+
+/*
+ * Destroy the frames that could not wait in a queue of @call, see reclaim_ext_refuse(). The
+ * caller is the kernel after code of the extension has returned to it, or a kfunc that only
+ * list() calls: the code that suspended the frames has returned to list() then.
+ *
+ * One of those kfuncs is bpf_reclaim_next(), which does not sleep. So list() may call it
+ * inside a section of its own: in a read section of RCU, with preemption or interrupts off,
+ * with a resilient lock held. The destroy functions run inside that section. This is sound,
+ * because a destroy function is verified as code that does not sleep and that begins and
+ * ends with nothing held: it does what its program may do in such a section itself, and it
+ * leaves the section as it found it. It cannot suspend, and it has no list, so it cannot
+ * call a kfunc that runs frames. A lock of list() that it asks for again is a resilient one,
+ * which fails there. And the end that it calls leaves to the scanning task what is not safe
+ * with interrupts off, see reclaim_ext_end_later().
+ */
+static void reclaim_ext_refused_destroy(struct reclaim_ext_call *call)
+{
+	if (likely(llist_empty(&call->refused)))
+		return;
+	call->destroying = true;
+	bpf_coro_destroy_list(&call->refused);
+	call->destroying = false;
+}
+
+/*
+ * No code ends the folio that code of this task had in line: the frame that held it was
+ * not destroyed, because its program is going away. The kernel completes the folio.
+ */
+static noinline void reclaim_ext_take(struct reclaim_ext_call *call)
+{
+	call->destroying = true;
+	reclaim_ext_end(call->cur, false, false);
+	call->destroying = false;
+}
+
+/*
+ * Code of the extension has returned to the kernel in the scanning task: list(), or a
+ * continuation that the kernel resumed. It has no folio in line any more.
+ */
+static void reclaim_ext_returned(struct reclaim_ext_call *call)
+{
+	reclaim_ext_refused_destroy(call);
+	if (unlikely(call->cur))
+		reclaim_ext_take(call);
+}
+
+/*
+ * The kernel takes a folio back whose frame is suspended, and does not resume the frame.
+ * Run the destroy function of the frame. It is code of the extension: it releases what the
+ * frame holds and ends the folio. The end is bpf_reclaim_finish() here, see
+ * reclaim_ext_end(): the kernel's path completes the folio from the node that it is at,
+ * which is the drop of the queue "prepare".
+ *
+ * The destroy function was verified for the node that the folio was suspended at, in the
+ * context of its queue, as code that does not sleep. The caller is the scanning task, in
+ * the call that has the folio: that is the context of "prepare". The task is in the kernel
+ * or in bpf_reclaim_prepare_all(), where list() holds nothing, see reclaim_ext_resume().
+ *
+ * The call is open, so the extension is attached and its program stays. bpf_coro_keep()
+ * finds a reference, and bpf_coro_destroy() gives it up.
+ *
+ * Only the kernel's way back gets here, so nothing of this is on the way of a folio that
+ * its code ends.
+ */
+static noinline void reclaim_ext_destroy(struct reclaim_ext_call *call,
+					 struct reclaim_ext_slot *slot)
+{
+	void *frame = reclaim_ext_slot_frame(slot);
+
+	call->cur = &slot->st;
+	call->destroying = true;
+	bpf_coro_keep(frame);
+	bpf_coro_destroy(frame);
+	call->destroying = false;
+	reclaim_ext_count(BPF_RECLAIM_STAT_DESTROYED, 1);
+	/* A destroy function that did not run has not ended the folio. */
+	if (unlikely(call->cur))
+		reclaim_ext_take(call);
+}
+
+/*
+ * Resume the frame of @slot in the scanning task, with its folio at the node that the state
+ * names. The continuation may sleep. The call is open, so the extension cannot go away.
+ * The continuation ends the folio, so the slot may be another folio's when this returns.
+ *
+ * The caller is bpf_reclaim_prepare_all(), which list() calls. A kfunc does not run frames
+ * inside the program that calls it as a rule, see "Frames in the queues of a computation
+ * graph" in kernel/bpf/coro.c. It is sound here for these reasons:
+ * - The context. The kfunc is sleepable, so the verifier lets list() call it only where
+ *   list() may sleep: in no read section of RCU, with preemption, bottom halves and
+ *   interrupts on, and with no lock held. That is what a continuation of "prepare" was
+ *   verified for, code that may sleep in the scanning task.
+ * - The depth. The code that is resumed cannot come back to the kfunc. The kfunc takes the
+ *   list, which is an argument of list(), and the verifier lets no argument of a member wait
+ *   in a frame, see coro_ref_outlives_call(). The kfuncs that take the list also check
+ *   @resuming and @destroying of the call.
+ * - A continuation that the kernel unwinds. Its landing pads end the folio, with
+ *   bpf_reclaim_finish(), and release what else the frame held, and the cancellation ends
+ *   here, see __bpf_coro_run(): list() goes on behind the kfunc as after a continuation
+ *   that returned. The folio is the kernel's, and the others are resumed as they would have
+ *   been. bpf_reclaim_ops has no cancelled(): nothing of the extension is left to undo.
+ */
+static void reclaim_ext_resume(struct reclaim_ext_call *call, struct reclaim_ext_slot *slot,
+			       enum bpf_reclaim_stat item)
+{
+	call->cur = &slot->st;
+	call->resuming = true;
+	pagefault_disable();
+	bpf_coro_run_sleepable(reclaim_ext_slot_frame(slot));
+	pagefault_enable();
+	call->resuming = false;
+	reclaim_ext_count(item, 1);
+	reclaim_ext_returned(call);
 }
 
 /*
@@ -483,6 +736,7 @@ static bool reclaim_ext_stage(struct reclaim_ext_call *call, struct reclaim_ext_
 void reclaim_ext_list(struct reclaim_ext_call *call)
 {
 	const struct bpf_reclaim_ops *ops;
+	struct reclaim_ext_slot *slot;
 
 	if (current->reclaim_ext_call && current->reclaim_ext_call != call)
 		return;
@@ -501,11 +755,63 @@ void reclaim_ext_list(struct reclaim_ext_call *call)
 	pagefault_disable();
 	ops->list(&call->list);
 	pagefault_enable();
+	reclaim_ext_returned(call);
+	/* No bpf_reclaim_prepare_all() came for these. The kernel takes them back. */
+	while ((slot = reclaim_ext_slots_pop(&call->prepare)))
+		reclaim_ext_destroy(call, slot);
+	call->nr_prepare = 0;
 	reclaim_ext_later_run(call);
 	reclaim_list_leave(call->l, &call->native);
 }
 
 __bpf_kfunc_start_defs();
+
+/**
+ * bpf_coro_frame_alloc_folio - a coroutine frame for a folio, in the slot of the folio
+ * @size__k: the size of the frame, at most BPF_RECLAIM_FRAME_ROOM. A program that asks for
+ *	more does not load.
+ * @folio__coro_host: the folio, at any node
+ * @aux: the program
+ *
+ * The folio hosts the frame. The frame ends where the code or a landing pad ends the folio,
+ * and nothing frees it. Suspended with the folio in it, the frame holds the folio until its
+ * continuation ends it.
+ *
+ * Returns the frame. Returns NULL if the folio has a frame already, if the reserve has no
+ * slot free, which BPF_RECLAIM_STAT_NO_SLOT counts, or if the extension that is attached
+ * has no reserve, because none of its members takes a frame. The code goes on without a
+ * frame then. A destroy function that the kernel runs for a folio which has a frame gets
+ * NULL as well.
+ */
+__bpf_kfunc void *bpf_coro_frame_alloc_folio(u64 size__k, struct folio *folio__coro_host,
+					     struct bpf_prog_aux *aux)
+{
+	struct reclaim_ext_state *st = reclaim_ext_state(folio__coro_host);
+	struct bpf_coro_reserve *slots = reclaim_ext_slots;
+	struct reclaim_ext_call *call = st->call;
+	struct reclaim_ext_slot *slot;
+	void *frame;
+
+	/* A folio without a frame is the one that the scanning task has in line. */
+	if (!slots || reclaim_ext_framed(st))
+		return NULL;
+	slot = bpf_coro_reserve_take(slots);
+	if (!slot) {
+		reclaim_ext_count(BPF_RECLAIM_STAT_NO_SLOT, 1);
+		return NULL;
+	}
+	frame = bpf_coro_frame_in(slot->frame, aux);
+	if (!frame) {
+		bpf_coro_reserve_put(slots, slot);
+		return NULL;
+	}
+	slot->st = *st;
+	slot->next = NULL;
+	reclaim_ext_set_state(folio__coro_host, &slot->st);
+	call->cur = &slot->st;
+	reclaim_ext_count(BPF_RECLAIM_STAT_FRAMES, 1);
+	return frame;
+}
 
 /**
  * bpf_reclaim_next - take the next folio off the list of a scan
@@ -514,7 +820,12 @@ __bpf_kfunc_start_defs();
  * The folio is the one that the loop of the kernel would take next. It is a new invocation
  * of the path at "isolated": off the LRU and off the list, and not locked.
  *
- * The code has one folio in line at a time. It ends the folio before it takes the next one.
+ * The code has one folio in line at a time. It ends the folio or suspends the frame that
+ * holds it before it takes the next one.
+ *
+ * The kernel destroys here the frames that bpf_reclaim_prepare_enqueue() did not let wait,
+ * see BPF_RECLAIM_STAT_DESTROYED: the destroy function of each runs inside this kfunc, and
+ * inside whatever section list() calls it in.
  *
  * Returns the folio. Returns NULL if the list has no more, and while the code still has
  * the folio that it took before.
@@ -525,6 +836,11 @@ __bpf_kfunc struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list)
 	struct reclaim_ext_state *st = &call->here;
 	struct folio *folio;
 
+	/* Only list() has the list, see reclaim_ext_resume(). */
+	if (WARN_ON_ONCE(call->resuming || call->destroying))
+		return NULL;
+	/* The code that suspended these has returned to list(), which calls this. */
+	reclaim_ext_refused_destroy(call);
 	if (call->cur)
 		return NULL;
 	folio = reclaim_list_next(call->l);
@@ -551,8 +867,9 @@ __bpf_kfunc struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list)
  * has decided what becomes of it, or leaves it to its own loop, which waits where this
  * stage does not. The kernel completes such a folio before the kfunc returns: it does what
  * it decided, and the folio is not locked any more. The code still has the invocation, at
- * "isolated", and ends it with bpf_reclaim_finish(). That end, a bpf_reclaim_keep() and
- * another call of this kfunc change nothing for the folio.
+ * "isolated", and ends it with bpf_reclaim_finish(). That end, a bpf_reclaim_keep(),
+ * another call of this kfunc and a bpf_reclaim_prepare_enqueue() change nothing for the
+ * folio.
  */
 __bpf_kfunc bool bpf_reclaim_prepare(struct folio *folio)
 {
@@ -575,6 +892,120 @@ __bpf_kfunc bool bpf_reclaim_prepare(struct folio *folio)
 	st->node = F_PREPARED;
 	reclaim_ext_count(BPF_RECLAIM_STAT_PREPARED, 1);
 	return true;
+}
+
+/**
+ * bpf_reclaim_prepare_enqueue - wait for stages (a) and (b) of the folios of the list
+ * @frame__coro_suspend: the frame of a folio at "isolated", with the folio in it. It has a
+ *	destroy function.
+ *
+ * The frame waits in the queue "prepare" of the list that the folio came off.
+ * bpf_reclaim_prepare_all() runs stage (a) for every folio that waits there and flushes
+ * the TLB once for all of them. Then it resumes the frame in the scanning task, at
+ * "prepared", if the folio has a write to do. The continuation may sleep.
+ *
+ * The kernel takes back a folio that has no write to do after its stage (a), and one that
+ * still waits when list() returns. It runs the destroy function of the frame in the
+ * scanning task, with the folio at "isolated", and completes the folio as its own path
+ * does. The destroy function ends the folio, and the end is bpf_reclaim_finish() there.
+ * BPF_RECLAIM_STAT_DESTROYED counts these.
+ *
+ * The kernel has the frame from here on, and the call does not decline. A frame that no
+ * folio hosts has no slot to wait in, the queue takes BPF_RECLAIM_PREPARE_MAX folios, and
+ * a folio that bpf_reclaim_prepare() declined for has nothing to wait for. The kernel
+ * takes such a folio back in the same way when the code that suspended it has returned to
+ * list(), and its own loop takes the folio.
+ */
+__bpf_kfunc void bpf_reclaim_prepare_enqueue(void *frame__coro_suspend)
+{
+	struct reclaim_ext_slot *slot = reclaim_ext_frame_slot(frame__coro_suspend);
+	struct reclaim_ext_call *call;
+
+	if (unlikely(!slot || slot->st.step != RECLAIM_STEP_NONE ||
+		     slot->st.call->nr_prepare == BPF_RECLAIM_PREPARE_MAX)) {
+		reclaim_ext_refuse(frame__coro_suspend);
+		return;
+	}
+	call = slot->st.call;
+	reclaim_ext_slots_add(&call->prepare, slot);
+	call->nr_prepare++;
+	call->cur = NULL;
+}
+
+/**
+ * bpf_reclaim_prepare_all - run stages (a) and (b) for the folios that wait for them
+ * @list: the list, as list() got it
+ *
+ * The kernel runs stage (a) for every folio that waits in the queue "prepare" of the list,
+ * in the order in which they came, see bpf_reclaim_prepare_enqueue(). Then it flushes the
+ * TLB once for all of them. So the number of folios that the code lets wait before it
+ * calls this is the batch of the flush. The folios stay locked from their stage (a) on.
+ *
+ * Then the kernel completes the folios that have no write to do and takes them back, see
+ * bpf_reclaim_prepare_enqueue(), and resumes the frame of each of the others at
+ * "prepared", in that order, in this task, before the kfunc returns. The code that it
+ * resumes has no list, so it cannot call this again, see reclaim_ext_resume(). A
+ * continuation that the kernel unwinds has ended its folio in its landing pads: the kfunc
+ * goes on with the next one, and list() goes on behind the kfunc. It sleeps.
+ *
+ * Returns the number of frames that it resumed.
+ */
+__bpf_kfunc u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list)
+{
+	struct reclaim_ext_call *call = container_of(list, struct reclaim_ext_call, list);
+	struct reclaim_ext_slot *slot, *next, *taken = NULL, **tail = &taken;
+	struct reclaim_ext_state *cur;
+	u32 nr = 0, nr_taken = 0;
+
+	/* Only list() has the list, see reclaim_ext_resume(). */
+	if (WARN_ON_ONCE(call->resuming || call->destroying))
+		return 0;
+	/* The code that suspended these has returned to list(), which calls this. */
+	reclaim_ext_refused_destroy(call);
+	reclaim_ext_later_run(call);
+	slot = call->prepare.first;
+	if (!slot)
+		return 0;
+	reclaim_ext_slots_init(&call->prepare);
+	call->nr_prepare = 0;
+	/* list() may have a folio in line. The folios below take its place, one at a time. */
+	cur = call->cur;
+	/* No stage has run for a folio that waits here, see bpf_reclaim_prepare_enqueue(). */
+	for (next = slot; next; next = next->next) {
+		cond_resched();
+		nr++;
+		if (reclaim_ext_stage(call, &next->st)) {
+			next->st.node = F_PREPARED;
+			nr_taken++;
+		}
+	}
+	reclaim_ext_flush();
+	reclaim_ext_count(BPF_RECLAIM_STAT_PREPARED, nr_taken);
+	reclaim_ext_count(BPF_RECLAIM_STAT_UNPREPARED, nr - nr_taken);
+	/*
+	 * The folios with no write to do go back to the kernel first, so that none of them
+	 * stays locked while the others are written. The kernel completes each, and the
+	 * destroy function of its frame ends what is left, the invocation.
+	 */
+	for (; slot; slot = next) {
+		next = slot->next;
+		if (slot->st.node == F_PREPARED) {
+			*tail = slot;
+			tail = &slot->next;
+		} else {
+			reclaim_ext_decline(call, &slot->st);
+			reclaim_ext_destroy(call, slot);
+		}
+	}
+	*tail = NULL;
+	for (slot = taken; slot; slot = next) {
+		/* The continuation ends or suspends the folio: the slot is not this list's then. */
+		next = slot->next;
+		reclaim_ext_resume(call, slot, BPF_RECLAIM_STAT_RESUMED);
+		reclaim_ext_later_run(call);
+	}
+	call->cur = cur;
+	return nr_taken;
 }
 
 /**
@@ -732,15 +1163,20 @@ BTF_ID_FLAGS(func, bpf_reclaim_keep, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_reclaim_write, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_reclaim_cgroup_id)
 BTF_ID_FLAGS(func, bpf_reclaim_nr_pages)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc_folio, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
 BTF_KFUNCS_END(reclaim_ext_kfunc_ids)
 
+BTF_ID_LIST_SINGLE(reclaim_ext_host_id, func, bpf_coro_frame_alloc_folio)
+
 /*
- * What list() does with its list and with a folio at "isolated". bpf_reclaim_prepare()
- * sleeps, so a list() that prepares is sleepable.
+ * What list() does with its list and with a folio at "isolated". Two of them sleep, so a
+ * list() that prepares is sleepable.
  */
 BTF_KFUNCS_START(reclaim_ext_list_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_next, KF_ACQUIRE | KF_RET_NULL)
 BTF_ID_FLAGS(func, bpf_reclaim_prepare, KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_prepare_enqueue, KF_CORO_ENQ)
+BTF_ID_FLAGS(func, bpf_reclaim_prepare_all, KF_SLEEPABLE)
 BTF_KFUNCS_END(reclaim_ext_list_kfunc_ids)
 
 static const struct btf_kfunc_id_set reclaim_ext_list_kfunc_set = {
@@ -795,10 +1231,22 @@ static int bpf_reclaim_ops_validate(void *kdata)
 	return ops->list ? 0 : -EINVAL;
 }
 
+/*
+ * Does a member of the struct_ops take a frame from a host? The verifier notes that for
+ * the program, in whichever function of it the frame is taken, see
+ * bpf_coro_frames_hosted().
+ */
+static int reclaim_ext_prog_frames(struct bpf_prog *prog, void *data)
+{
+	*(bool *)data |= prog->aux->coro_classes & BIT(0);
+	return 0;
+}
+
 static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 {
 	const struct bpf_reclaim_ops *ops = kdata;
 	int err = 0, cpu;
+	bool frames = false;
 
 	mutex_lock(&reclaim_ext_mutex);
 	if (rcu_access_pointer(reclaim_ext_ops)) {
@@ -808,6 +1256,19 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 	/* The counters are the extension's. Nothing counts while none is attached. */
 	for_each_possible_cpu(cpu)
 		memset(per_cpu_ptr(&reclaim_ext_stats, cpu), 0, sizeof(struct reclaim_ext_stats));
+	/*
+	 * An extension that takes frames has its slots, allocated here in the attaching task.
+	 * list() is a plain function that may start a coroutine for each folio, so the frames
+	 * are asked for in code that it calls.
+	 */
+	bpf_struct_ops_for_each_prog(kdata, reclaim_ext_prog_frames, &frames);
+	if (frames) {
+		reclaim_ext_slots = bpf_coro_reserve_new(RECLAIM_EXT_NR_SLOTS, RECLAIM_EXT_SLOT);
+		if (!reclaim_ext_slots) {
+			err = -ENOMEM;
+			goto out;
+		}
+	}
 	rcu_assign_pointer(reclaim_ext_ops, ops);
 	static_branch_inc(&reclaim_ext_key);
 out:
@@ -827,6 +1288,11 @@ static void reclaim_ext_detach(void)
 	 */
 	wait_var_event(&reclaim_ext_calls_open, !atomic_read(&reclaim_ext_calls_open));
 	static_branch_dec(&reclaim_ext_key);
+	/* Every folio has ended, so every slot is back. */
+	if (reclaim_ext_slots) {
+		bpf_coro_reserve_free(reclaim_ext_slots);
+		reclaim_ext_slots = NULL;
+	}
 }
 
 static void bpf_reclaim_ops_unreg(void *kdata, struct bpf_link *link)
@@ -861,6 +1327,9 @@ static int __init reclaim_ext_init(void)
 		return 0;
 	if (ret)
 		return ret;
+	/* A folio lends its frame to code of the struct_ops, and the kernel resumes it there. */
+	ret = ret ?: bpf_coro_register_host_type(reclaim_ext_host_id[0], BPF_RECLAIM_FRAME_ROOM,
+						 false, BPF_PROG_TYPE_STRUCT_OPS);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &reclaim_ext_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
 					       &reclaim_ext_list_kfunc_set);
