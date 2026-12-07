@@ -1249,6 +1249,8 @@ enum folio_write {
 
 /* What shrink_folio_list() does with a folio that a stage is done with. */
 enum reclaim_step {
+	/* No stage has decided. Only mm/bpf_reclaim.c has such a folio. */
+	RECLAIM_STEP_NONE,
 	/* Locked, after stage (a). It waits for its TLB flush and for stage (c). */
 	RECLAIM_STEP_STAGE,
 	/* Locked and clean. Take it off its mapping and free it. */
@@ -1263,6 +1265,11 @@ enum reclaim_step {
 	RECLAIM_STEP_DEMOTE,
 	/* Nothing: the folio is gone, or back on the list of its call. */
 	RECLAIM_STEP_DONE,
+	/*
+	 * Unlocked. Activate it. Only an extension ends a folio so, see
+	 * reclaim_folio_finish(): the loop of shrink_folio_list() has no such step.
+	 */
+	RECLAIM_STEP_ACTIVATE_UNLOCKED,
 };
 
 /* What became of a folio that reclaim has ended, for the lists and the counts of its scan. */
@@ -1280,6 +1287,18 @@ enum reclaim_done {
 	/* Reclaimed. A speculative reference frees it shortly. */
 	RECLAIM_DONE_RACED,
 };
+
+/* One shrink_folio_list() call, for an extension that walks its list, see mm/bpf_reclaim.c. */
+struct reclaim_list;
+
+struct folio *reclaim_list_next(struct reclaim_list *l);
+void reclaim_list_scanned(struct reclaim_list *l, struct folio *folio);
+void reclaim_list_leave(struct reclaim_list *l, struct list_head *folios);
+void reclaim_list_account(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_done done, unsigned int nr_pages);
+enum reclaim_done reclaim_folio_finish(struct folio *folio,
+		enum reclaim_step step, gfp_t gfp_mask,
+		struct mem_cgroup *target_memcg, unsigned int nr_pages);
 
 enum ttu_flags;
 struct tlbflush_unmap_batch;

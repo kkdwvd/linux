@@ -1638,6 +1638,10 @@ struct task_struct {
 	struct bpf_run_ctx		*bpf_ctx;
 	/* Set by bpf_task_wake(), consumed by bpf_task_park() */
 	int				bpf_wake_pending;
+#if defined(CONFIG_BPF_JIT) && defined(CONFIG_SWAP)
+	/* The shrink_folio_list() call of this task that is in an extension, see mm/bpf_reclaim.c */
+	struct reclaim_ext_call		*reclaim_ext_call;
+#endif
 	/* On a CPU's queue of deferred bpf_task_wake() calls when not NULL */
 	struct wake_q_node		bpf_wake_node;
 #endif

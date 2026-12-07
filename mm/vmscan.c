@@ -59,6 +59,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#include <linux/bpf_reclaim.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -1395,7 +1396,8 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 
 /*
  * One shrink_folio_list() call: its list, what its caller says about the
- * scan, and what the call collects. The stages of the call work on it.
+ * scan, and what the call collects. The stages of the call work on it, and so
+ * does an extension that walks the list, see mm/bpf_reclaim.c.
  */
 struct reclaim_list {
 	/* The folios that no stage has taken yet. */
@@ -1896,7 +1898,7 @@ out:
  * End a folio as @step says, without the lists and the counts of its scan:
  * take a clean folio off its mapping, activate, unlock. Any task that has the
  * folio can do this. Returns what the scan of the folio has to account, see
- * reclaim_folio_account().
+ * reclaim_list_account().
  */
 static __always_inline enum reclaim_done
 reclaim_folio_end(struct folio *folio, enum reclaim_step step, gfp_t gfp_mask,
@@ -1999,17 +2001,143 @@ reclaim_folio_settle(struct reclaim_list *l, struct folio *folio,
 	}
 }
 
+#if RECLAIM_EXT
 /*
- * shrink_folio_list() returns the number of reclaimed pages
+ * What follows is for an extension that walks the list of a
+ * shrink_folio_list() call in place of the loop of the kernel, see
+ * mm/bpf_reclaim.c. It runs in the scanning task, between the entry of the
+ * extension and its return.
  */
-static unsigned int shrink_folio_list(struct list_head *folio_list,
-		struct pglist_data *pgdat, struct scan_control *sc,
-		struct reclaim_stat *stat, bool ignore_references,
-		struct mem_cgroup *memcg)
+
+/* Take the folio off the list that the loop of the kernel would take next. */
+struct folio *reclaim_list_next(struct reclaim_list *l)
+{
+	struct folio *folio;
+
+	if (list_empty(l->folio_list))
+		return NULL;
+	folio = lru_to_folio(l->folio_list);
+	list_del(&folio->lru);
+	return folio;
+}
+
+/*
+ * The extension puts a folio back that no stage has seen. The scan has looked
+ * at the folio all the same, and counts it as scanned, as stage (a) does for
+ * a folio that it locks and keeps.
+ */
+void reclaim_list_scanned(struct reclaim_list *l, struct folio *folio)
+{
+	l->sc->nr_scanned += folio_nr_pages(folio);
+}
+
+/*
+ * The extension leaves @folios to the loop of the kernel as it took them off
+ * the list. The folio that it took last is at the head of @folios, so the loop
+ * takes them in the order in which the extension did.
+ */
+void reclaim_list_leave(struct reclaim_list *l, struct list_head *folios)
+{
+	list_splice_tail_init(folios, l->folio_list);
+}
+
+/*
+ * reclaim_folio_activate() for a folio that is not locked. The folio is off
+ * the LRU, and its scan has a reference to it: nothing else moves it between
+ * the lists of the LRU or changes its memcg, so PG_active and the count are
+ * the caller's without the lock. The swap space of the folio is not: both
+ * mem_cgroup_swap_full() and folio_free_swap() need the lock. So the folio
+ * keeps its swap space here.
+ */
+static enum reclaim_done reclaim_folio_activate_unlocked(struct folio *folio,
+		unsigned int nr_pages)
+{
+	VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+	if (folio_test_mlocked(folio))
+		return RECLAIM_DONE_KEPT;
+	folio_set_active(folio);
+	count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
+	if (folio_is_file_lru(folio))
+		return RECLAIM_DONE_ACTIVATED_FILE;
+	return RECLAIM_DONE_ACTIVATED_ANON;
+}
+
+/*
+ * reclaim_folio_end(), for the task of an extension that ends a folio. It
+ * also ends a folio that is not locked, with a step that is for an extension
+ * alone.
+ *
+ * RECLAIM_STEP_ACTIVATE_UNLOCKED is a folio that is not locked and is to be
+ * activated. It is activated under the lock if that can be taken at once, as
+ * every other folio, and without the lock otherwise, see
+ * reclaim_folio_activate_unlocked().
+ */
+enum reclaim_done reclaim_folio_finish(struct folio *folio,
+		enum reclaim_step step, gfp_t gfp_mask,
+		struct mem_cgroup *target_memcg, unsigned int nr_pages)
+{
+	if (step == RECLAIM_STEP_ACTIVATE_UNLOCKED) {
+		if (!folio_trylock(folio))
+			return reclaim_folio_activate_unlocked(folio, nr_pages);
+		step = RECLAIM_STEP_ACTIVATE;
+	}
+	return reclaim_folio_end(folio, step, gfp_mask, target_memcg, nr_pages);
+}
+
+/* reclaim_folio_account(), for a folio that reclaim_folio_finish() ended. */
+void reclaim_list_account(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_done done, unsigned int nr_pages)
+{
+	reclaim_folio_account(l, folio, done, nr_pages);
+}
+
+/*
+ * Enter the extension with the list of the call, before the loop of the
+ * kernel.
+ */
+static noinline void reclaim_ext_enter(struct reclaim_ext_call *call,
+				       struct reclaim_list *l)
+{
+	struct scan_control *sc = l->sc;
+
+	if (current_is_kswapd())
+		call->list.why = BPF_RECLAIM_KSWAPD;
+	else if (sc->proactive)
+		call->list.why = BPF_RECLAIM_PROACTIVE;
+	/* reclaim_pages() is the only scan without demotion. */
+	else if (sc->no_demotion)
+		call->list.why = BPF_RECLAIM_OTHER;
+	else if (cgroup_reclaim(sc))
+		call->list.why = BPF_RECLAIM_MEMCG;
+	else
+		call->list.why = BPF_RECLAIM_DIRECT;
+	call->l = l;
+	call->target = sc->target_mem_cgroup;
+	call->gfp_mask = sc->gfp_mask;
+	reclaim_ext_list(call);
+}
+#else
+static inline void reclaim_ext_enter(struct reclaim_ext_call *call,
+				     struct reclaim_list *l)
+{
+}
+#endif /* RECLAIM_EXT */
+
+/*
+ * The body of shrink_folio_list(). @ext is the record of an extension that
+ * walks the list, or NULL. It is a constant in each of the two instances, see
+ * shrink_folio_list(): the one without an extension has no call into it.
+ */
+static __always_inline unsigned int
+__shrink_folio_list(struct list_head *folio_list, struct pglist_data *pgdat,
+		    struct scan_control *sc, struct reclaim_stat *stat,
+		    bool ignore_references, struct mem_cgroup *memcg,
+		    struct reclaim_ext_call *ext)
 {
 	struct reclaim_list l;
 	unsigned int nr_demoted = 0;
 	unsigned int pgactivate = 0;
+	unsigned long nr_scanned = sc->nr_scanned;
 
 	l.folio_list = folio_list;
 	l.pgdat = pgdat;
@@ -2030,6 +2158,15 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	l.do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
 
 retry:
+	/*
+	 * An extension walks the list first. The loop below takes the folios
+	 * that it leaves on the list, and those that it gives to the kernel.
+	 * The extension is entered again for the folios that could not be
+	 * demoted, which are the list of the second pass.
+	 */
+	if (ext)
+		reclaim_ext_enter(ext, &l);
+
 	/*
 	 * We take folios from folio_list to pre-process them (lock, check,
 	 * unmap). Then, they move to the staged(unflushed) list, from where
@@ -2113,7 +2250,47 @@ retry:
 	count_vm_events(PGACTIVATE, pgactivate);
 
 	swap_write_submit(&l.ctx);
+	if (ext)
+		reclaim_ext_call_end(ext, sc->nr_scanned - nr_scanned);
 	return l.nr_reclaimed;
+}
+
+/*
+ * shrink_folio_list() while an extension is attached. This is an instance of
+ * its own, out of line: it has the record of the extension on its stack and
+ * the calls into the extension, and the instance below has neither.
+ */
+static noinline unsigned int
+shrink_folio_list_ext(struct list_head *folio_list, struct pglist_data *pgdat,
+		      struct scan_control *sc, struct reclaim_stat *stat,
+		      bool ignore_references, struct mem_cgroup *memcg)
+{
+	/*
+	 * Only @open is set here, also where the compiler would clear the stack:
+	 * the extension sets the rest when it opens the call, and nothing reads
+	 * it before.
+	 */
+	struct reclaim_ext_call ext __uninitialized;
+
+	ext.open = false;
+	return __shrink_folio_list(folio_list, pgdat, sc, stat,
+				   ignore_references, memcg, &ext);
+}
+
+/*
+ * shrink_folio_list() returns the number of reclaimed pages
+ */
+static unsigned int shrink_folio_list(struct list_head *folio_list,
+		struct pglist_data *pgdat, struct scan_control *sc,
+		struct reclaim_stat *stat, bool ignore_references,
+		struct mem_cgroup *memcg)
+{
+	/* A kernel with no extension attached pays this jump label, and no more. */
+	if (reclaim_ext_on())
+		return shrink_folio_list_ext(folio_list, pgdat, sc, stat,
+					     ignore_references, memcg);
+	return __shrink_folio_list(folio_list, pgdat, sc, stat,
+				   ignore_references, memcg, NULL);
 }
 
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,

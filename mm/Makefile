@@ -107,6 +107,12 @@ obj-$(CONFIG_MEMCG) += memcontrol.o vmpressure.o
 ifdef CONFIG_BPF_SYSCALL
 obj-$(CONFIG_MEMCG) += bpf_memcontrol.o
 endif
+ifeq ($(CONFIG_BPF_SYSCALL)$(CONFIG_BPF_JIT)$(CONFIG_SWAP),yyy)
+obj-y += bpf_reclaim.o
+# The build checks the computation graph of reclaim on the host.
+computation-graphs := bpf_reclaim_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
+endif
 obj-$(CONFIG_CGROUP_HUGETLB) += hugetlb_cgroup.o
 obj-$(CONFIG_GUP_TEST) += gup_test.o
 obj-$(CONFIG_DMAPOOL_TEST) += dmapool_test.o
