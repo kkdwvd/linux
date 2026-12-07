@@ -18,6 +18,7 @@
 #include <test_progs.h>
 #include "cgroup_helpers.h"
 #include "reclaim_ext.skel.h"
+#include "reclaim_ext_fail.skel.h"
 
 #define CG "/reclaim_ext"
 #define MB (1024UL * 1024)
@@ -36,6 +37,7 @@ enum {
 	MODE_PREPARE_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_SLOW,
 };
 
+static char log_buf[1 << 20];
 static struct reclaim_ext *skel;
 static int cg_fd = -1;
 static long page_size;
@@ -764,6 +766,72 @@ static void test_busy(void)
 	bpf_link__destroy(b);
 }
 
+/*
+ * A case is one struct_ops map of progs/reclaim_ext_fail.c. The load fails with @msg in the
+ * log, or succeeds if @msg is NULL.
+ */
+static const struct {
+	const char *name;
+	const char *msg;
+} cases[] = {
+	{ "case_ok_path" },
+	{ "case_ok_keep" },
+	{ "case_ok_throw" },
+	{ "case_leak", "Unreleased reference" },
+	{ "case_next_leak", "Unreleased reference" },
+	{ "case_twice", "R1 type=scalar expected=" },
+	{ "case_keep_after", "R1 type=scalar expected=" },
+	{ "case_read_after", "invalid mem access 'scalar'" },
+	{ "case_ask_after", "R1 type=scalar expected=" },
+	{ "case_stores", "only read is supported" },
+	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
+};
+
+static void refused(const char *name, const char *msg)
+{
+	struct reclaim_ext_fail *fail = reclaim_ext_fail__open();
+	struct bpf_program *prog;
+	struct bpf_map *map;
+	int err;
+
+	if (!ASSERT_OK_PTR(fail, "reclaim_ext_fail__open"))
+		return;
+	bpf_object__for_each_map(map, fail->obj)
+		if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS)
+			bpf_map__set_autocreate(map, !strcmp(bpf_map__name(map), name));
+	/* The program of case_x is x. Any other case is a program that is no member. */
+	if (!strncmp(name, "case_", 5)) {
+		prog = bpf_object__find_program_by_name(fail->obj, name + 5);
+	} else {
+		prog = bpf_object__find_program_by_name(fail->obj, name);
+		if (prog)
+			bpf_program__set_autoload(prog, true);
+	}
+	if (!ASSERT_OK_PTR(prog, name))
+		goto out;
+	log_buf[0] = 0;
+	bpf_program__set_log_buf(prog, log_buf, sizeof(log_buf));
+	err = reclaim_ext_fail__load(fail);
+	if (!msg) {
+		if (!ASSERT_OK(err, name))
+			fprintf(stderr, "%s\n", log_buf);
+	} else if (ASSERT_ERR(err, name) && !strstr(log_buf, msg)) {
+		PRINT_FAIL("%s: the log does not say '%s'\n", name, msg);
+		fprintf(stderr, "%s\n",
+			log_buf + (strlen(log_buf) > 2000 ? strlen(log_buf) - 2000 : 0));
+	}
+out:
+	reclaim_ext_fail__destroy(fail);
+}
+
+static void test_refused(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++)
+		refused(cases[i].name, cases[i].msg);
+}
+
 void serial_test_reclaim_ext(void)
 {
 	cpu_set_t was;
@@ -806,6 +874,8 @@ void serial_test_reclaim_ext(void)
 		test_detach();
 	if (test__start_subtest("busy"))
 		test_busy();
+	if (test__start_subtest("refused"))
+		test_refused();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
