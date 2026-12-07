@@ -8,6 +8,8 @@
  *
  * The test runs on CPU 0 and the child on CPU 1, so that an unmap leaves a TLB flush for the
  * other CPU where a subtest keeps the child running.
+ *
+ * The core subtests come first: native, keep, prepare, write and batch.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -35,6 +37,7 @@ enum { BPF_RECLAIM_NOT_WRITTEN, BPF_RECLAIM_STORED, BPF_RECLAIM_WRITTEN, BPF_REC
 enum {
 	MODE_NATIVE, MODE_KEEP, MODE_ACTIVATE, MODE_THROW, MODE_DIVES, MODE_PREPARE,
 	MODE_PREPARE_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_SLOW,
+	MODE_BATCH, MODE_BATCH_WRITE, MODE_BATCH_KEEP, MODE_BATCH_LEFT,
 };
 
 static char log_buf[1 << 20];
@@ -314,6 +317,9 @@ static void *spinner(void *arg)
 	return NULL;
 }
 
+/* The CPU that the next child runs on. */
+static int child_cpu = 1;
+
 static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, bool huge)
 {
 	char *p, c = 'r';
@@ -321,7 +327,7 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 
 	if (join_parent_cgroup(CG))
 		_exit(1);
-	pin(1);
+	pin(child_cpu);
 	if (child_file >= 0) {
 		p = mmap(NULL, size, PROT_READ, MAP_SHARED, child_file, 0);
 		if (p == MAP_FAILED || madvise(p, size, MADV_RANDOM))
@@ -434,6 +440,8 @@ static void counts_reset(int mode)
 	memset(skel->bss->why, 0, sizeof(skel->bss->why));
 	memset(skel->bss->outcome, 0, sizeof(skel->bss->outcome));
 	skel->bss->prepared = skel->bss->declined = 0;
+	skel->bss->batch_took = skel->bss->batch_destroyed = skel->bss->batch_calls = 0;
+	skel->bss->batch_resumed = skel->bss->batch_no_frame = 0;
 }
 
 static int run_prog(struct bpf_program *prog, void *args, size_t size)
@@ -775,6 +783,230 @@ static void test_unwound(void)
 }
 
 /*
+ * Batches. The frame of each folio waits in "prepare" of its list, and list_batch() calls
+ * bpf_reclaim_prepare_all() every K folios and at the end of the list. That prepares the
+ * batch with one flush, resumes each folio that has a write to do at "prepared", and runs
+ * the destroy function of each of the others. A thread of the child runs on another CPU, so
+ * a batch whose folios were mapped has a flush. The scan takes 32 folios off the LRU at a
+ * time, so a batch has 32 at most whatever K says.
+ */
+static void batched(int k, int mode, const char *name)
+{
+	__u64 entries, flushes, prepared, resumed, unprepared, took;
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	skel->bss->batch_k = k;
+	err = reclaim_child_of(skel->maps.reclaim_ext_batch, mode, &d, CHILD_SIZE, true);
+	if (mode == MODE_BATCH_KEEP)
+		ASSERT_EQ(err, -EAGAIN, name);
+	else
+		ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	entries = skel->bss->entries;
+	took = skel->bss->batch_took;
+	flushes = st->flushes;
+	prepared = st->prepared;
+	resumed = st->resumed;
+	unprepared = st->unprepared;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(skel->bss->batch_no_frame, 0, name);
+	ASSERT_EQ(st->frames, entries, name);
+	ASSERT_EQ(took, entries, name);
+	/* bpf_reclaim_prepare_all() resumes each folio that it prepared, in the program. */
+	ASSERT_GT(resumed, 0, name);
+	ASSERT_EQ(resumed, skel->bss->batch_resumed, name);
+	ASSERT_EQ(resumed, prepared, name);
+	/* And runs the destroy function of each folio that had no write to do. */
+	ASSERT_EQ(skel->bss->batch_destroyed, unprepared, name);
+	ASSERT_EQ(st->destroyed, unprepared, name);
+	ASSERT_EQ(resumed + unprepared, took, name);
+	/* One flush at most for each call, whatever the batch has. */
+	ASSERT_LE(flushes, skel->bss->batch_calls, name);
+	/*
+	 * A batch has K folios, or what the list of the scan has left. A folio that the code
+	 * kept at "prepared" is unmapped when the scan comes back to it, and needs no flush.
+	 */
+	if (mode != MODE_BATCH_KEEP) {
+		ASSERT_GT(flushes, 0, name);
+		ASSERT_LE(prepared, flushes * k, name);
+		ASSERT_LE(flushes * (k < 16 ? k : 16), prepared + flushes * k / 2, name);
+	}
+	if (mode == MODE_BATCH) {
+		/* The kernel wrote each folio that the continuation ended at "prepared". */
+		ASSERT_GE(swapped(&d), resumed, name);
+		ASSERT_EQ(st->written, 0, name);
+	}
+	if (mode == MODE_BATCH_WRITE) {
+		__u64 *out = skel->bss->outcome;
+
+		ASSERT_EQ(out[0] + out[1] + out[2] + out[3], resumed, name);
+		ASSERT_EQ(st->written, resumed, name);
+		ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+		ASSERT_GE(swapped(&d), out[BPF_RECLAIM_STORED], name);
+	}
+	if (mode == MODE_BATCH_KEEP) {
+		ASSERT_EQ(st->kept, resumed, name);
+		ASSERT_LE(swapped(&d), unprepared, name);
+	}
+	ASSERT_GE(seen(), swapped(&d), name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu took, %llu prepared (%llu for each of %llu "
+			"flushes, %llu calls), %llu unprepared, %lld swapped\n", name, entries,
+			took, prepared, flushes ? prepared / flushes : 0, flushes,
+			skel->bss->batch_calls, unprepared, swapped(&d));
+}
+
+/* A batch of 16 with one flush: the kernel writes, the continuation writes, or it keeps. */
+static void test_batch(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	batched(16, MODE_BATCH, "batch 16");
+	batched(16, MODE_BATCH_WRITE, "batch 16, write");
+	batched(16, MODE_BATCH_KEEP, "batch 16, keep");
+}
+
+static void test_batch_k(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	batched(1, MODE_BATCH, "batch 1");
+	batched(8, MODE_BATCH, "batch 8");
+	batched(1024, MODE_BATCH, "batch 1024");
+}
+
+/*
+ * The child runs on the CPU of the test and nowhere else, so an unmap leaves no flush for
+ * another CPU. The batch is prepared and resumed all the same, and no flush is counted.
+ */
+static void test_batch_no_flush(void)
+{
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	skel->bss->batch_k = 64;
+	child_cpu = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_batch, MODE_BATCH_WRITE, &d);
+	child_cpu = 1;
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, "entries");
+	ASSERT_EQ(skel->bss->batch_took, skel->bss->entries, "every folio waits");
+	ASSERT_GT(st->prepared, CHILD_SIZE / page_size / 2, "prepared");
+	ASSERT_EQ(st->flushes, 0, "no flush");
+	ASSERT_EQ(st->resumed, st->prepared, "resumed");
+	ASSERT_EQ(skel->bss->batch_resumed, st->resumed, "resumed in the program");
+	ASSERT_EQ(st->resumed + st->unprepared, skel->bss->batch_took, "resumed or destroyed");
+	ASSERT_EQ(st->written, st->resumed, "written by the continuation");
+	ASSERT_GE(swapped(&d), skel->bss->outcome[BPF_RECLAIM_STORED], "swapped");
+}
+
+/*
+ * A folio with no write after bpf_reclaim_prepare_all(). A first pass writes each folio and
+ * keeps it, so it is clean in the swap cache. In the second pass the prepare finds nothing
+ * to write: the kernel frees the folio, and runs the destroy function at "isolated".
+ */
+static void test_batch_declined(void)
+{
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	struct child c;
+	int err;
+
+	counts_reset(MODE_WRITE_KEEP);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_sleeps);
+	if (!ASSERT_OK_PTR(link, "attach sleepable"))
+		goto out;
+	/* MADV_PAGEOUT takes each folio once, and gives it to list() once. */
+	if (!ASSERT_TRUE(child_do(&c, CHILD_PAGEOUT), "pageout"))
+		goto out;
+	bpf_link__destroy(link);
+	link = NULL;
+	ASSERT_GT(skel->bss->outcome[BPF_RECLAIM_STORED], CHILD_SIZE / page_size / 2,
+		  "written and kept");
+
+	counts_reset(MODE_BATCH_WRITE);
+	skel->bss->batch_k = 64;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_batch);
+	if (!ASSERT_OK_PTR(link, "attach batch"))
+		goto out;
+	err = reclaim("64M");
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->batch_took, CHILD_SIZE / page_size / 2, "took");
+	ASSERT_GT(st->unprepared, CHILD_SIZE / page_size / 2, "no write to do");
+	ASSERT_EQ(skel->bss->batch_destroyed, st->unprepared, "the destroy function ran for each");
+	ASSERT_EQ(st->destroyed, st->unprepared, "counted");
+	ASSERT_EQ(st->resumed, skel->bss->batch_resumed, "resumed");
+	ASSERT_EQ(st->resumed + st->unprepared, skel->bss->batch_took, "resumed or destroyed");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "batch_declined: %llu took, %llu resumed, %llu unprepared\n",
+			skel->bss->batch_took, st->resumed, st->unprepared);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * list() returns with every frame still in "prepare". The kernel runs the destroy function
+ * of each at "isolated", prepares nothing for the program, and its own loop takes the
+ * folios.
+ */
+static void test_batch_left(void)
+{
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	err = reclaim_child(skel->maps.reclaim_ext_batch, MODE_BATCH_LEFT, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, "entries");
+	ASSERT_EQ(skel->bss->batch_took, skel->bss->entries, "every folio waits");
+	ASSERT_EQ(skel->bss->batch_destroyed, skel->bss->batch_took, "destroyed");
+	ASSERT_EQ(st->destroyed, skel->bss->batch_took, "counted");
+	ASSERT_EQ(skel->bss->batch_resumed + st->resumed, 0, "none resumed");
+	ASSERT_EQ(st->prepared + st->unprepared + st->flushes, 0, "none prepared");
+	ASSERT_GT(swapped(&d), CHILD_SIZE / page_size / 2, "the kernel's path");
+}
+
+/*
+ * A frame that no folio hosts cannot wait in "prepare". The kernel drops it: it runs the
+ * destroy function when list() has returned, and takes the folio.
+ */
+static void test_batch_plain(void)
+{
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	__u64 entries;
+	int err;
+
+	skel->bss->plain_took = skel->bss->plain_resumed = 0;
+	skel->bss->plain_destroyed = skel->bss->plain_no_frame = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_plain, MODE_NATIVE, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	entries = skel->bss->entries;
+	ASSERT_GT(entries, CHILD_SIZE / page_size / 2, "entries");
+	ASSERT_EQ(skel->bss->plain_no_frame, 0, "a frame for each");
+	ASSERT_EQ(skel->bss->plain_took, entries, "every folio");
+	ASSERT_EQ(skel->bss->plain_destroyed, entries, "the destroy function ran for each");
+	ASSERT_EQ(st->destroyed, entries, "counted");
+	ASSERT_EQ(skel->bss->plain_resumed + st->resumed, 0, "none resumed");
+	ASSERT_EQ(st->prepared + st->unprepared, 0, "none prepared");
+	ASSERT_GT(swapped(&d), CHILD_SIZE / page_size / 2, "the kernel's path");
+}
+
+/*
  * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
  * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
  * that was prepared went to the swap, and the counters are those of a run without the
@@ -864,6 +1096,10 @@ static void detach_one(struct bpf_map *map, int mode, const char *name)
 	stats_delta(&d, &before);
 	ASSERT_GT(skel->bss->entries, 0, name);
 	ASSERT_GT(swapped(&d), 0, name);
+	/* The last detach has returned, so each frame was resumed or destroyed. */
+	if (mode >= MODE_BATCH)
+		ASSERT_EQ(skel->bss->batch_resumed + skel->bss->batch_destroyed,
+			  skel->bss->batch_took, name);
 	if (env.verbosity > VERBOSE_NONE)
 		fprintf(stderr, "%s: %llu entries, %lld swapped\n", name, skel->bss->entries,
 			swapped(&d));
@@ -876,6 +1112,8 @@ static void test_detach(void)
 	detach_one(skel->maps.reclaim_ext, MODE_NATIVE, "detach");
 	detach_one(skel->maps.reclaim_ext_sleeps, MODE_PREPARE, "detach, prepare");
 	detach_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "detach, write");
+	skel->bss->batch_k = 64;
+	detach_one(skel->maps.reclaim_ext_batch, MODE_BATCH_WRITE, "detach, batch");
 }
 
 /* One extension at a time. */
@@ -991,6 +1229,21 @@ static const struct {
 	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node isolated of path reclaim_folio" },
 	/* bpf_reclaim_prepare() sleeps, and it comes before the write. */
 	{ "case_write_no_sleep", "program must be sleepable to call sleepable kfunc bpf_reclaim_prepare" },
+	{ "case_ok_batch" },
+	{ "case_ok_room" },
+	{ "case_frame_fat",
+	  "coro_frame of 200 bytes does not fit in its host: bpf_coro_frame_alloc_folio() has 192" },
+	{ "case_batch_prepared",
+	  "kfunc bpf_reclaim_prepare_enqueue cannot suspend the invocation at node prepared of path reclaim_folio" },
+	{ "case_batch_then_end", "R1 type=scalar expected=" },
+	{ "case_ok_batch_taken" },
+	{ "case_batch_no_destroy",
+	  "the coro_frame needs a destroy function in its second slot, so that queue prepare can take the invocation back" },
+	{ "case_batch_destroy_leak", "Unreleased reference" },
+	{ "case_batch_destroy_writes", "program must be sleepable to call sleepable kfunc bpf_reclaim_" },
+	{ "case_cont_prepares",
+	  "kfunc bpf_reclaim_prepare cannot be called while the invocation is at node prepared of path reclaim_folio" },
+	{ "case_cont_leak", "Unreleased reference" },
 	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
 };
 
@@ -1077,6 +1330,18 @@ void serial_test_reclaim_ext(void)
 		test_write();
 	if (test__start_subtest("written_keep"))
 		test_written_keep();
+	if (test__start_subtest("batch"))
+		test_batch();
+	if (test__start_subtest("batch_k"))
+		test_batch_k();
+	if (test__start_subtest("batch_no_flush"))
+		test_batch_no_flush();
+	if (test__start_subtest("batch_declined"))
+		test_batch_declined();
+	if (test__start_subtest("batch_left"))
+		test_batch_left();
+	if (test__start_subtest("batch_plain"))
+		test_batch_plain();
 	if (test__start_subtest("why"))
 		test_why();
 	if (test__start_subtest("thp"))

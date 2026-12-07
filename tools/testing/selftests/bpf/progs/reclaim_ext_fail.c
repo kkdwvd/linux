@@ -17,10 +17,13 @@
 
 extern struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list) __ksym;
 extern bool bpf_reclaim_prepare(struct folio *folio) __ksym;
+extern void bpf_reclaim_prepare_enqueue(void *frame) __ksym;
+extern __u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list) __ksym;
 extern void bpf_reclaim_finish(struct folio *folio) __ksym;
 extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
 extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
+extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -308,6 +311,296 @@ void BPF_PROG(write_no_sleep, struct bpf_reclaim_list *list)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_write_no_sleep, write_no_sleep);
+
+/* A continuation that gives the folio to the kernel. */
+static __noinline __used void resume_finish(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+/* The destroy function of every frame. */
+static __noinline __used void destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_reclaim_finish((struct folio *)f[2]);
+}
+
+/* A frame of the folio with the functions @resume and destroy(), or NULL. */
+#define FRAME(folio, size, resume)					\
+	({								\
+		__u64 *__f = bpf_coro_frame_alloc_folio(size, folio);	\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)destroy;			\
+			__f[2] = (__u64)(folio);			\
+		}							\
+		__f;							\
+	})
+
+/* A continuation that writes. It may sleep. */
+static __noinline __used void resume_write(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	sum += bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+/*
+ * The batch of the list. Each folio waits in the queue "prepare", and
+ * bpf_reclaim_prepare_all() prepares the folios that wait with one flush for all. Then it
+ * resumes each folio that has a write to do, and the continuation writes.
+ */
+SEC("struct_ops.s/list")
+void BPF_PROG(ok_batch, struct bpf_reclaim_list *list)
+{
+	struct folio *folio;
+	__u64 *f;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		folio = bpf_reclaim_next(list);
+		if (!folio)
+			break;
+		f = FRAME(folio, 24, resume_write);
+		if (!f) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		bpf_reclaim_prepare_enqueue(f);
+		if ((i + 1) % 64 == 0)
+			bpf_reclaim_prepare_all(list);
+	}
+	bpf_reclaim_prepare_all(list);
+}
+CASE(case_ok_batch, ok_batch);
+
+/* The largest frame that a folio hosts. */
+SEC("struct_ops/list")
+void BPF_PROG(ok_room, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 192, resume_finish);
+	if (f) {
+		bpf_reclaim_prepare_enqueue(f);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_room, ok_room);
+
+/* A frame that does not fit in the slot of a folio. */
+SEC("struct_ops/list")
+void BPF_PROG(frame_fat, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 200, resume_finish);
+	if (f) {
+		bpf_reclaim_prepare_enqueue(f);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_frame_fat, frame_fat);
+
+/* bpf_reclaim_prepare_enqueue() is an edge from "isolated", and the folio is at "prepared". */
+SEC("struct_ops.s/list")
+void BPF_PROG(batch_prepared, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_finish);
+	if (bpf_reclaim_prepare(folio) && f) {
+		bpf_reclaim_prepare_enqueue(f);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_batch_prepared, batch_prepared);
+
+/* The frame took the folio, and the code ends it. */
+SEC("struct_ops/list")
+void BPF_PROG(batch_then_end, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_finish);
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_prepare_enqueue(f);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_batch_then_end, batch_then_end);
+
+/* The kfunc does not decline: the frame has the folio, and the code returns without it. */
+SEC("struct_ops/list")
+void BPF_PROG(ok_batch_taken, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_finish);
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_prepare_enqueue(f);
+}
+CASE(case_ok_batch_taken, ok_batch_taken);
+
+/* The kernel runs the destroy function of a folio that it takes back, so the frame has one. */
+SEC("struct_ops/list")
+void BPF_PROG(batch_no_destroy, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = bpf_coro_frame_alloc_folio(24, folio);
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)resume_finish;
+	f[2] = (__u64)folio;
+	bpf_reclaim_prepare_enqueue(f);
+}
+CASE(case_batch_no_destroy, batch_no_destroy);
+
+/* The destroy function ends the folio, like the continuation. */
+static __noinline __used void destroy_leak(void *frame)
+{
+	__u64 *f = frame;
+
+	sum += bpf_reclaim_nr_pages((struct folio *)f[2]);
+}
+
+SEC("struct_ops/list")
+void BPF_PROG(batch_destroy_leak, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = bpf_coro_frame_alloc_folio(24, folio);
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)resume_finish;
+	f[1] = (__u64)destroy_leak;
+	f[2] = (__u64)folio;
+	bpf_reclaim_prepare_enqueue(f);
+}
+CASE(case_batch_destroy_leak, batch_destroy_leak);
+
+/* The destroy function does not sleep, so it does not write. */
+static __noinline __used void destroy_writes(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	if (bpf_reclaim_prepare(folio))
+		sum += bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(batch_destroy_writes, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = bpf_coro_frame_alloc_folio(24, folio);
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	f[0] = (__u64)resume_finish;
+	f[1] = (__u64)destroy_writes;
+	f[2] = (__u64)folio;
+	bpf_reclaim_prepare_enqueue(f);
+}
+CASE(case_batch_destroy_writes, batch_destroy_writes);
+
+/* The continuation is at "prepared", where there is nothing to prepare. */
+static __noinline __used void resume_prepare(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	bpf_reclaim_prepare(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops/list")
+void BPF_PROG(cont_prepares, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_prepare);
+	if (f) {
+		bpf_reclaim_prepare_enqueue(f);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_cont_prepares, cont_prepares);
+
+/* The continuation returns with the folio. */
+static __noinline __used void resume_leak(void *frame)
+{
+	__u64 *f = frame;
+
+	sum += bpf_reclaim_nr_pages((struct folio *)f[2]);
+}
+
+SEC("struct_ops/list")
+void BPF_PROG(cont_leak, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_leak);
+	if (f) {
+		bpf_reclaim_prepare_enqueue(f);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_cont_leak, cont_leak);
 
 /* Only list() walks a list: a program that is no member has none. */
 SEC("?syscall")

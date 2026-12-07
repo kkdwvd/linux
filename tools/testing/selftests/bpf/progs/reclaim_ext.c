@@ -12,12 +12,15 @@
 
 extern struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list) __ksym;
 extern bool bpf_reclaim_prepare(struct folio *folio) __ksym;
+extern void bpf_reclaim_prepare_enqueue(void *frame) __ksym;
+extern __u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list) __ksym;
 extern void bpf_reclaim_finish(struct folio *folio) __ksym;
 extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
 extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_cgroup_id(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_stat(__u32 item) __ksym;
+extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -38,6 +41,11 @@ enum {
 	MODE_WRITE_KEEP,	/* prepares, writes, and keeps it at "written" */
 	MODE_WRITE_ACTIVATE,	/* prepares, writes, and activates it at "written" */
 	MODE_SLOW,	/* waits for slow_ns at "isolated" and at "prepared", then ends it */
+	/* and list_batch(), whose frame waits in "prepare" for bpf_reclaim_prepare_all(): */
+	MODE_BATCH,	/* the continuation ends it at "prepared": the kernel writes */
+	MODE_BATCH_WRITE,	/* the continuation writes, and ends it at "written" */
+	MODE_BATCH_KEEP,	/* the continuation keeps it at "prepared" */
+	MODE_BATCH_LEFT,	/* list() returns with the frames still in "prepare" */
 };
 
 /* Set by the test: what the extension does with the folios of cgroup @cgid. */
@@ -251,6 +259,110 @@ struct bpf_reclaim_ops reclaim_ext_sleeps = {
 	.list = (void *)list_sleeps,
 };
 
+/*
+ * Batches. The frame of each folio waits in the queue "prepare" of its list, and the code
+ * calls bpf_reclaim_prepare_all() every batch_k folios and at the end of the list. That
+ * prepares the folios that wait, with one flush for all, and resumes each folio that has a
+ * write to do, at "prepared". batch_k 0 makes the whole list one batch. The kernel runs the
+ * destroy function of a folio that it takes back.
+ */
+__u32 batch_k;
+__u64 batch_took, batch_resumed, batch_destroyed, batch_no_frame, batch_calls;
+
+static __always_inline void prepare_all(struct bpf_reclaim_list *list, bool counting)
+{
+	bpf_reclaim_prepare_all(list);
+	if (counting)
+		__sync_fetch_and_add(&batch_calls, 1);
+}
+
+/*
+ * The walk of the extensions whose frames wait in "prepare": a frame for each folio, with
+ * the continuation @resume and the destroy function @destroy, and a batch of @k folios. With
+ * @counting only the folios of the cgroup get a frame, and the walk
+ * counts them. A folio that gets no frame goes the kernel's way.
+ */
+static __always_inline void walk_batched(struct bpf_reclaim_list *list, void *resume,
+					 void *destroy, bool counting, __u32 k)
+{
+	bool all = !counting || mode != MODE_BATCH_LEFT;
+	__u32 reason = list->why, n = 0;
+	struct folio *folio;
+	__u64 *f;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		folio = bpf_reclaim_next(list);
+		if (!folio)
+			break;
+		if (counting && !counted(folio, reason)) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		f = bpf_coro_frame_alloc_folio(24, folio);
+		if (!f) {
+			if (counting)
+				__sync_fetch_and_add(&batch_no_frame, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		f[0] = (__u64)resume;
+		f[1] = (__u64)destroy;
+		f[2] = (__u64)folio;
+		if (counting)
+			__sync_fetch_and_add(&batch_took, 1);
+		bpf_reclaim_prepare_enqueue(f);
+		if (all && ++n == k) {
+			prepare_all(list, counting);
+			n = 0;
+		}
+	}
+	if (all)
+		prepare_all(list, counting);
+}
+
+/* In the scanning task, inside bpf_reclaim_prepare_all(), at "prepared". */
+static __noinline __used void batch_resume(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+	__u32 out;
+
+	__sync_fetch_and_add(&batch_resumed, 1);
+	switch (mode) {
+	case MODE_BATCH_WRITE:
+		out = bpf_reclaim_write(folio);
+		if (out < 4)
+			__sync_fetch_and_add(&outcome[out], 1);
+		break;
+	case MODE_BATCH_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+/*
+ * The kernel takes the folio back at "isolated": it had no write to do after its prepare, or
+ * list() returned with it in "prepare". The end changes nothing, and the kernel's path takes
+ * the folio.
+ */
+static __noinline __used void batch_destroy(void *frame)
+{
+	__sync_fetch_and_add(&batch_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_batch, struct bpf_reclaim_list *list)
+{
+	walk_batched(list, batch_resume, batch_destroy, true, batch_k);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_batch = {
+	.list = (void *)list_batch,
+};
+
 /* The null extension: list() takes no folio, and the kernel's own loop takes every one. */
 SEC("struct_ops/list")
 void BPF_PROG(list_null, struct bpf_reclaim_list *list)
@@ -321,3 +433,67 @@ int read_stats(void *ctx)
 	st.lists_contended = bpf_reclaim_stat(BPF_RECLAIM_STAT_LISTS_CONTENDED);
 	return 0;
 }
+
+/*
+ * A frame that no folio hosts: it is memory of the program. The queue "prepare" has no place
+ * for it and drops the folio. When list() has returned, the kernel runs plain_destroy(),
+ * which frees the frame, and the kernel's path takes the folio.
+ */
+extern void *bpf_coro_frame_alloc(__u64 size, void *ctx) __ksym;
+extern void bpf_coro_frame_free(void *frame) __ksym;
+
+__u64 plain_took, plain_resumed, plain_destroyed, plain_no_frame;
+
+static __noinline __used void plain_resume(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&plain_resumed, 1);
+	bpf_reclaim_finish((struct folio *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+static __noinline __used void plain_destroy(void *frame)
+{
+	__u64 *f = frame;
+
+	__sync_fetch_and_add(&plain_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)f[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_plain, struct bpf_reclaim_list *list)
+{
+	__u32 reason = list->why;
+	struct folio *folio;
+	__u64 *f;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		folio = bpf_reclaim_next(list);
+		if (!folio)
+			break;
+		if (!counted(folio, reason)) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		f = bpf_coro_frame_alloc(24, NULL);
+		if (!f) {
+			__sync_fetch_and_add(&plain_no_frame, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		f[0] = (__u64)plain_resume;
+		f[1] = (__u64)plain_destroy;
+		f[2] = (__u64)folio;
+		__sync_fetch_and_add(&plain_took, 1);
+		bpf_reclaim_prepare_enqueue(f);
+	}
+	bpf_reclaim_prepare_all(list);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_plain = {
+	.list = (void *)list_plain,
+};
