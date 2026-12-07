@@ -27,6 +27,9 @@
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/io-64-nonatomic-hi-lo.h>
 #include <linux/sed-opal.h>
+#include <linux/bpf.h>
+#include <linux/filter.h>
+#include <linux/xrp.h>
 
 #include "trace.h"
 #include "nvme.h"
@@ -751,11 +754,12 @@ static inline void nvme_sq_copy_cmd(struct nvme_queue *nvmeq,
 static void nvme_commit_rqs(struct blk_mq_hw_ctx *hctx)
 {
 	struct nvme_queue *nvmeq = hctx->driver_data;
+	unsigned long flags;
 
-	spin_lock(&nvmeq->sq_lock);
+	spin_lock_irqsave(&nvmeq->sq_lock, flags);
 	if (nvmeq->sq_tail != nvmeq->last_sq_tail)
 		nvme_write_sq_db(nvmeq, true);
-	spin_unlock(&nvmeq->sq_lock);
+	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
 }
 
 enum nvme_use_sgl {
@@ -1666,6 +1670,7 @@ static blk_status_t nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	struct nvme_dev *dev = nvmeq->dev;
 	struct request *req = bd->rq;
 	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	unsigned long flags;
 	blk_status_t ret;
 
 	/*
@@ -1681,28 +1686,29 @@ static blk_status_t nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 	ret = nvme_prep_rq(req);
 	if (unlikely(ret))
 		return ret;
-	spin_lock(&nvmeq->sq_lock);
+	spin_lock_irqsave(&nvmeq->sq_lock, flags);
 	nvme_sq_copy_cmd(nvmeq, &iod->cmd);
 	nvme_write_sq_db(nvmeq, bd->last);
-	spin_unlock(&nvmeq->sq_lock);
+	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
 	return BLK_STS_OK;
 }
 
 static void nvme_submit_cmds(struct nvme_queue *nvmeq, struct rq_list *rqlist)
 {
+	unsigned long flags;
 	struct request *req;
 
 	if (rq_list_empty(rqlist))
 		return;
 
-	spin_lock(&nvmeq->sq_lock);
+	spin_lock_irqsave(&nvmeq->sq_lock, flags);
 	while ((req = rq_list_pop(rqlist))) {
 		struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
 
 		nvme_sq_copy_cmd(nvmeq, &iod->cmd);
 	}
 	nvme_write_sq_db(nvmeq, true);
-	spin_unlock(&nvmeq->sq_lock);
+	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
 }
 
 static bool nvme_prep_rq_batch(struct nvme_queue *nvmeq, struct request *req)
@@ -1785,6 +1791,50 @@ static inline struct blk_mq_tags *nvme_queue_tagset(struct nvme_queue *nvmeq)
 	return nvmeq->dev->tagset.tags[nvmeq->qid - 1];
 }
 
+/*
+ * The completion of a read that read_xrp() started: runs the bio's XRP program on the block
+ * and, unless it is done, reads the block that it names next with the same command, on the
+ * same queue and into the same buffer, without the block layer. True where the read goes on.
+ */
+static bool nvme_xrp_resubmit(struct nvme_queue *nvmeq, struct request *req, __le16 status)
+{
+	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_ns *ns = req->q->queuedata;
+	struct bio *bio = req->bio;
+	struct xrp_bio *xrp = bio->bi_xrp;
+	struct bpf_xrp_kern ctx = {};
+	unsigned long flags;
+	sector_t sector;
+	u32 ret;
+	u64 addr;
+
+	if (le16_to_cpu(status) >> 1)
+		return false;
+
+	ctx.data = page_address(bio_first_page_all(bio));
+	ctx.scratch = page_address(xrp->scratch_page);
+	rcu_read_lock();
+	ret = bpf_prog_run(xrp->bpf_prog, &ctx);
+	rcu_read_unlock();
+	if (ret || ctx.done)
+		return false;
+
+	addr = ctx.next_addr[0];
+	if (addr & ((1ULL << ns->head->lba_shift) - 1))
+		return false;
+	sector = (addr >> SECTOR_SHIFT) + xrp->partition_start_sector;
+	xrp->count++;
+	bio->bi_iter.bi_sector = sector;
+	req->__sector = sector;
+	iod->cmd.rw.slba = cpu_to_le64(nvme_sect_to_lba(ns->head, sector));
+
+	spin_lock_irqsave(&nvmeq->sq_lock, flags);
+	nvme_sq_copy_cmd(nvmeq, &iod->cmd);
+	nvme_write_sq_db(nvmeq, true);
+	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
+	return true;
+}
+
 static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 				   struct io_comp_batch *iob, u16 idx)
 {
@@ -1818,6 +1868,11 @@ static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 	 * while accessing nvmeq->sq_tail without acquiring ->sq_lock.
 	 */
 	trace_nvme_sq(req, cqe->sq_head, data_race(nvmeq->sq_tail));
+	/* Without CONFIG_BPF_SYSCALL no read has a program, and CONFIG_BPF may be off */
+	if (IS_ENABLED(CONFIG_BPF_SYSCALL) &&
+	    unlikely(req->bio && bio_flagged(req->bio, BIO_XRP)) &&
+	    nvme_xrp_resubmit(nvmeq, req, cqe->status))
+		return;
 	if (!nvme_try_complete_req(req, cqe->status, cqe->result) &&
 	    !blk_mq_add_to_batch(req, iob,
 				 nvme_req(req)->status != NVME_SC_SUCCESS,
@@ -1920,14 +1975,15 @@ static void nvme_pci_submit_async_event(struct nvme_ctrl *ctrl)
 	struct nvme_dev *dev = to_nvme_dev(ctrl);
 	struct nvme_queue *nvmeq = &dev->queues[0];
 	struct nvme_command c = { };
+	unsigned long flags;
 
 	c.common.opcode = nvme_admin_async_event;
 	c.common.command_id = NVME_AQ_BLK_MQ_DEPTH;
 
-	spin_lock(&nvmeq->sq_lock);
+	spin_lock_irqsave(&nvmeq->sq_lock, flags);
 	nvme_sq_copy_cmd(nvmeq, &c);
 	nvme_write_sq_db(nvmeq, true);
-	spin_unlock(&nvmeq->sq_lock);
+	spin_unlock_irqrestore(&nvmeq->sq_lock, flags);
 }
 
 static int nvme_pci_subsystem_reset(struct nvme_ctrl *ctrl)

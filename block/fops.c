@@ -16,6 +16,8 @@
 #include <linux/falloc.h>
 #include <linux/suspend.h>
 #include <linux/fs.h>
+#include <linux/bpf.h>
+#include <linux/xrp.h>
 #include <linux/iomap.h>
 #include <linux/module.h>
 #include <linux/io_uring/cmd.h>
@@ -68,6 +70,31 @@ static inline int blkdev_iov_iter_get_pages(struct bio *bio,
 
 #define DIO_INLINE_BIO_VECS 4
 
+/* Takes what an XRP read needs for as long as its bio is out: the scratch page and the program. */
+static int xrp_bio_get(struct xrp_bio *xrp, const struct xrp_args *args)
+{
+	struct bpf_prog *prog;
+
+	if (get_user_pages_fast((unsigned long)args->scratch_buf, 1, FOLL_WRITE,
+				&xrp->scratch_page) != 1)
+		return -EFAULT;
+	prog = bpf_prog_get_type(args->bpf_fd, BPF_PROG_TYPE_XRP);
+	if (IS_ERR(prog)) {
+		put_page(xrp->scratch_page);
+		return PTR_ERR(prog);
+	}
+	xrp->bpf_prog = prog;
+	xrp->partition_start_sector = 0;
+	xrp->count = 1;
+	return 0;
+}
+
+static void xrp_bio_put(struct xrp_bio *xrp)
+{
+	bpf_prog_put(xrp->bpf_prog);
+	put_page(xrp->scratch_page);
+}
+
 static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 		struct iov_iter *iter, struct block_device *bdev,
 		unsigned int nr_pages)
@@ -75,6 +102,7 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 	struct bio_vec inline_vecs[DIO_INLINE_BIO_VECS], *vecs;
 	loff_t pos = iocb->ki_pos;
 	bool should_dirty = false;
+	struct xrp_bio xrp;
 	struct bio bio;
 	ssize_t ret;
 
@@ -112,7 +140,21 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		bio.bi_opf |= REQ_NOWAIT;
 
+	if (unlikely(iocb->ki_flags & IOCB_XRP)) {
+		ret = xrp_bio_get(&xrp, iocb->private);
+		if (ret) {
+			bio_release_pages(&bio, false);
+			goto out;
+		}
+		bio.bi_xrp = &xrp;
+		bio_set_flag(&bio, BIO_XRP);
+		ret = bio.bi_iter.bi_size;
+	}
+
 	submit_bio_wait(&bio);
+
+	if (unlikely(iocb->ki_flags & IOCB_XRP))
+		xrp_bio_put(&xrp);
 
 	bio_release_pages(&bio, should_dirty);
 	if (unlikely(bio.bi_status))

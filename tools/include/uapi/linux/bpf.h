@@ -1142,6 +1142,7 @@ enum bpf_prog_type {
 	BPF_PROG_TYPE_SK_LOOKUP,
 	BPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */
 	BPF_PROG_TYPE_NETFILTER,
+	BPF_PROG_TYPE_XRP,
 	__MAX_BPF_PROG_TYPE
 };
 
@@ -7960,6 +7961,21 @@ struct bpf_insn_array_value {
 	__u32 xlated_off;
 	__u32 jitted_off;
 	__u32 :32;
+};
+
+/*
+ * The context of a BPF_PROG_TYPE_XRP program, which the NVMe driver runs when a
+ * read that read_xrp() started completes. The program reads the block in @data
+ * and its own state in @scratch, and either sets @done or puts the byte offset
+ * of the next block to read into next_addr[0], which the driver then reads into
+ * @data with the same command.
+ */
+struct bpf_xrp {
+	__s32 done;
+	__u64 next_addr[16];
+	__u64 size[16];
+	char *data;
+	char *scratch;
 };
 
 #endif /* _UAPI__LINUX_BPF_H__ */
