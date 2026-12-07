@@ -50,6 +50,11 @@ enum stack_mode {
 	SMALL_STACK	= 1 << 1,
 };
 
+enum preempt_mode {
+	PREEMPT_RT	= 1 << 0,
+	NO_PREEMPT_RT	= 1 << 1,
+};
+
 struct test_subspec {
 	char *name;
 	char *description;
@@ -76,6 +81,7 @@ struct test_spec {
 	int arch_mask;
 	int load_mask;
 	int stack_mask;
+	int preempt_mask;
 	int linear_sz;
 	const char *skip_reason;
 	bool prepare_priv;
@@ -432,6 +438,7 @@ static int parse_test_spec(struct test_loader *tester,
 	u32 arch_mask = 0;
 	u32 load_mask = 0;
 	u32 stack_mask = 0;
+	u32 preempt_mask = 0;
 	struct btf *btf;
 	enum arch arch;
 
@@ -647,6 +654,16 @@ static int parse_test_spec(struct test_loader *tester,
 				err = -EINVAL;
 				goto cleanup;
 			}
+		} else if ((val = str_has_pfx(s, "preempt_mode="))) {
+			if (strcmp(val, "rt") == 0) {
+				preempt_mask = PREEMPT_RT;
+			} else if (strcmp(val, "no_rt") == 0) {
+				preempt_mask = NO_PREEMPT_RT;
+			} else {
+				PRINT_FAIL("bad preempt spec: '%s'", val);
+				err = -EINVAL;
+				goto cleanup;
+			}
 		} else if ((msg = str_has_pfx(s, "test_expect_stderr="))) {
 			err = push_disasm_msg(msg, &stderr_on_next_line,
 					      &spec->priv.stderr);
@@ -687,6 +704,7 @@ static int parse_test_spec(struct test_loader *tester,
 	spec->arch_mask = arch_mask ?: -1;
 	spec->load_mask = load_mask ?: (JITED | NO_JITED);
 	spec->stack_mask = stack_mask ?: (LARGE_STACK | SMALL_STACK);
+	spec->preempt_mask = preempt_mask ?: (PREEMPT_RT | NO_PREEMPT_RT);
 
 	if (spec->mode_mask == 0)
 		spec->mode_mask = PRIV;
@@ -1346,6 +1364,32 @@ static int fixup_btf_from_path(struct bpf_object *obj, const char *path)
 	return err;
 }
 
+static int nr_struct_ops_maps(const struct bpf_object *obj)
+{
+	const struct bpf_map *map;
+	int nr = 0;
+
+	bpf_object__for_each_map(map, obj)
+		nr += bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS;
+	return nr;
+}
+
+/*
+ * Is @prog a member of the struct_ops map @map? libbpf has the programs of the members in
+ * the initial value of the map, in place of the function pointers.
+ */
+static bool struct_ops_map_uses(const struct bpf_map *map, const struct bpf_program *prog)
+{
+	const struct bpf_program **members;
+	size_t size, i;
+
+	members = bpf_map__initial_value(map, &size);
+	for (i = 0; members && i < size / sizeof(*members); i++)
+		if (members[i] == prog)
+			return true;
+	return false;
+}
+
 /* this function is forced noinline and has short generic name to look better
  * in test_progs output (in case of a failure)
  */
@@ -1361,6 +1405,7 @@ void run_subtest(struct test_loader *tester,
 	struct test_subspec *subspec = unpriv ? &spec->unpriv : &spec->priv;
 	int current_runtime = is_jit_enabled() ? JITED : NO_JITED;
 	int current_stack = is_large_stack_supported() ? LARGE_STACK : SMALL_STACK;
+	int current_preempt = is_preempt_rt() ? PREEMPT_RT : NO_PREEMPT_RT;
 	struct bpf_program *tprog = NULL, *tprog_iter;
 	struct bpf_link *link, *links[32] = {};
 	struct test_spec *spec_iter;
@@ -1391,6 +1436,11 @@ void run_subtest(struct test_loader *tester,
 	}
 
 	if ((current_stack & spec->stack_mask) == 0) {
+		test__skip();
+		return;
+	}
+
+	if ((current_preempt & spec->preempt_mask) == 0) {
 		test__skip();
 		return;
 	}
@@ -1454,6 +1504,17 @@ void run_subtest(struct test_loader *tester,
 	 */
 	bpf_object__for_each_map(map, tobj)
 		bpf_map__set_autocreate(map, !unpriv || is_unpriv_capable_map(map));
+
+	/*
+	 * libbpf loads every program that a struct_ops map of the object uses. In an object
+	 * with several struct_ops maps, each test program has a map of its own, so that the
+	 * programs load one at a time: create only the maps that use the program under test.
+	 */
+	if (nr_struct_ops_maps(tobj) > 1)
+		bpf_object__for_each_map(map, tobj)
+			if (bpf_map__type(map) == BPF_MAP_TYPE_STRUCT_OPS &&
+			    !struct_ops_map_uses(map, tprog))
+				bpf_map__set_autocreate(map, false);
 
 	if (unpriv && spec->prepare_priv) {
 		/*
