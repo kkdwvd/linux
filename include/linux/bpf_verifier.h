@@ -207,6 +207,13 @@ struct bpf_reg_state {
 			/* if not 0: one of env->func_sets[func_set - 1], subprogno is 0 */
 			u32 func_set;
 		};
+
+		/*
+		 * For PTR_TO_CORO_FUNC: the function was loaded from the second slot of the
+		 * frame. It is the destroy function, which never sleeps, see
+		 * check_coro_callx().
+		 */
+		bool coro_destroy;
 	};
 	/*
 	 * Tracks the parent object this register was derived from.
@@ -363,6 +370,18 @@ struct bpf_stack_state {
 	u8 slot_type[BPF_REG_SIZE];
 };
 
+/* The role of a reference in a computation graph, see struct bpf_reference_state. */
+enum bpf_compute_ref {
+	/* The reference does not belong to a computation graph. */
+	BPF_COMPUTE_REF_NONE,
+	/* An invocation of the path. It is at a node of the graph. */
+	BPF_COMPUTE_REF_INVOCATION,
+	/* A continuation that a BPF_COMPUTE_DEQ kfunc took out of a queue of the path. */
+	BPF_COMPUTE_REF_HANDLE,
+};
+
+struct bpf_compute_entry;
+
 struct bpf_reference_state {
 	/* Each reference object has a type. Ensure REF_TYPE_PTR is zero to
 	 * default to pointer reference on zero initialization of a state.
@@ -416,6 +435,17 @@ struct bpf_reference_state {
 		 */
 		void *ptr;
 	};
+	/*
+	 * For REF_TYPE_PTR: the role of the reference in the computation graph of a path. See
+	 * "Computation graphs" in verifier.c. same_refs() compares and hashes these bytes as one
+	 * value, so the struct must not have holes.
+	 */
+	struct {
+		u8 kind;	/* an enum bpf_compute_ref */
+		u8 path;	/* the path, see bpf_compute_path() */
+		u8 node;	/* for an invocation: the node that it is at */
+		u8 queue;	/* for a continuation: the queue that it was taken out of */
+	} compute;
 	/*
 	 * Slot-tracked memory owned by the reference, if any. The slots follow
 	 * the bpf_stack_state conventions of the stack. They are freed with
@@ -516,6 +546,7 @@ enum bpf_pad_class {
 	/* Sections. A state only counts them. */
 	BPF_PAD_RCU,		/* bpf_rcu_read_lock() */
 	BPF_PAD_PREEMPT,	/* bpf_preempt_disable() */
+	BPF_PAD_BH,		/* bpf_local_bh_disable() */
 	BPF_PAD_NR_SECTIONS,
 	/* Each of the others is an entry of refs[], and its release takes a pointer */
 	BPF_PAD_IRQ = BPF_PAD_NR_SECTIONS, /* bpf_local_irq_save() */
@@ -546,6 +577,8 @@ enum bpf_pad_conflict {
 	BPF_CONFLICT_CALLER_SAVED,
 	BPF_CONFLICT_NO_VALUE,
 	BPF_CONFLICT_NO_ROOM,
+	/* PREEMPT_RT: it would turn bottom halves with preemption off */
+	BPF_CONFLICT_BH_PREEMPT,
 };
 
 /* How a subprog was found to be one that cannot be cancelled, see 'stuck' of bpf_subprog_info */
@@ -673,6 +706,8 @@ struct bpf_pad_plan {
 	 * has left that many sections of its callers, and the pad enters them again.
 	 */
 	s8 sections[BPF_PAD_NR_SECTIONS];
+	/* coro_prog_type of a state at the site: who may call what the pad calls for them */
+	u8 prog_type;
 	u8 sections_differ;		/* bit per class: the states differ in the number */
 	/*
 	 * A release of the pad may sleep while the frame is in that many sections of its callers.
@@ -710,10 +745,14 @@ struct bpf_pad_plan {
 enum bpf_pad_group {
 	BPF_PAD_GROUP_RCU,	/* BPF_PAD_RCU */
 	BPF_PAD_GROUP_PREEMPT,	/* BPF_PAD_PREEMPT */
+	BPF_PAD_GROUP_BH,	/* BPF_PAD_BH */
 	BPF_PAD_GROUP_LOCKS,	/* locks and irq flags, which are released in order */
 	BPF_PAD_GROUP_REFS,	/* REF_TYPE_PTR: pointers, iterators, dynptrs */
 	BPF_PAD_NR_GROUPS,
 };
+
+/* a bit per group, see 'no_slots' and 'slots' of struct bpf_subprog_info */
+static_assert(BPF_PAD_NR_GROUPS <= BITS_PER_BYTE);
 
 /* What the lower half of R0 is on a return of a subprog, see bpf_pad_note_return() */
 enum {
@@ -860,10 +899,12 @@ struct bpf_func_state {
 	 */
 	u32 entry_refs;
 	u32 entry_rcu_locks;
-	u32 entry_preempt_locks;
+	u16 entry_preempt_locks;
+	u16 entry_bh_locks;
 	/* the sections of the state when the frame was called. A landing pad restores them. */
 	u32 call_rcu_locks;
-	u32 call_preempt_locks;
+	u16 call_preempt_locks;
+	u16 call_bh_locks;
 	struct bpf_retval_range callback_ret_range;
 	bool in_callback_fn;
 	bool in_async_callback_fn;
@@ -893,6 +934,13 @@ struct bpf_func_state {
 	 * continuations of two suspend points have two join_keys.
 	 */
 	u32 coro_suspend_site;
+	/*
+	 * In the first frame: the context that the code of the state starts in, as a set of
+	 * BPF_COMPUTE_CTX_*. See "Computation graphs" in verifier.c. The entry of a path sets it
+	 * for a struct_ops member, and the queue sets it for a continuation. A function that is
+	 * verified on its own gets it from the state that calls it.
+	 */
+	u32 compute_ctx;
 	/*
 	 * Of the first frame: the type of program that the code of the state is verified as when
 	 * that is not the program's own, see state_prog_type(). The continuation of a coroutine
@@ -926,6 +974,14 @@ struct bpf_func_state {
 	 * released for its caller, 0 if none. Not compared either, see bpf_pad_states_meet().
 	 */
 	u8 took_arg: 3;
+	/*
+	 * The body of a BPF kthread: an async callback whose kernel caller,
+	 * bpf_kthread_fn(), keeps nothing across it that the sleep in
+	 * bpf_task_park() could invalidate, so the park is allowed in it.
+	 * Like loop_stack_cnt, a part of the join_key that is outside of it,
+	 * see bpf_same_join_key(): the join_key has no holes and no room left.
+	 */
+	bool in_kthread_fn;
 	/*
 	 * Unique diagnostic identity for this function invocation. Frame depth is
 	 * reused after returns, while this ID is preserved across state clones.
@@ -980,6 +1036,24 @@ struct bpf_func_state {
  * of this one.
  */
 #define BPF_MAX_SECTION_DEPTH 16
+
+/*
+ * The most regions of bpf_local_bh_disable() that one unit of verification has open at a
+ * time. A unit is what is verified from a state in no region: a main program, a global
+ * function, a continuation, or a callback that the kernel calls.
+ *
+ * local_bh_disable() adds SOFTIRQ_DISABLE_OFFSET to the softirq count, two units of a field
+ * of eight bits. The 128th region that is open at a time makes the field 0, and softirqs run
+ * inside the regions. The regions of the units of one chain of calls add up there, and a
+ * chain of global functions has no bound: its frames may take no stack, and a function may
+ * call itself. So a global function that may disable bottom halves is not called inside a
+ * region, see check_func_call(). What opens a region inside the region of another unit is
+ * then only a continuation that the unit calls, and a continuation calls no continuation.
+ * So two units of a chain have regions open at a time, which is 8 regions each time the
+ * kernel calls a program. The field has room for 127, and the kernel calls a program inside
+ * a program only where a kfunc runs the frames of another path.
+ */
+#define BPF_MAX_BH_REGIONS 4
 
 /* Maximum number of bpf_reg_state objects that can exist at once */
 #define MAX_STACK_ARG_SLOTS (MAX_BPF_STATIC_FUNC_ARGS - MAX_BPF_FUNC_REG_ARGS)
@@ -1059,7 +1133,9 @@ struct bpf_verifier_state {
 	void *active_lock_ptr;
 	u32 acquired_refs;
 	u32 active_locks;
-	u32 active_preempt_locks;
+	/* the two share a word: the join_key has no room for one more */
+	u16 active_preempt_locks;
+	u16 active_bh_locks;
 	u32 active_rcu_locks;
 	u32 active_irq_id;
 	u32 active_lock_id;
@@ -1080,6 +1156,14 @@ struct bpf_verifier_state {
 	);
 	/* Not zero in a function that is verified on its own, see bpf_flow_call() */
 	u32 instance_id;
+	/*
+	 * A function that is verified on its own parked the task. Its callers,
+	 * what the sleep takes from them and whether one of them is a callback,
+	 * are not in the state, see bpf_flow_return(). Like instance_id, a part
+	 * of the join_key that is outside of it, see bpf_same_join_key(): the
+	 * join_key has no holes and no room left.
+	 */
+	bool parked;
 
 	/* The insn that the state comes from, -1 if no instructions have been executed yet. */
 	u32 last_insn_idx;
@@ -1738,6 +1822,8 @@ struct bpf_subprog_info {
 	bool coro_parked: 1;
 	/* it has callx of a function of a parked coroutine frame, see check_coro_callx() */
 	bool calls_parked: 1;
+	/* it takes a continuation out of an ordered queue, see check_compute_ordered() */
+	bool takes_ordered: 1;
 	bool is_exception_cb: 1;
 	/* bpf_loop() or bpf_for_each_map_elem() call it in a loop */
 	bool is_loop_cb: 1;
@@ -1757,6 +1843,15 @@ struct bpf_subprog_info {
 	bool fastcall_spills_gone: 1;
 	bool changes_pkt_data: 1;
 	bool might_sleep: 1;
+	/* some call reachable from this subprog may be bpf_task_park() */
+	bool might_park: 1;
+	/*
+	 * some call reachable from this subprog may be bpf_local_bh_disable() or its pair, or
+	 * the call of a parked coroutine frame, whose continuation may call them
+	 */
+	bool might_disable_bh: 1;
+	/* it calls a kfunc that may return on another CPU, see is_migrating_kfunc() */
+	bool migrates: 1;
 	bool uses_arena_sp: 1;
 	/* a callback that takes a stack in arena, like the main program does */
 	bool arena_stack_entry: 1;
@@ -1845,9 +1940,9 @@ struct bpf_subprog_info {
 	/* where it is cancelled or unwinds, callees included: bits by enum bpf_site_kind */
 	u16 left_at;
 	/* in this pass it cannot have hidden slots for these groups, bits by enum bpf_pad_group */
-	u8 no_slots: 4;
+	u8 no_slots;
 	/* the groups that it has hidden slots for. Each bpf_pads_settle() decides again. */
-	u8 slots: 4;
+	u8 slots;
 	/*
 	 * Bits by argument register, R1 first, see bpf_pad_handed_ref().
 	 * releases_args: it, or a function below it, released a reference that its caller held and
@@ -2076,6 +2171,12 @@ struct bpf_verifier_env {
 	struct bpf_prog *prog;		/* eBPF program being verified */
 	const struct bpf_verifier_ops *ops;
 	struct module *attach_btf_mod;	/* The owner module of prog->aux->attach_btf */
+	/*
+	 * The computation graph path that lists the struct_ops member of the program, and its
+	 * entry. 0 and NULL if no path lists it. See compute_enter() in verifier.c.
+	 */
+	const struct bpf_compute_entry *compute_entry;
+	u8 compute_entry_path;
 	struct bpf_verifier_stack_elem *head; /* stack of verifier states to be processed */
 	bool strict_alignment;		/* perform strict pointer alignment checks */
 	bool test_reg_invariants;	/* fail verification on register invariants violations */
@@ -2171,6 +2272,10 @@ struct bpf_verifier_env {
 	bool bypass_spec_v4;
 	/* a global function is verified for BPF_FUNC_CTX_NO_RCU_LOCK */
 	bool no_rcu_read_lock;
+	/* a global function is verified for BPF_FUNC_CTX_NO_SLEEP */
+	bool no_sleep;
+	/* what makes the program one of a computation graph, see mark_compute_prog() */
+	const char *compute_prog_why;
 	bool has_throw;			/* the program has a call of bpf_throw() */
 	/* not 0 while a landing pad looks for a release with no state, see bpf_state_prog() */
 	u8 pad_prog_type;
@@ -2198,6 +2303,8 @@ struct bpf_verifier_env {
 	u32 func_set_cnt;
 	struct bpf_index func_set_index;
 	bool has_callx;
+	/* The program can get a coroutine frame that callx calls, see check_coro_callx(). */
+	bool may_call_parked;
 	/* What callx and helpers call, a list for each caller, see record_callx_edge() */
 	struct bpf_callx_edge {
 		u32 callee;
@@ -3268,6 +3375,9 @@ static inline bool bpf_is_kfunc_sleepable(struct bpf_call_arg_meta *meta)
 	return meta->kfunc_flags & KF_SLEEPABLE;
 }
 bool bpf_is_kfunc_pkt_changing(struct bpf_call_arg_meta *meta);
+bool bpf_is_task_park_kfunc(struct bpf_call_arg_meta *meta);
+bool bpf_is_coro_frame_kfunc(struct bpf_call_arg_meta *meta);
+bool bpf_is_local_bh_kfunc(struct bpf_call_arg_meta *meta);
 bool bpf_grow_array(struct bpf_verifier_env *env, void *array, u32 *cap, u32 cnt, size_t size);
 struct bpf_iarray *bpf_iarray_realloc(struct bpf_iarray *old, size_t n_elem);
 int bpf_copy_insn_array_uniq(struct bpf_map *map, u32 start, u32 end, u32 *off);
@@ -3374,6 +3484,10 @@ struct bpf_kfunc_desc {
 	u32 func_id;
 	u16 offset;
 	unsigned long addr;
+	/* The types of program that see the kfunc as @func_model and @proto say, one bit each. */
+	u64 prog_types;
+	/* A call was verified with them, see bpf_kfunc_desc_as_state(). */
+	bool called;
 };
 
 struct bpf_kfunc_desc_tab {
@@ -3392,6 +3506,9 @@ static inline void bpf_free_kfunc_tab(struct bpf_kfunc_desc_tab *tab)
 bool bpf_allow_tail_call_in_subprogs(struct bpf_verifier_env *env);
 bool bpf_verifier_inlines_helper_call(struct bpf_verifier_env *env, s32 imm);
 int bpf_add_kfunc_call(struct bpf_verifier_env *env, u32 func_id, u16 offset);
+int bpf_kfunc_desc_as_state(struct bpf_verifier_env *env, u32 func_id, u16 offset);
+int bpf_kfunc_btf_offset(struct bpf_verifier_env *env, const struct btf *btf);
+bool bpf_state_no_sleep(const struct bpf_verifier_env *env, const struct bpf_verifier_state *st);
 int bpf_fixup_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			 struct bpf_insn *insn_buf, int insn_idx, int *cnt);
 

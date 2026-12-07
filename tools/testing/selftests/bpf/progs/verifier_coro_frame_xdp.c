@@ -245,7 +245,7 @@ int frame_in_callback(struct xdp_md *ctx)
 
 SEC("xdp")
 __description("coro_frame in a packet: a loop cannot have one in each trip")
-__failure __msg("acquires more than it releases")
+__failure __msg("R2 has a coro_frame in its memory already: a host lends its memory once")
 int frame_in_loop(struct xdp_md *ctx)
 {
 	__u64 *f;
@@ -278,6 +278,37 @@ __success
 int frame_in_global(struct xdp_md *ctx)
 {
 	return frame_of_global(ctx) ? XDP_PASS : XDP_DROP;
+}
+
+SEC("xdp")
+__description("coro_frame in a packet: the packet lends its memory once")
+__failure __msg("R2 has a coro_frame in its memory already: a host lends its memory once")
+int frame_twice(struct xdp_md *ctx)
+{
+	__u64 *f = bpf_coro_frame_alloc_xdp(64, ctx), *g;
+
+	if (!f)
+		return XDP_DROP;
+	f[0] = 1;
+	g = bpf_coro_frame_alloc_xdp(64, ctx);
+	if (g)
+		g[0] = 2;
+	return XDP_PASS;
+}
+
+SEC("xdp")
+__description("coro_frame in a packet: a program asks again where the packet lent nothing")
+__success
+int frame_again_after_none(struct xdp_md *ctx)
+{
+	__u64 *f = bpf_coro_frame_alloc_xdp(64, ctx);
+
+	if (!f)
+		f = bpf_coro_frame_alloc_xdp(32, ctx);
+	if (!f)
+		return XDP_DROP;
+	f[0] = 1;
+	return XDP_PASS;
 }
 
 /*

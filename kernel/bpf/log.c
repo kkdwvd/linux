@@ -7,6 +7,7 @@
 #include <linux/kernel.h>
 #include <linux/types.h>
 #include <linux/bpf.h>
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_verifier.h>
 #include <linux/math64.h>
 #include <linux/string.h>
@@ -701,11 +702,39 @@ static void print_reg_state(struct bpf_verifier_env *env,
 	verbose(env, ")");
 }
 
+/*
+ * Print the role of @ref in its computation graph behind the id: the node of an invocation
+ * ("4@ready") or the queue of a continuation ("7<served>"). Returns false for a reference
+ * that has no such role.
+ */
+static bool print_compute_ref(struct bpf_verifier_env *env, const struct bpf_reference_state *ref)
+{
+	const struct bpf_computation_graph *g;
+
+	if (ref->type != REF_TYPE_PTR || !ref->compute.kind)
+		return false;
+	g = bpf_compute_path(ref->compute.path);
+	if (!g)
+		return false;
+	switch (ref->compute.kind) {
+	case BPF_COMPUTE_REF_INVOCATION:
+		verbose(env, "@%s", bpf_compute_node_name(ref->compute.path, ref->compute.node));
+		break;
+	case BPF_COMPUTE_REF_HANDLE:
+		verbose(env, "<%s>", g->queues[ref->compute.queue].name);
+		break;
+	default:
+		return false;
+	}
+	return true;
+}
+
 void print_verifier_state(struct bpf_verifier_env *env, const struct bpf_verifier_state *vstate,
 			  u32 frameno, bool print_all)
 {
 	const struct bpf_func_state *state = vstate->frame[frameno];
 	const struct bpf_reg_state *reg;
+	char ctx[64];
 	int i, first;
 
 	if (state->frameno)
@@ -819,10 +848,20 @@ void print_verifier_state(struct bpf_verifier_env *env, const struct bpf_verifie
 		}
 	}
 	if (vstate->acquired_refs && vstate->refs[0].id) {
+		bool compute = false;
+
 		verbose(env, " refs=%d", vstate->refs[0].id);
-		for (i = 1; i < vstate->acquired_refs; i++)
-			if (vstate->refs[i].id)
-				verbose(env, ",%d", vstate->refs[i].id);
+		compute |= print_compute_ref(env, &vstate->refs[0]);
+		for (i = 1; i < vstate->acquired_refs; i++) {
+			if (!vstate->refs[i].id)
+				continue;
+			verbose(env, ",%d", vstate->refs[i].id);
+			compute |= print_compute_ref(env, &vstate->refs[i]);
+		}
+		/* The context that the code started in, if the state has to do with a graph. */
+		if (compute && vstate->frame[0]->compute_ctx)
+			verbose(env, " ctx=%s",
+				bpf_compute_ctx_str(vstate->frame[0]->compute_ctx, ctx, sizeof(ctx)));
 	}
 	if (state->in_callback_fn)
 		verbose(env, " cb");
