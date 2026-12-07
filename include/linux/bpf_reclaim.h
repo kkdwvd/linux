@@ -16,6 +16,7 @@
 
 struct folio;
 struct mem_cgroup;
+struct bpf_reclaim_piece;
 struct bpf_reclaim_scan;
 struct reclaim_ext_call;
 struct reclaim_list;
@@ -94,17 +95,29 @@ struct bpf_reclaim_list {
  *	policy. It runs in the task that charged, on its way back to user space. The member
  *	may be sleepable, and must be to run the scan. Optional: without it every such
  *	request is handed back.
+ * @piece: bpf_reclaim_write_cut() has cut a large folio, and this is one piece of it: a
+ *	range of its pages to store in zswap. The piece is at the node "cut" of the path
+ *	"reclaim_piece". The code gives it to an executor with bpf_reclaim_piece_enqueue(),
+ *	or leaves it to the scanning task with bpf_reclaim_piece_leave(). It runs in the
+ *	scanning task, inside the kfunc, once for each piece. Optional: without it
+ *	bpf_reclaim_write_cut() writes every folio whole.
  * @batch: the size of the staged batch of the kernel's own loop, up to
  *	BPF_RECLAIM_LIST_MAX: the number of folios that it unmaps before it flushes the TLB
  *	once for them. 0 is the kernel's default, which is one folio. This is the batch of
  *	the folios that the code leaves to the kernel, and of every list while list() takes
  *	none. The folios that the code prepares have the batch that the code gives them, see
  *	bpf_reclaim_prepare_all().
+ * @cuts: the folios that scanning tasks have in a cut at a time, up to
+ *	BPF_RECLAIM_CUTS_MAX. The attach allocates a record for each, for an extension that
+ *	has piece(). 0 is the kernel's default, 16 and one for each CPU. A task that finds
+ *	no record free writes its folio whole.
  */
 struct bpf_reclaim_ops {
 	void (*list)(struct bpf_reclaim_list *list);
 	void (*scan)(struct bpf_reclaim_scan *scan);
+	void (*piece)(struct bpf_reclaim_piece *piece);
 	u32 batch;
+	u32 cuts;
 };
 
 /* The largest coroutine frame that a folio hosts, see bpf_coro_frame_alloc_folio(). */
@@ -115,6 +128,13 @@ struct bpf_reclaim_ops {
 #define BPF_RECLAIM_PREPARE_MAX		1024
 /* The keys of the queue "exec", see bpf_reclaim_enqueue(): 0 to BPF_RECLAIM_KEYS - 1. */
 #define BPF_RECLAIM_KEYS		64
+/* The fewest pages of a piece, and the most pieces of a folio, see bpf_reclaim_write_cut(). */
+#define BPF_RECLAIM_PIECE_MIN		16
+#define BPF_RECLAIM_PIECES_MAX		32
+/* The most records of cuts that an extension asks for, see bpf_reclaim_ops.cuts. */
+#define BPF_RECLAIM_CUTS_MAX		1024
+/* The largest coroutine frame that a piece hosts, see bpf_coro_frame_alloc_piece(). */
+#define BPF_RECLAIM_PIECE_FRAME_ROOM	56
 
 /* What bpf_reclaim_stat() counts, since the extension was attached. */
 enum bpf_reclaim_stat {
@@ -153,8 +173,8 @@ enum bpf_reclaim_stat {
 	/*
 	 * Folios that gave way to a task where their write would start: a task came to wait
 	 * for the lock of the folio while it was locked at "prepared". The kernel activates and
-	 * unlocks such a folio there, in bpf_reclaim_write(), which returns
-	 * BPF_RECLAIM_NOT_WRITTEN, and where it has the write of a folio that the code
+	 * unlocks such a folio there, in bpf_reclaim_write() and bpf_reclaim_write_cut(), which
+	 * return BPF_RECLAIM_NOT_WRITTEN, and where it has the write of a folio that the code
 	 * prepared. A folio that gave way in a kfunc has no end counted. One that gave way in the
 	 * kernel's write was counted as STAGED when its code ended it. This is what a batch
 	 * loses: the folios that were touched while they waited prepared.
@@ -170,9 +190,9 @@ enum bpf_reclaim_stat {
 	 */
 	BPF_RECLAIM_STAT_YIELDED,
 	/*
-	 * Folios that bpf_reclaim_write() gave to pageout(). The outcome that the kfunc returns
-	 * says what the write made of the folio. A folio that yielded, that is poisoned, or
-	 * that an executor has outside a round is not given.
+	 * Folios that bpf_reclaim_write() and bpf_reclaim_write_cut() gave to pageout(). The
+	 * outcome that the kfunc returns says what the write made of the folio. A folio that
+	 * yielded, that is poisoned, or that an executor has outside a round is not given.
 	 */
 	BPF_RECLAIM_STAT_WRITTEN,
 	/*
@@ -247,6 +267,36 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_NR,
 };
 
+/*
+ * What bpf_reclaim_piece_stat() counts, since the extension was attached: what happens to
+ * a folio of bpf_reclaim_write_cut() and to its pieces where no program is. These are apart
+ * from the counters above, so that no request carries them.
+ *
+ * The code counts the rest in a map of its own, where it makes the call or is entered. A
+ * folio that was cut enters piece() once for each piece. A piece is given to an executor
+ * where bpf_reclaim_piece_enqueue() returns true, an executor takes it out with
+ * bpf_reclaim_piece_dequeue(), and stores it or gives it back with a kfunc. A call of
+ * bpf_reclaim_write_cut() that entered piece() for no piece and is not counted here wrote
+ * the folio as bpf_reclaim_write() writes it.
+ */
+enum bpf_reclaim_piece_stat {
+	/*
+	 * Calls whose write ended before any piece: the folio needed no store, or zswap did
+	 * not take it and it went to the swap device whole.
+	 */
+	BPF_RECLAIM_PIECE_STAT_WHOLE,
+	/* Pieces that the scanning task took back at the join: no executor had taken them out. */
+	BPF_RECLAIM_PIECE_STAT_TAKEN_BACK,
+	/*
+	 * Pieces that the keeper gave back to the scanning task before the join: the BPF
+	 * kthread that served their key ended while they waited.
+	 */
+	BPF_RECLAIM_PIECE_STAT_EXPIRED,
+	/* Pieces whose store failed. zswap has no page of their folios. */
+	BPF_RECLAIM_PIECE_STAT_FAILED,
+	BPF_RECLAIM_PIECE_STAT_NR,
+};
+
 /* The most folios that a request asks for in one list off the LRU, see @list below. */
 #define BPF_RECLAIM_LIST_MAX		1024
 
@@ -277,6 +327,25 @@ struct bpf_reclaim_scan {
 	int swappiness;
 	u32 list;
 	u64 stat[BPF_RECLAIM_STAT_NR];
+};
+
+/**
+ * struct bpf_reclaim_piece - a piece of a large folio that bpf_reclaim_write_cut() cut
+ * @folio: the folio
+ * @first: the first page of the piece in the folio
+ * @nr: the number of pages
+ * @index: the number of the piece in its folio, from 0
+ * @of: the number of pieces of the folio
+ *
+ * The piece is the invocation of the path "reclaim_piece", see mm/bpf_reclaim_graph.h.
+ * A program reads the fields. The kernel writes them.
+ */
+struct bpf_reclaim_piece {
+	struct folio *folio;
+	u32 first;
+	u32 nr;
+	u32 index;
+	u32 of;
 };
 
 /**
