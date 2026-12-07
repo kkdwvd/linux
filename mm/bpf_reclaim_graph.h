@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * The computation graph of the path of a folio through reclaim.
+ * The computation graphs of reclaim: the path of a folio and the path of a request to scan.
  *
  * The path "reclaim_folio" is the way of one folio from the list of its scan to its end. A
  * scan takes a list of folios off an LRU, and shrink_folio_list() works on the list in three
@@ -139,8 +139,8 @@
  * for a folio: it does not wait while the extension holds folios locked. A call has
  * RECLAIM_EXEC_CAP folios with a frame at most, see bpf_coro_frame_alloc_folio(), and only
  * a frame that a folio hosts waits here. So the queue never has more than its capacity, and
- * no frame finds it full. The kernel enforces that number: a list of the LRU is
- * shorter, and a list of reclaim_pages() can be longer. What the queue drops is
+ * no frame finds it full. The kernel enforces that number: a list of the LRU or of a
+ * request is shorter, and a list of reclaim_pages() can be longer. What the queue drops is
  * a frame that no folio hosts, and one that the join has resumed once. A folio whose frame
  * waits here is not locked, so the kernel's loop does not join early for such folios alone.
  *
@@ -162,8 +162,23 @@
  * [4] https://lore.kernel.org/linux-mm/20261031-batch-tlb-flush-v6-0-190539839eec@tencent.com/
  * [5] https://lore.kernel.org/linux-mm/CALf+9Yc3WjbG89uRWiDC_qYshJ5z_9WCrbEJe42Vbv+gJjs26g@mail.gmail.com/
  *
+ * The path "reclaim_scan" is a request to reclaim from a memcg. Its scan takes lists of
+ * folios off the LRU, and each list is one shrink_folio_list() call, which enters list().
+ *
+ * requested
+ *	A program has made the request with bpf_reclaim_request(), which says how many
+ *	pages to reclaim and how many folios a list has. The request holds the pages that
+ *	it asks for: nothing else reclaims them while it waits.
+ *	- bpf_reclaim_scan_run() runs the kernel's scan in the calling task, and moves the
+ *	  request to "scanned". It sleeps. It declines in a task that is reclaiming.
+ *	- bpf_reclaim_scan_done() ends the request.
+ *
+ * scanned
+ *	The scan has run. The request says what it reclaimed and counted.
+ *	- bpf_reclaim_scan_done() ends the request.
+ *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
- * host as well, to check the graph, see scripts/Makefile.computation_graph.
+ * host as well, to check the graphs, see scripts/Makefile.computation_graph.
  */
 #ifndef _MM_BPF_RECLAIM_GRAPH_H
 #define _MM_BPF_RECLAIM_GRAPH_H
@@ -207,10 +222,10 @@ enum {
  * that is full declines while the reserve may have those few slots left.
  *
  * It is also the most folios of one scan that have a frame at a time, which bounds the
- * queue "finish": bpf_coro_frame_alloc_folio() gives a scan no more. A list of the LRU is
- * shorter and never comes to the number. A list of reclaim_pages() has every folio that
- * its caller isolated on one node, which for damon_pa_pageout() is a whole region, and
- * such a scan can come to it.
+ * queue "finish": bpf_coro_frame_alloc_folio() gives a scan no more. A list of the LRU or
+ * of a request has BPF_RECLAIM_LIST_MAX folios at most and never comes to the number. A
+ * list of reclaim_pages() has every folio that its caller isolated on one node, which for
+ * damon_pa_pageout() is a whole region, and such a scan can come to it.
  *
  * The number does not bound how long a folio waits. The lease does: after 10 s the keeper
  * gives the folio back, and the key declines until an executor serves it again. An
@@ -247,8 +262,9 @@ static const struct bpf_compute_resource reclaim_folio_res[] = {
 static const struct bpf_compute_queue reclaim_folio_queues[] = {
 	/*
 	 * The folios of a list that wait for stages (a) and (b): bpf_reclaim_prepare_all()
-	 * is one flush for all that wait. 1024 is BPF_RECLAIM_PREPARE_MAX. A frame that finds
-	 * the queue full, or that no folio hosts, is dropped.
+	 * is one flush for all that wait. 1024 is BPF_RECLAIM_PREPARE_MAX, which is also the
+	 * longest list that a request asks for. A frame that finds the queue full, or that
+	 * no folio hosts, is dropped.
 	 */
 	[F_Q_PREPARE] = BPF_COMPUTE_KERNEL_QUEUE("prepare", RECLAIM_SCANNER,
 			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1024,
@@ -319,7 +335,7 @@ static const struct bpf_compute_entry reclaim_folio_entries[] = {
 };
 
 /*
- * The kfuncs of the extension that take no folio: the batch of stages (a)
+ * The kfuncs of the extension that take no folio and no request: the batch of stages (a)
  * and (b) for the folios that wait in "prepare", the round of an executor, and the counters.
  * A program that calls one is a program of the path.
  */
@@ -347,6 +363,52 @@ static struct bpf_computation_graph reclaim_folio_graph = {
 	BPF_COMPUTE_KFUNCS(reclaim_folio_kfuncs),
 };
 
-#define BPF_COMPUTATION_GRAPHS &reclaim_folio_graph
+/* nodes of "reclaim_scan" */
+enum {
+	S_REQUESTED,
+	S_SCANNED,
+};
+
+/* resources of "reclaim_scan" */
+enum {
+	S_R_PAGES,
+};
+
+static const char *const reclaim_scan_nodes[] = {
+	[S_REQUESTED] = "requested",
+	[S_SCANNED] = "scanned",
+};
+
+static const struct bpf_compute_resource reclaim_scan_res[] = {
+	/*
+	 * The pages that the request asks for. Nothing else reclaims them while the request
+	 * waits. The 100 ms are a start value and are not measured.
+	 */
+	[S_R_PAGES] = BPF_COMPUTE_RESOURCE("pages", 100 * RECLAIM_MS),
+};
+
+static const struct bpf_compute_edge reclaim_scan_edges[] = {
+	BPF_COMPUTE_OPEN("bpf_reclaim_request", S_REQUESTED, .acq = BIT(S_R_PAGES),
+			 .ctx = BPF_COMPUTE_CTX_TASK),
+	/* The kernel's scan, from the LRU to the last list put back. It sleeps. */
+	BPF_COMPUTE_OP("bpf_reclaim_scan_run", S_REQUESTED, S_SCANNED, .rel = BIT(S_R_PAGES),
+		       .ctx = BPF_COMPUTE_CTX_TASK, .flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_END("bpf_reclaim_scan_done", BPF_COMPUTE_ANY),
+};
+
+static struct bpf_computation_graph reclaim_scan_graph = {
+	.name = "reclaim_scan",
+	.obj = "bpf_reclaim_scan",
+	/* A program of the path reclaims from any memcg. */
+	.capability = CAP_SYS_ADMIN,
+	.held = BIT(S_R_PAGES),
+	BPF_COMPUTE_NODES(reclaim_scan_nodes),
+	BPF_COMPUTE_RESOURCES(reclaim_scan_res),
+	BPF_COMPUTE_EDGES(reclaim_scan_edges),
+	/* mm/vmscan.c asks the key where the scan of a request differs from another scan. */
+	BPF_COMPUTE_KEY(reclaim_scan),
+};
+
+#define BPF_COMPUTATION_GRAPHS &reclaim_folio_graph, &reclaim_scan_graph
 
 #endif /* _MM_BPF_RECLAIM_GRAPH_H */

@@ -6,6 +6,7 @@
 #ifndef _LINUX_BPF_RECLAIM_H
 #define _LINUX_BPF_RECLAIM_H
 
+#include <linux/bpf_computation_graph.h>
 #include <linux/bpf_coro_queue.h>
 #include <linux/gfp_types.h>
 #include <linux/jump_label.h>
@@ -15,6 +16,7 @@
 
 struct folio;
 struct mem_cgroup;
+struct bpf_reclaim_scan;
 struct reclaim_ext_call;
 struct reclaim_list;
 struct swap_io_ctx;
@@ -61,12 +63,14 @@ enum bpf_reclaim_outcome {
 /**
  * struct bpf_reclaim_list - a list of folios that a scan took off an LRU, as list() gets it
  * @why: what the scan is, an enum bpf_reclaim_why
+ * @scan: the request that the scan runs for, or NULL
  *
  * A program reads the fields. The kernel writes them. bpf_reclaim_next() takes the folios
  * off the list.
  */
 struct bpf_reclaim_list {
 	u32 why;
+	struct bpf_reclaim_scan *scan;
 };
 
 /**
@@ -198,6 +202,36 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_NR,
 };
 
+/* The most folios that a request asks for in one list off the LRU, see @list below. */
+#define BPF_RECLAIM_LIST_MAX		1024
+
+/**
+ * struct bpf_reclaim_scan - a request to reclaim from a memcg
+ * @memcg: the memcg, which the request holds
+ * @nr_to_reclaim: the pages to reclaim
+ * @nr_reclaimed: the pages that the scans of the request reclaimed
+ * @swappiness: the swappiness of the scan, as for bpf_proactive_reclaim(). -1 is that of
+ *	the memcg.
+ * @list: the number of folios that the scan takes off the LRU at a time, up to
+ *	BPF_RECLAIM_LIST_MAX. 0 is the default of the LRU: 32, or 64 with MGLRU. list() gets
+ *	one list at a time, so this bounds the folios that one bpf_reclaim_prepare_all() can
+ *	prepare. A list is also no longer than what the request has left to reclaim:
+ *	the scan ends where it has reclaimed @nr_to_reclaim pages, and takes no list behind
+ *	that. A large folio in the last list can take it above by less than its size.
+ * @stat: the counters of enum bpf_reclaim_stat, for the scans of this request alone
+ *
+ * The request is the invocation of the path "reclaim_scan", see mm/bpf_reclaim_graph.h.
+ * A program reads the fields. The kernel writes them.
+ */
+struct bpf_reclaim_scan {
+	struct mem_cgroup *memcg;
+	unsigned long nr_to_reclaim;
+	unsigned long nr_reclaimed;
+	int swappiness;
+	u32 list;
+	u64 stat[BPF_RECLAIM_STAT_NR];
+};
+
 /**
  * struct reclaim_ext_state - what the kernel knows about a folio that the extension has
  * @folio: the folio
@@ -213,9 +247,11 @@ enum bpf_reclaim_stat {
  * @done: how the kernel ended a folio that it has completed, an enum reclaim_done. Valid
  *	with @step RECLAIM_STEP_DONE.
  * @out: the folio is with the executors: in the queue "exec", or in the hands of one
- * @yielded: bpf_reclaim_write() did not write the folio, because a task waited for it. The
- *	kernel has completed the folio, see reclaim_ext_yield() in mm/bpf_reclaim.c: @step is
- *	RECLAIM_STEP_DONE, and the folio is at "written" for its code.
+ * @wrote: bpf_reclaim_write() gave the folio to pageout()
+ * @yielded: it did not, because a task waited for the folio. The kernel has completed the
+ *	folio, see reclaim_ext_yield() in mm/bpf_reclaim.c: @step is RECLAIM_STEP_DONE, and
+ *	the folio is at "written" for its code. The scan of a folio that an executor had
+ *	counts @wrote and @yielded for its request.
  *
  * folio->lru.next names the state while code of the extension has the folio. The state is
  * in the call for a folio without a frame, and in the slot of the frame otherwise.
@@ -228,6 +264,7 @@ struct reclaim_ext_state {
 	u8 step;
 	u8 done;
 	bool out;
+	bool wrote;
 	bool yielded;
 };
 
@@ -305,7 +342,7 @@ enum reclaim_ext_later {
  *	of its frame. The end is bpf_reclaim_finish(), whichever kfunc the function calls.
  * @resuming: the kernel runs a continuation in this task. With @destroying it says that
  *	the code which runs is not list(), so it has no list to take a folio off.
- * @list: what list() gets: what the scan is
+ * @list: what list() gets: what the scan is, and its request
  * @l: the call, as mm/vmscan.c has it
  * @target: the memcg that the scan reclaims for, or NULL
  * @gfp_mask: the allocation that the scan reclaims for
@@ -385,8 +422,22 @@ static inline bool reclaim_ext_on(void)
 	return RECLAIM_EXT && static_branch_unlikely(&reclaim_ext_key);
 }
 
+/*
+ * The key of the path "reclaim_scan". The core has it on while a program is loaded that makes
+ * a request to scan or serves one.
+ */
+DECLARE_BPF_COMPUTE_KEY(reclaim_scan);
+
+/* Can a scan run for a request? */
+static inline bool reclaim_scan_on(void)
+{
+	return RECLAIM_EXT && bpf_compute_path_active(reclaim_scan);
+}
+
 void reclaim_ext_list(struct reclaim_ext_call *call);
 void reclaim_ext_join(struct reclaim_ext_call *call);
-void reclaim_ext_call_end(struct reclaim_ext_call *call, unsigned long nr_scanned);
+void reclaim_ext_call_end(struct reclaim_ext_call *call, struct bpf_reclaim_scan *scan,
+			  unsigned long nr_scanned);
+void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
 
 #endif /* _LINUX_BPF_RECLAIM_H */
