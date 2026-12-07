@@ -39,6 +39,8 @@ enum {
 	MODE_PREPARE_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_SLOW,
 	MODE_BATCH, MODE_BATCH_WRITE, MODE_BATCH_KEEP, MODE_BATCH_LEFT,
 };
+/* What list_declined() does with a folio that bpf_reclaim_prepare() declined for. */
+enum { DECLINE_FINISH, DECLINE_KEEP, DECLINE_ENQUEUE };
 
 static char log_buf[1 << 20];
 static struct reclaim_ext *skel;
@@ -1007,6 +1009,71 @@ static void test_batch_plain(void)
 }
 
 /*
+ * A folio that bpf_reclaim_prepare() declined for is complete when the kfunc returns: the
+ * kernel did what stage (a) decided, and nothing holds the folio locked. What list_declined()
+ * does with the folio then changes nothing. A second prepare returns false and counts
+ * nothing, and an end counts nothing, bpf_reclaim_keep() as bpf_reclaim_finish(). The frame of
+ * such a folio cannot wait in "prepare": the kernel destroys it inside the next
+ * bpf_reclaim_prepare_all(), which prepares nothing and counts the folio no second time. The
+ * first pass of reclaim keeps each folio that the child wrote, so half of the folios that
+ * list() gets are declined.
+ */
+static void declined_one(int how, const char *name)
+{
+	__u64 prepared, declined, enqueued;
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	skel->bss->decline_mode = how;
+	skel->bss->decline_again = skel->bss->decline_locked = 0;
+	skel->bss->decline_enqueued = skel->bss->decline_resumed = 0;
+	skel->bss->decline_destroyed = skel->bss->decline_no_frame = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_declined, MODE_NATIVE, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	prepared = skel->bss->prepared;
+	declined = skel->bss->declined;
+	enqueued = skel->bss->decline_enqueued;
+	ASSERT_GT(prepared, CHILD_SIZE / page_size / 2, name);
+	ASSERT_GT(declined, CHILD_SIZE / page_size / 4, name);
+	ASSERT_EQ(prepared + declined, skel->bss->entries, name);
+	ASSERT_EQ(st->prepared, prepared, name);
+	/* One for each folio: the second prepare is not counted. */
+	ASSERT_EQ(st->unprepared, declined, name);
+	ASSERT_EQ(skel->bss->decline_again, 0, name);
+	ASSERT_EQ(skel->bss->decline_locked, 0, name);
+	/* The end of a declined folio counts nothing. The others are staged. */
+	ASSERT_EQ(st->kept, 0, name);
+	ASSERT_EQ(st->staged, prepared + skel->bss->others, name);
+	ASSERT_EQ(st->written + st->freed + st->put_back, 0, name);
+	if (how == DECLINE_ENQUEUE) {
+		ASSERT_EQ(skel->bss->decline_no_frame, 0, name);
+		ASSERT_EQ(enqueued, declined, name);
+		ASSERT_EQ(st->frames, enqueued, name);
+		/* Each frame is refused, and its destroy function runs once. */
+		ASSERT_EQ(st->destroyed, enqueued, name);
+		ASSERT_EQ(skel->bss->decline_destroyed, enqueued, name);
+		ASSERT_EQ(skel->bss->decline_resumed + st->resumed, 0, name);
+	} else {
+		ASSERT_EQ(st->frames + st->destroyed + enqueued, 0, name);
+	}
+	/* The kernel wrote what was prepared. */
+	ASSERT_GE(swapped(&d), prepared, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu prepared %llu declined, %llu destroyed, "
+			"%lld swapped\n", name, skel->bss->entries, prepared, declined,
+			st->destroyed, swapped(&d));
+}
+
+static void test_declined(void)
+{
+	declined_one(DECLINE_FINISH, "declined, finish");
+	declined_one(DECLINE_KEEP, "declined, keep");
+	declined_one(DECLINE_ENQUEUE, "declined, prepare_enqueue");
+}
+
+/*
  * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
  * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
  * that was prepared went to the swap, and the counters are those of a run without the
@@ -1356,6 +1423,8 @@ void serial_test_reclaim_ext(void)
 		test_lookup();
 	if (test__start_subtest("refused"))
 		test_refused();
+	if (test__start_subtest("declined"))
+		test_declined();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;

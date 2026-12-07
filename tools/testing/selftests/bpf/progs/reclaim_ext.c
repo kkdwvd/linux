@@ -497,3 +497,96 @@ SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_ext_plain = {
 	.list = (void *)list_plain,
 };
+
+/*
+ * Declines. list_declined() ends each folio that bpf_reclaim_prepare() prepared at "prepared",
+ * where the kernel writes it. For a folio that the kfunc declined for, it reads PG_locked,
+ * calls the kfunc again, and then does what decline_mode says.
+ */
+enum {
+	DECLINE_FINISH,		/* ends the folio with bpf_reclaim_finish() */
+	DECLINE_KEEP,		/* ends it with bpf_reclaim_keep(), activated */
+	DECLINE_ENQUEUE,	/* suspends its frame into "prepare", and prepares the queue */
+};
+__u32 decline_mode;
+/* The second prepares that returned true, and the declined folios that were locked. */
+__u64 decline_again, decline_locked;
+__u64 decline_enqueued, decline_resumed, decline_destroyed, decline_no_frame;
+
+/* Not reached: the frame of a declined folio has nothing to wait for. */
+static __noinline __used void declined_resume(void *frame)
+{
+	__sync_fetch_and_add(&decline_resumed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+static __noinline __used void declined_destroy(void *frame)
+{
+	__sync_fetch_and_add(&decline_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+static __always_inline void declined_end(struct bpf_reclaim_list *list, struct folio *folio)
+{
+	__u64 *f;
+
+	switch (decline_mode) {
+	case DECLINE_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		return;
+	case DECLINE_ENQUEUE:
+		f = bpf_coro_frame_alloc_folio(24, folio);
+		if (!f) {
+			__sync_fetch_and_add(&decline_no_frame, 1);
+			break;
+		}
+		f[0] = (__u64)declined_resume;
+		f[1] = (__u64)declined_destroy;
+		f[2] = (__u64)folio;
+		__sync_fetch_and_add(&decline_enqueued, 1);
+		bpf_reclaim_prepare_enqueue(f);
+		/* The kernel destroys the frame in here, and has nothing to prepare. */
+		bpf_reclaim_prepare_all(list);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_declined, struct bpf_reclaim_list *list)
+{
+	__u32 reason = list->why;
+	struct folio *folio;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		folio = bpf_reclaim_next(list);
+		if (!folio)
+			break;
+		if (!counted(folio, reason)) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		if (bpf_reclaim_prepare(folio)) {
+			__sync_fetch_and_add(&prepared, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		__sync_fetch_and_add(&declined, 1);
+		/* The kernel has completed the folio, and nothing holds it locked. */
+		if (folio->flags.f & (1UL << PG_locked))
+			__sync_fetch_and_add(&decline_locked, 1);
+		if (bpf_reclaim_prepare(folio)) {
+			/* Not reached: stage (a) has run for the folio. */
+			__sync_fetch_and_add(&decline_again, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		declined_end(list, folio);
+	}
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_declined = {
+	.list = (void *)list_declined,
+};
