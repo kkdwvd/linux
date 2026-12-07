@@ -107,7 +107,11 @@
  * executor does, with the word that it is to be resumed.
  *
  * Requests. The path "reclaim_scan" is a request to reclaim from a memcg. A syscall program
- * makes one with bpf_reclaim_request() and runs it.
+ * makes one with bpf_reclaim_request() and runs it. The code gives the request to a worker
+ * through the queue "scan", which the keeper keeps as it keeps "exec". The frame of a
+ * request is in the request. reclaim_ext_requests has the requests that went into the
+ * queue, so that the next request for a memcg finds the one that waits and becomes part of
+ * it.
  *
  * One extension is attached at a time, to the whole system. With none attached the
  * kernel's path only has jump labels more than a kernel without this file.
@@ -208,12 +212,41 @@ struct bpf_reclaim_round {
 struct bpf_reclaim_cont {
 };
 
+static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
+				     enum bpf_coro_queue_cause cause);
+
+/* The queue "scan", as the keeper keeps it, and its instance for each key. */
+static struct bpf_coro_queue reclaim_ext_scan = {
+	.graph = &reclaim_scan_graph,
+	.queue = S_Q_SCAN,
+	.drop = reclaim_ext_scan_dropped,
+};
+static struct bpf_coro_instance reclaim_ext_scans[BPF_RECLAIM_KEYS];
+
 /**
  * struct reclaim_ext_request - a request to scan, as the kernel has it
  * @scan: what programs see. First, so that a request is its bpf_reclaim_scan.
+ * @link: the place of the request in the queue "scan"
+ * @node: in reclaim_ext_requests, from when the request goes into the queue until it ends
+ * @key: the key of the queue that the request went into, under reclaim_ext_requests_lock
+ * @framed: the request has given out its frame
+ * @frame: the header of the frame and the frame, see bpf_coro_frame_alloc_scan()
  */
 struct reclaim_ext_request {
 	struct bpf_reclaim_scan scan;
+	struct bpf_coro_link link;
+	struct list_head node;
+	u8 key;
+	bool framed;
+	u64 frame[(BPF_CORO_FRAME_HDR + BPF_RECLAIM_SCAN_FRAME_ROOM) / sizeof(u64)];
+};
+
+/* The requests that went into the queue "scan" and have not ended. */
+static LIST_HEAD(reclaim_ext_requests);
+static DEFINE_RAW_SPINLOCK(reclaim_ext_requests_lock);
+
+/* The handle of a continuation that bpf_reclaim_scan_dequeue() took out of the queue "scan". */
+struct bpf_reclaim_scan_cont {
 };
 
 struct reclaim_ext_stats {
@@ -1319,6 +1352,7 @@ static struct reclaim_ext_request *reclaim_ext_request_new(struct mem_cgroup *me
 
 	if (!req)
 		return NULL;
+	INIT_LIST_HEAD(&req->node);
 #ifdef CONFIG_MEMCG
 	css_get(&memcg->css);
 #endif
@@ -1328,13 +1362,81 @@ static struct reclaim_ext_request *reclaim_ext_request_new(struct mem_cgroup *me
 	return req;
 }
 
-/* The request has ended, and no program has it. */
+/* The request has ended. Nothing finds it any more, and no program has it. */
 static void reclaim_ext_request_free(struct reclaim_ext_request *req)
 {
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&reclaim_ext_requests_lock, flags);
+	list_del_init(&req->node);
+	raw_spin_unlock_irqrestore(&reclaim_ext_requests_lock, flags);
 #ifdef CONFIG_MEMCG
 	css_put(&req->scan.memcg->css);
 #endif
 	kfree(req);
+}
+
+/*
+ * The keeper gives a request back: it waited in the queue "scan" for 100 ms, when the BPF
+ * kthread that served its key ended or when the extension went away, or a worker dropped
+ * its handle. It is handed back, and the destroy function of its frame ends it.
+ *
+ * After a lease, and after the end of the thread that served it, the key is stalled until a
+ * worker asks again. The request counts as expired in both cases.
+ *
+ * The destroy function of the frame runs here, for every cause. So a request that a
+ * program suspended runs exactly one of its continuation and its destroy function, as a
+ * folio does. This is the work of the keeper, in a kernel thread and outside any program.
+ * The request is at "requested", where bpf_reclaim_scan_enqueue() suspended it: the edge
+ * has the same node at both ends. The destroy function was verified there, in a task, as
+ * code that does not sleep. It ends the request with bpf_reclaim_scan_done(), which frees
+ * it: the link is idle here, and a request that ends at "requested" is handed back, so the
+ * end is the drop of the queue. Nothing uses the request after the destroy function.
+ *
+ * The program of the frame is there. bpf_reclaim_scan_drop() kept it for a handle that a
+ * worker dropped. The keeper holds it for a request that waited until this has returned,
+ * see bpf_coro_queue_enqueue_hosted(). So bpf_coro_keep() finds a reference for such a
+ * request, and bpf_coro_destroy() gives up what either of the two took.
+ */
+static void reclaim_ext_scan_dropped(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
+				     enum bpf_coro_queue_cause cause)
+{
+	struct reclaim_ext_request *req = container_of(link, struct reclaim_ext_request, link);
+	void *frame = (void *)req->frame + BPF_CORO_FRAME_HDR;
+
+	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK]);
+	if (cause == BPF_CORO_QUEUE_LEASE || cause == BPF_CORO_QUEUE_SERVER)
+		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_EXPIRED]);
+	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_DESTROYED]);
+	if (cause != BPF_CORO_QUEUE_DROP)
+		bpf_coro_keep(frame);
+	bpf_coro_destroy(frame);
+}
+
+/* The request of @link waits in the queue. It takes the pages of the next one. */
+static void reclaim_ext_request_fold(struct bpf_coro_link *link, void *arg)
+{
+	container_of(link, struct reclaim_ext_request, link)->scan.nr_to_reclaim +=
+		*(unsigned long *)arg;
+}
+
+/*
+ * Does a request wait for @memcg in the queue of @key? Then it takes @nr_pages more. The
+ * caller holds reclaim_ext_requests_lock: a request is not freed before it is off the list.
+ */
+static bool reclaim_ext_request_folds(struct mem_cgroup *memcg, int key, unsigned long nr_pages)
+{
+	struct reclaim_ext_request *req;
+
+	lockdep_assert_held(&reclaim_ext_requests_lock);
+	list_for_each_entry(req, &reclaim_ext_requests, node) {
+		if (req->scan.memcg != memcg || req->key != key)
+			continue;
+		if (bpf_coro_queue_fold(&reclaim_ext_scans[req->key], &req->link,
+					reclaim_ext_request_fold, &nr_pages))
+			return true;
+	}
+	return false;
 }
 
 __bpf_kfunc_start_defs();
@@ -1985,8 +2087,8 @@ __bpf_kfunc struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memc
  * the extension that is attached, in this task. The request counts what its scan does, see
  * @stat of struct bpf_reclaim_scan. The request is at "scanned" afterwards.
  *
- * A request that has no pages left to reclaim runs no scan: its scans have reclaimed what it
- * asked for.
+ * A request that has no pages left to reclaim runs no scan: one that became part of another
+ * in bpf_reclaim_scan_enqueue(), or one whose scans have reclaimed what it asked for.
  *
  * Returns true if the scan ran. Returns false in a task that is reclaiming already, where
  * a scan cannot start. The request is at "requested" as before then.
@@ -2001,6 +2103,147 @@ __bpf_kfunc bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan)
 }
 
 /**
+ * bpf_coro_frame_alloc_scan - a coroutine frame for a request, in the request
+ * @size__k: the size of the frame, at most BPF_RECLAIM_SCAN_FRAME_ROOM. A program that asks
+ *	for more does not load.
+ * @scan__coro_host: the request, at any node
+ * @aux: the program
+ *
+ * The request hosts the frame. The frame ends where the code or a landing pad ends the
+ * request, and nothing frees it.
+ *
+ * Returns the frame, or NULL if the request has given its frame out already, or if the
+ * program is going away.
+ */
+__bpf_kfunc void *bpf_coro_frame_alloc_scan(u64 size__k, struct bpf_reclaim_scan *scan__coro_host,
+					    struct bpf_prog_aux *aux)
+{
+	struct reclaim_ext_request *req = container_of(scan__coro_host, struct reclaim_ext_request,
+						       scan);
+	void *frame;
+
+	if (req->framed)
+		return NULL;
+	frame = bpf_coro_frame_in(req->frame, aux);
+	req->framed = !!frame;
+	return frame;
+}
+
+/**
+ * bpf_reclaim_scan_enqueue - give a request to the workers of a key
+ * @frame__coro_offer: the frame of the request, with the request in it
+ * @scan: the request, at "requested"
+ * @key: the key, below BPF_RECLAIM_KEYS
+ * @aux: the program
+ *
+ * The frame waits in the queue "scan" of @key. A worker takes its continuation out with
+ * bpf_reclaim_scan_dequeue() and calls it at "requested", where it runs the scan and ends
+ * the request. The kernel does not wake anyone: the code wakes its worker.
+ *
+ * One request waits for a memcg in a key. If one waits already, this one becomes part of
+ * it: the kernel adds the pages of this one to the one that waits, and the call declines.
+ * This request has no pages left to reclaim then, which @nr_to_reclaim says, and the code
+ * ends it.
+ *
+ * A request waits for 100 ms at most. Then the keeper takes it back, and the queue of @key
+ * declines until a worker asks it for a continuation again. The kernel also takes back a
+ * request that waits when the extension goes away. Such a request is handed back: the
+ * kernel runs the destroy function of the frame in a kernel thread, with the request at
+ * "requested", and the destroy function ends the request, as for a handle that a worker
+ * drops. BPF_RECLAIM_STAT_REQUESTS_EXPIRED counts the first kind.
+ *
+ * Returns true if the frame waits. Returns false if the request became part of another, if
+ * @frame__coro_offer is not the frame of @scan, if @key is out of range, if the workers of
+ * @key did not serve it in time, or if no extension is attached or it is going away: the
+ * queue is that of the extension. The request is at "requested" as before then, and the
+ * code goes on with it.
+ */
+__bpf_kfunc bool bpf_reclaim_scan_enqueue(void *frame__coro_offer, struct bpf_reclaim_scan *scan,
+					  u32 key, struct bpf_prog_aux *aux)
+{
+	struct reclaim_ext_request *req = container_of(scan, struct reclaim_ext_request, scan);
+	/* A request that a worker took out and that waits again is on the list already. */
+	bool first = list_empty(&req->node), folded = false;
+	unsigned long flags;
+	int err = 0;
+
+	if (key >= BPF_RECLAIM_KEYS || frame__coro_offer != (void *)req->frame + BPF_CORO_FRAME_HDR)
+		return false;
+	/* A detach hands back what got in before it closed the queue. */
+	if (!reclaim_ext_on())
+		return false;
+	/*
+	 * Under the lock of the list, so that one request waits for a memcg in a key: the
+	 * next one finds this one from when it waits, and this one finds the one before it.
+	 */
+	raw_spin_lock_irqsave(&reclaim_ext_requests_lock, flags);
+	if (first)
+		folded = reclaim_ext_request_folds(scan->memcg, key, scan->nr_to_reclaim);
+	if (!folded) {
+		err = bpf_coro_queue_enqueue_hosted(&reclaim_ext_scans[key], &req->link,
+						    frame__coro_offer, 0, aux->prog);
+		if (!err) {
+			req->key = key;
+			if (first)
+				list_add_tail(&req->node, &reclaim_ext_requests);
+		}
+	}
+	raw_spin_unlock_irqrestore(&reclaim_ext_requests_lock, flags);
+	if (err)
+		return false;
+	if (folded) {
+		/* The request that waits has the pages. The code still has this one, and ends it. */
+		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_REQUESTS_FOLDED]);
+		scan->nr_to_reclaim = 0;
+		return false;
+	}
+	return true;
+}
+
+/**
+ * bpf_reclaim_scan_dequeue - take a continuation out of the queue "scan" of a key
+ * @key: the key, below BPF_RECLAIM_KEYS
+ * @aux: the program, which is bound to the programs whose requests it serves
+ *
+ * The program calls the continuation, which is at "requested" and may sleep, or gives it
+ * back with bpf_reclaim_scan_drop().
+ *
+ * Returns the handle of the continuation of the request that waited longest, or NULL if
+ * none waits for this program or @key is out of range.
+ */
+__bpf_kfunc struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(u32 key,
+								   struct bpf_prog_aux *aux)
+{
+	struct bpf_coro_link *link;
+
+	if (key >= BPF_RECLAIM_KEYS)
+		return NULL;
+	link = bpf_coro_queue_dequeue(&reclaim_ext_scans[key], aux);
+	return link ? link->frame : NULL;
+}
+
+/**
+ * bpf_reclaim_scan_drop - give a continuation back that the program did not call
+ * @cont: the handle
+ *
+ * The request is handed back. The kernel runs the destroy function of the frame in a kernel
+ * thread, with the request at "requested", and the destroy function ends the request. The
+ * call does not sleep, so a landing pad can call it.
+ */
+__bpf_kfunc void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont)
+{
+	struct reclaim_ext_request *req = bpf_coro_frame_host(cont, struct reclaim_ext_request,
+							      frame);
+
+	/*
+	 * A kfunc runs inside a program and cannot destroy a frame, so the work of the keeper
+	 * does, see reclaim_ext_scan_dropped(). The program of the frame is kept until then.
+	 */
+	bpf_coro_keep(cont);
+	bpf_coro_queue_drop(&req->link);
+}
+
+/**
  * bpf_reclaim_scan_done - end a request
  * @scan: the request, at any node
  *
@@ -2010,6 +2253,12 @@ __bpf_kfunc void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan)
 {
 	struct reclaim_ext_request *req = container_of(scan, struct reclaim_ext_request, scan);
 
+	/*
+	 * Only an idle or a taken link gets here. The destroy function of a request that the
+	 * keeper gives back runs where the link is idle again, see reclaim_ext_scan_dropped().
+	 */
+	if (WARN_ON_ONCE(!bpf_coro_queue_done(&req->link)))
+		return;
 	reclaim_ext_request_free(req);
 }
 
@@ -2076,11 +2325,15 @@ static const struct btf_kfunc_id_set reclaim_ext_list_kfunc_set = {
 	.set = &reclaim_ext_list_kfunc_ids,
 };
 
-/* The edges of the path "reclaim_scan". */
+/* The edges of the path "reclaim_scan", for the continuations of its queue. */
 BTF_KFUNCS_START(reclaim_ext_scan_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_scan_run, KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_reclaim_scan_done, KF_RELEASE)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc_scan, KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_reclaim_scan_enqueue, KF_CORO_ENQ | KF_IMPLICIT_ARGS)
 BTF_KFUNCS_END(reclaim_ext_scan_kfunc_ids)
+
+BTF_ID_LIST_SINGLE(reclaim_ext_scan_host_id, func, bpf_coro_frame_alloc_scan)
 
 static const struct btf_kfunc_id_set reclaim_ext_scan_kfunc_set = {
 	.owner = THIS_MODULE,
@@ -2092,7 +2345,7 @@ static const struct btf_kfunc_id_set reclaim_ext_kfunc_set = {
 	.set = &reclaim_ext_kfunc_ids,
 };
 
-/* For syscall programs: the counters, the executors, and a request. */
+/* For syscall programs: the counters, the executors, the workers, and a request. */
 BTF_KFUNCS_START(reclaim_ext_sys_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_reclaim_stat)
 BTF_ID_FLAGS(func, bpf_reclaim_round_begin, KF_ACQUIRE | KF_RET_NULL | KF_SLEEPABLE)
@@ -2101,6 +2354,9 @@ BTF_ID_FLAGS(func, bpf_reclaim_dequeue,
 	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS | KF_SLEEPABLE)
 BTF_ID_FLAGS(func, bpf_reclaim_drop, KF_RELEASE)
 BTF_ID_FLAGS(func, bpf_reclaim_request, KF_ACQUIRE | KF_RET_NULL | KF_SLEEPABLE)
+BTF_ID_FLAGS(func, bpf_reclaim_scan_dequeue,
+	     KF_CORO_DEQ | KF_ACQUIRE | KF_RET_NULL | KF_IMPLICIT_ARGS)
+BTF_ID_FLAGS(func, bpf_reclaim_scan_drop, KF_RELEASE)
 BTF_KFUNCS_END(reclaim_ext_sys_kfunc_ids)
 
 static const struct btf_kfunc_id_set reclaim_ext_sys_kfunc_set = {
@@ -2193,8 +2449,10 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 		}
 	}
 	/* All of this before a list can enter. */
-	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
+	for (key = 0; key < BPF_RECLAIM_KEYS; key++) {
 		bpf_coro_instance_open(&reclaim_ext_execs[key]);
+		bpf_coro_instance_open(&reclaim_ext_scans[key]);
+	}
 	WRITE_ONCE(reclaim_ext_batch, ops->batch);
 	rcu_assign_pointer(reclaim_ext_ops, ops);
 	static_branch_inc(&reclaim_ext_key);
@@ -2226,12 +2484,19 @@ static void reclaim_ext_detach(void)
 	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
 		wait |= bpf_coro_instance_shut(&reclaim_ext_execs[key]);
 	/*
+	 * The requests that wait are handed back. The shut waits for the requests that
+	 * workers have in their hands, whose scans go the kernel's way from here on.
+	 */
+	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
+		wait |= bpf_coro_instance_shut(&reclaim_ext_scans[key]);
+	/*
 	 * One grace period for the instances that ask for it, and not one for each: for a
-	 * kfunc that ended a folio and still runs, and for a BPF kthread that served a key
-	 * and ends.
+	 * kfunc that ended a folio or a request and still runs, and for a BPF kthread that
+	 * served a key and ends. The queues all sleep, so the wait of one is that of the
+	 * others.
 	 */
 	if (wait)
-		bpf_coro_queue_synchronize(&reclaim_ext_exec);
+		bpf_coro_queue_synchronize(&reclaim_ext_scan);
 	static_branch_dec(&reclaim_ext_key);
 	WRITE_ONCE(reclaim_ext_batch, 0);
 	/* Every folio has ended, so every slot is back. */
@@ -2281,11 +2546,15 @@ static int __init reclaim_ext_init(void)
 	reclaim_ext_exec.wq = alloc_workqueue("reclaim_ext", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
 	if (!reclaim_ext_exec.wq)
 		return -ENOMEM;
+	reclaim_ext_scan.wq = reclaim_ext_exec.wq;
 	ret = bpf_coro_queue_init(&reclaim_ext_exec);
+	ret = ret ?: bpf_coro_queue_init(&reclaim_ext_scan);
 	if (ret)
 		return ret;
-	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
+	for (key = 0; key < BPF_RECLAIM_KEYS; key++) {
 		bpf_coro_instance_init(&reclaim_ext_execs[key], &reclaim_ext_exec);
+		bpf_coro_instance_init(&reclaim_ext_scans[key], &reclaim_ext_scan);
+	}
 	/* A folio lends its frame to code of the struct_ops, and the kernel resumes it there. */
 	ret = ret ?: bpf_coro_register_host_type(reclaim_ext_host_id[0], BPF_RECLAIM_FRAME_ROOM,
 						 false, BPF_PROG_TYPE_STRUCT_OPS);
@@ -2298,6 +2567,10 @@ static int __init reclaim_ext_init(void)
 	 */
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &reclaim_ext_kfunc_set);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &reclaim_ext_sys_kfunc_set);
+	/* A request lends its frame to its program. A worker resumes it in a syscall program. */
+	ret = ret ?: bpf_coro_register_host_type(reclaim_ext_scan_host_id[0],
+						 BPF_RECLAIM_SCAN_FRAME_ROOM, false,
+						 BPF_PROG_TYPE_SYSCALL);
 	ret = ret ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &reclaim_ext_scan_kfunc_set);
 	return ret ?: register_bpf_struct_ops(&bpf_bpf_reclaim_ops, bpf_reclaim_ops);
 }

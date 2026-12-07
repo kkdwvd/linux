@@ -100,6 +100,8 @@ struct bpf_reclaim_ops {
 
 /* The largest coroutine frame that a folio hosts, see bpf_coro_frame_alloc_folio(). */
 #define BPF_RECLAIM_FRAME_ROOM		192
+/* And the largest one that a request to scan hosts, see bpf_coro_frame_alloc_scan(). */
+#define BPF_RECLAIM_SCAN_FRAME_ROOM	64
 /* The most folios that wait in the queue "prepare" of a list, see bpf_reclaim_prepare_all(). */
 #define BPF_RECLAIM_PREPARE_MAX		1024
 /* The keys of the queue "exec", see bpf_reclaim_enqueue(): 0 to BPF_RECLAIM_KEYS - 1. */
@@ -195,6 +197,13 @@ enum bpf_reclaim_stat {
 	 * an executor asks it again.
 	 */
 	BPF_RECLAIM_STAT_EXPIRED,
+	/* Requests that became part of one that waited for their memcg. */
+	BPF_RECLAIM_STAT_REQUESTS_FOLDED,
+	/*
+	 * Requests that were handed back: by a worker, by the keeper while they waited, at the
+	 * detach.
+	 */
+	BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK,
 	/*
 	 * Frames whose destroy function the kernel ran, because it did not resume them. Out of
 	 * the queue "prepare": a folio that had no write to do after bpf_reclaim_prepare_all(),
@@ -206,6 +215,17 @@ enum bpf_reclaim_stat {
 	 * TAKEN_BACK, EXPIRED and DROPPED count.
 	 */
 	BPF_RECLAIM_STAT_DESTROYED,
+	/*
+	 * Requests whose destroy function the kernel ran: a worker dropped their handle, or
+	 * the keeper took them back while they waited.
+	 */
+	BPF_RECLAIM_STAT_REQUESTS_DESTROYED,
+	/*
+	 * Requests that the keeper took back while they waited: after 100 ms, or when the BPF
+	 * kthread that served their key ended. The key takes no request then, until a worker
+	 * asks it again.
+	 */
+	BPF_RECLAIM_STAT_REQUESTS_EXPIRED,
 	/*
 	 * The lists that the scans of requests took off an LRU, and those of them at whose
 	 * end another CPU waited for the lock of the LRU. A scan holds that lock while it takes
@@ -222,7 +242,9 @@ enum bpf_reclaim_stat {
 /**
  * struct bpf_reclaim_scan - a request to reclaim from a memcg
  * @memcg: the memcg, which the request holds
- * @nr_to_reclaim: the pages to reclaim
+ * @nr_to_reclaim: the pages to reclaim. A request that waits in the queue "scan" gets the
+ *	pages of the next requests for its memcg added. A request that became part of one
+ *	that waits has 0 here.
  * @nr_reclaimed: the pages that the scans of the request reclaimed
  * @swappiness: the swappiness of the scan, as for bpf_proactive_reclaim(). -1 is that of
  *	the memcg.

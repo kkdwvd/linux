@@ -171,11 +171,37 @@
  *	it asks for: nothing else reclaims them while it waits.
  *	- bpf_reclaim_scan_run() runs the kernel's scan in the calling task, and moves the
  *	  request to "scanned". It sleeps. It declines in a task that is reclaiming.
+ *	- bpf_reclaim_scan_enqueue() suspends the frame of the request into the queue
+ *	  "scan" of a key. A worker takes the continuation out and calls it at
+ *	  "requested", where it runs the scan. It declines for a request that became part
+ *	  of one that waits, for a key out of range, and while no extension is attached.
  *	- bpf_reclaim_scan_done() ends the request.
  *
  * scanned
  *	The scan has run. The request says what it reclaimed and counted.
  *	- bpf_reclaim_scan_done() ends the request.
+ *
+ * bpf_coro_frame_alloc_scan() gives the request a coroutine frame at every node.
+ *
+ * The queue "scan" is the way of a request to another task, which reclaims for the memcg.
+ * The keeper of the kernel keeps it, see <linux/bpf_coro_queue.h>, with one instance for
+ * each key from 0 to BPF_RECLAIM_KEYS - 1. A worker is a task that runs a syscall program
+ * which is bound to the program of the request: it takes continuations out with
+ * bpf_reclaim_scan_dequeue() and calls them. The queue folds: one request waits for a memcg
+ * in a key, and the next request for that memcg becomes part of it, with its pages added.
+ * A request folds in bpf_reclaim_scan_enqueue(), which declines: the program still has the
+ * request, which asks for nothing any more, and ends it.
+ * A request holds the pages that it asks for: nothing else reclaims them while it waits.
+ * So it waits for 100 ms at most. Then the keeper takes it back, and the queue of that key
+ * takes no request until a worker serves it again. A request that a worker drops with
+ * bpf_reclaim_scan_drop(), and one that waits when the extension goes away, come back as
+ * well. All of these are handed back, which is the drop of the queue: the request ends.
+ * For every request that comes back, the kernel runs the destroy function of the
+ * frame, in a kernel thread, with the request at "requested", and the destroy function
+ * ends the request. So a request that a program suspended runs code of the program once
+ * more, as a folio does: its continuation, or its destroy function. The code of the frame
+ * is there: a worker that drops a handle holds the program, and the keeper holds the
+ * program of a frame that waits until the request is back.
  *
  * This file uses nothing but <linux/bpf_computation_graph.h>. The build compiles it for the
  * host as well, to check the graphs, see scripts/Makefile.computation_graph.
@@ -374,6 +400,11 @@ enum {
 	S_R_PAGES,
 };
 
+/* queues of "reclaim_scan" */
+enum {
+	S_Q_SCAN,
+};
+
 static const char *const reclaim_scan_nodes[] = {
 	[S_REQUESTED] = "requested",
 	[S_SCANNED] = "scanned",
@@ -382,18 +413,36 @@ static const char *const reclaim_scan_nodes[] = {
 static const struct bpf_compute_resource reclaim_scan_res[] = {
 	/*
 	 * The pages that the request asks for. Nothing else reclaims them while the request
-	 * waits. The 100 ms are a start value and are not measured.
+	 * waits. The keep time is the lease of the queue "scan". The 100 ms are a start value
+	 * and are not measured.
 	 */
 	[S_R_PAGES] = BPF_COMPUTE_RESOURCE("pages", 100 * RECLAIM_MS),
+};
+
+static const struct bpf_compute_queue reclaim_scan_queues[] = {
+	/*
+	 * The workers: one instance for each key, and one request for each memcg in it.
+	 * Syscall programs serve it, in a task, where the scan sleeps.
+	 */
+	[S_Q_SCAN] = BPF_COMPUTE_PROG_QUEUE("scan", BPF_COMPUTE_CTX_TASK, BPF_PROG_TYPE_SYSCALL,
+			"bpf_reclaim_scan_cont",
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1,
+			.full = BPF_COMPUTE_FOLD, .drop = BPF_COMPUTE_HANDBACK),
 };
 
 static const struct bpf_compute_edge reclaim_scan_edges[] = {
 	BPF_COMPUTE_OPEN("bpf_reclaim_request", S_REQUESTED, .acq = BIT(S_R_PAGES),
 			 .ctx = BPF_COMPUTE_CTX_TASK),
+	/* To a worker, which runs the scan. */
+	BPF_COMPUTE_ENQ("bpf_reclaim_scan_enqueue", S_REQUESTED, S_REQUESTED, S_Q_SCAN,
+			.flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_reclaim_scan_dequeue", S_Q_SCAN, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_reclaim_scan_drop", S_Q_SCAN),
 	/* The kernel's scan, from the LRU to the last list put back. It sleeps. */
 	BPF_COMPUTE_OP("bpf_reclaim_scan_run", S_REQUESTED, S_SCANNED, .rel = BIT(S_R_PAGES),
 		       .ctx = BPF_COMPUTE_CTX_TASK, .flags = BPF_COMPUTE_E_DECLINES),
 	BPF_COMPUTE_END("bpf_reclaim_scan_done", BPF_COMPUTE_ANY),
+	BPF_COMPUTE_READ("bpf_coro_frame_alloc_scan"),
 };
 
 static struct bpf_computation_graph reclaim_scan_graph = {
@@ -404,6 +453,7 @@ static struct bpf_computation_graph reclaim_scan_graph = {
 	.held = BIT(S_R_PAGES),
 	BPF_COMPUTE_NODES(reclaim_scan_nodes),
 	BPF_COMPUTE_RESOURCES(reclaim_scan_res),
+	BPF_COMPUTE_QUEUES(reclaim_scan_queues),
 	BPF_COMPUTE_EDGES(reclaim_scan_edges),
 	/* mm/vmscan.c asks the key where the scan of a request differs from another scan. */
 	BPF_COMPUTE_KEY(reclaim_scan),
