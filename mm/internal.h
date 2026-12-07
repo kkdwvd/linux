@@ -1249,6 +1249,8 @@ enum folio_write {
 
 /* What shrink_folio_list() does with a folio that a stage is done with. */
 enum reclaim_step {
+	/* Locked, after stage (a). It waits for its TLB flush and for stage (c). */
+	RECLAIM_STEP_STAGE,
 	/* Locked and clean. Take it off its mapping and free it. */
 	RECLAIM_STEP_FREE,
 	/* Locked. Activate it. */
@@ -1259,6 +1261,8 @@ enum reclaim_step {
 	RECLAIM_STEP_KEEP,
 	/* Locked. It is demoted with the others, before the scan reclaims here. */
 	RECLAIM_STEP_DEMOTE,
+	/* Nothing: the folio is gone, or back on the list of its call. */
+	RECLAIM_STEP_DONE,
 };
 
 /* What became of a folio that reclaim has ended, for the lists and the counts of its scan. */

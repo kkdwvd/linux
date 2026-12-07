@@ -1355,6 +1355,7 @@ static void staged_folios_add(struct staged_folios *staged,
 	staged->nr_folios++;
 }
 
+/* Flush the TLB and unlock the folios that waited for the flush. */
 static void staged_folios_flush(struct staged_folios *staged)
 {
 	struct folio *folio;
@@ -1411,13 +1412,34 @@ struct reclaim_list {
 	struct swap_io_ctx ctx;
 };
 
-static int staged_folios_alloc_swap(struct staged_folios *staged,
+/*
+ * Does the call keep folios locked besides the one that a stage works on? The
+ * staged batch has those that wait for their flush.
+ */
+static __always_inline bool reclaim_list_holds(struct reclaim_list *l)
+{
+	return !list_empty(&l->staged.unflushed);
+}
+
+/*
+ * The loop of the kernel is about to wait, and it does not wait while other
+ * folios stay locked. It flushes the TLB and unlocks the staged batch.
+ */
+static __always_inline void reclaim_list_unlock(struct reclaim_list *l)
+{
+	staged_folios_flush(&l->staged);
+}
+
+/*
+ * Allocate swap space for a folio in stage (a). The stage of the kernel waits
+ * for a discard if it has to, with no other folio of the call locked.
+ */
+static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
 		struct folio *folio)
 {
-	bool may_sync_discard = list_empty(&staged->unflushed);
 	int ret;
 
-	ret = folio_alloc_swap(folio, may_sync_discard);
+	ret = folio_alloc_swap(folio, !reclaim_list_holds(l));
 	if (ret != -EBUSY)
 		return ret;
 
@@ -1425,9 +1447,342 @@ static int staged_folios_alloc_swap(struct staged_folios *staged,
 	 * Don't wait for synchronous discard I/O while keeping other folios
 	 * locked: there is potential for deadlocks and long delays.
 	 */
-	staged_folios_flush(staged);
-	may_sync_discard = true;
-	return folio_alloc_swap(folio, may_sync_discard);
+	staged_folios_flush(&l->staged);
+	return folio_alloc_swap(folio, true);
+}
+
+/*
+ * Stage (a) for a folio that is off the list: lock it, decide, add it to the
+ * swap cache and unmap it.
+ *
+ * Returns RECLAIM_STEP_STAGE for a folio that goes on to stage (c): it is
+ * locked, and *@unmappedp says whether this call unmapped it, so that its TLB
+ * flush may be pending. Any other step says how the folio ends, see
+ * reclaim_folio_settle(). *@nr_pagesp is the number of pages that the scan
+ * counts for the folio.
+ */
+static __always_inline enum reclaim_step
+reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
+		      unsigned int *nr_pagesp, bool *unmappedp)
+{
+	struct list_head *folio_list = l->folio_list;
+	bool ignore_references = l->ignore_references;
+	enum folio_references references = FOLIOREF_RECLAIM;
+	struct pglist_data *pgdat = l->pgdat;
+	struct reclaim_stat *stat = l->stat;
+	struct scan_control *sc = l->sc;
+	struct address_space *mapping;
+	unsigned int nr_pages = 0;
+	enum reclaim_step step;
+	bool dirty, writeback;
+	bool unmapped = false;
+
+	if (!folio_trylock(folio))
+		goto keep;
+
+	if (folio_contain_hwpoisoned_page(folio)) {
+		/*
+		 * unmap_poisoned_folio() can't handle large
+		 * folio, just skip it. memory_failure() will
+		 * handle it if the UCE is triggered again.
+		 */
+		if (folio_test_large(folio))
+			goto keep_locked;
+
+		unmap_poisoned_folio(folio, folio_pfn(folio), false);
+		folio_unlock(folio);
+		folio_put(folio);
+		step = RECLAIM_STEP_DONE;
+		goto out;
+	}
+
+	VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+
+	nr_pages = folio_nr_pages(folio);
+
+	/* Account the number of base pages */
+	sc->nr_scanned += nr_pages;
+
+	if (unlikely(!folio_evictable(folio)))
+		goto activate_locked;
+
+	if (!sc->may_unmap && folio_mapped(folio))
+		goto keep_locked;
+
+	/*
+	 * The number of dirty pages determines if a node is marked
+	 * reclaim_congested. kswapd will stall and start writing
+	 * folios if the tail of the LRU is all dirty unqueued folios.
+	 */
+	folio_check_dirty_writeback(folio, &dirty, &writeback);
+	if (dirty || writeback)
+		stat->nr_dirty += nr_pages;
+
+	if (dirty && !writeback)
+		stat->nr_unqueued_dirty += nr_pages;
+
+	/*
+	 * Treat this folio as congested if folios are cycling
+	 * through the LRU so quickly that the folios marked
+	 * for immediate reclaim are making it to the end of
+	 * the LRU a second time.
+	 */
+	if (writeback && folio_test_reclaim(folio))
+		stat->nr_congested += nr_pages;
+
+	/*
+	 * If a folio at the tail of the LRU is under writeback, there
+	 * are three cases to consider.
+	 *
+	 * 1) If reclaim is encountering an excessive number
+	 *    of folios under writeback and this folio has both
+	 *    the writeback and reclaim flags set, then it
+	 *    indicates that folios are being queued for I/O but
+	 *    are being recycled through the LRU before the I/O
+	 *    can complete. Waiting on the folio itself risks an
+	 *    indefinite stall if it is impossible to writeback
+	 *    the folio due to I/O error or disconnected storage
+	 *    so instead note that the LRU is being scanned too
+	 *    quickly and the caller can stall after the folio
+	 *    list has been processed.
+	 *
+	 * 2) Global or new memcg reclaim encounters a folio that is
+	 *    not marked for immediate reclaim, or the caller does not
+	 *    have __GFP_FS (or __GFP_IO if it's simply going to swap,
+	 *    not to fs), or the folio belongs to a mapping where
+	 *    waiting on writeback during reclaim may lead to a deadlock.
+	 *    In this case mark the folio for immediate reclaim and
+	 *    continue scanning.
+	 *
+	 *    Require may_enter_fs() because we would wait on fs, which
+	 *    may not have submitted I/O yet. And the loop driver might
+	 *    enter reclaim, and deadlock if it waits on a folio for
+	 *    which it is needed to do the write (loop masks off
+	 *    __GFP_IO|__GFP_FS for this reason); but more thought
+	 *    would probably show more reasons.
+	 *
+	 * 3) Legacy memcg encounters a folio that already has the
+	 *    reclaim flag set. memcg does not have any dirty folio
+	 *    throttling so we could easily OOM just because too many
+	 *    folios are in writeback and there is nothing else to
+	 *    reclaim. Wait for the writeback to complete.
+	 *
+	 * In cases 1) and 2) we activate the folios to get them out of
+	 * the way while we continue scanning for clean folios on the
+	 * inactive list and refilling from the active list. The
+	 * observation here is that waiting for disk writes is more
+	 * expensive than potentially causing reloads down the line.
+	 * Since they're marked for immediate reclaim, they won't put
+	 * memory pressure on the cache working set any longer than it
+	 * takes to write them to disk.
+	 */
+	if (folio_test_writeback(folio)) {
+		mapping = folio_mapping(folio);
+
+		/* Case 1 above */
+		if (current_is_kswapd() &&
+		    folio_test_reclaim(folio) &&
+		    test_bit(PGDAT_WRITEBACK, &pgdat->flags)) {
+			stat->nr_immediate += nr_pages;
+			goto activate_locked;
+
+		/* Case 2 above */
+		} else if (writeback_throttling_sane(sc) ||
+		    !folio_test_reclaim(folio) ||
+		    !may_enter_fs(folio, sc->gfp_mask) ||
+		    (mapping &&
+		     mapping_writeback_may_deadlock_on_reclaim(mapping))) {
+			/*
+			 * This is slightly racy -
+			 * folio_end_writeback() might have
+			 * just cleared the reclaim flag, then
+			 * setting the reclaim flag here ends up
+			 * interpreted as the readahead flag - but
+			 * that does not matter enough to care.
+			 * What we do want is for this folio to
+			 * have the reclaim flag set next time
+			 * memcg reclaim reaches the tests above,
+			 * so it will then wait for writeback to
+			 * avoid OOM; and it's also appropriate
+			 * in global reclaim.
+			 */
+			folio_set_reclaim(folio);
+			stat->nr_writeback += nr_pages;
+			goto activate_locked;
+
+		/* Case 3 above */
+		} else {
+			folio_unlock(folio);
+			/*
+			 * Don't wait for writeback while keeping
+			 * staged folios locked.
+			 */
+			reclaim_list_unlock(l);
+			folio_wait_writeback(folio);
+			/* then go back and try same folio again */
+			list_add_tail(&folio->lru, folio_list);
+			step = RECLAIM_STEP_DONE;
+			goto out;
+		}
+	}
+
+	if (!ignore_references)
+		references = folio_check_references(folio, sc);
+
+	switch (references) {
+	case FOLIOREF_ACTIVATE:
+		goto activate_locked;
+	case FOLIOREF_KEEP:
+		stat->nr_ref_keep += nr_pages;
+		goto keep_locked;
+	case FOLIOREF_RECLAIM:
+		; /* try to reclaim the folio below */
+	}
+
+	/*
+	 * Before reclaiming the folio, try to relocate
+	 * its contents to another node.
+	 */
+	if (l->do_demote_pass &&
+	    (thp_migration_supported() || !folio_test_large(folio))) {
+		step = RECLAIM_STEP_DEMOTE;
+		goto out;
+	}
+
+	/*
+	 * Anonymous process memory has backing store?
+	 * Try to allocate it some swap space here.
+	 * Lazyfree folio could be freed directly
+	 */
+	if (folio_test_anon(folio) && folio_test_swapbacked(folio) &&
+			!folio_test_swapcache(folio)) {
+		int ret;
+
+		if (!(sc->gfp_mask & __GFP_IO))
+			goto keep_locked;
+		if (folio_maybe_dma_pinned(folio))
+			goto keep_locked;
+		if (folio_test_large(folio)) {
+			/* cannot split folio, skip it */
+			if (folio_expected_ref_count(folio) !=
+			    folio_ref_count(folio) - 1)
+				goto activate_locked;
+			/*
+			 * Split partially mapped folios right away.
+			 * We can free the unmapped pages without IO.
+			 */
+			if (data_race(!list_empty(&folio->_deferred_list) &&
+			    folio_test_partially_mapped(folio)) &&
+			    split_folio_to_list(folio, folio_list))
+				goto activate_locked;
+		}
+		ret = reclaim_folio_alloc_swap(l, folio);
+		if (ret) {
+			int __maybe_unused order = folio_order(folio);
+
+			if (!folio_test_large(folio))
+				goto activate_locked_split;
+			if (ret != -E2BIG)
+				goto activate_locked;
+			/* Fallback to swap normal pages */
+			if (split_folio_to_list(folio, folio_list))
+				goto activate_locked;
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+			if (nr_pages >= HPAGE_PMD_NR) {
+				count_memcg_folio_events(folio,
+					THP_SWPOUT_FALLBACK, 1);
+				count_vm_event(THP_SWPOUT_FALLBACK);
+			}
+#endif
+			count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
+			ret = reclaim_folio_alloc_swap(l, folio);
+			if (ret)
+				goto activate_locked_split;
+		}
+		/*
+		 * Normally the folio will be dirtied in unmap because
+		 * its pte should be dirty. A special case is MADV_FREE
+		 * page. The page's pte could have dirty bit cleared but
+		 * the folio's SwapBacked flag is still set because
+		 * clearing the dirty bit and SwapBacked flag has no
+		 * lock protected. For such folio, unmap will not set
+		 * dirty bit for it, so folio reclaim will not write the
+		 * folio out. This can cause data corruption when the
+		 * folio is swapped in later. Always setting the dirty
+		 * flag for the folio solves the problem.
+		 */
+		folio_mark_dirty(folio);
+	}
+
+	/*
+	 * If the folio was split above, the tail pages will make
+	 * their own pass through this function and be accounted
+	 * then.
+	 */
+	if ((nr_pages > 1) && !folio_test_large(folio)) {
+		sc->nr_scanned -= (nr_pages - 1);
+		nr_pages = 1;
+	}
+
+	/*
+	 * The folio is mapped into the page tables of one or more
+	 * processes. Try to unmap it here.
+	 */
+	if (folio_mapped(folio)) {
+		enum ttu_flags flags = TTU_BATCH_FLUSH;
+		bool was_swapbacked = folio_test_swapbacked(folio);
+
+		if (folio_test_pmd_mappable(folio))
+			flags |= TTU_SPLIT_HUGE_PMD;
+		/*
+		 * Without TTU_SYNC, try_to_unmap will only begin to
+		 * hold PTL from the first present PTE within a large
+		 * folio. Some initial PTEs might be skipped due to
+		 * races with parallel PTE writes in which PTEs can be
+		 * cleared temporarily before being written new present
+		 * values. This will lead to a large folio is still
+		 * mapped while some subpages have been partially
+		 * unmapped after try_to_unmap; TTU_SYNC helps
+		 * try_to_unmap acquire PTL from the first PTE,
+		 * eliminating the influence of temporary PTE values.
+		 */
+		if (folio_test_large(folio))
+			flags |= TTU_SYNC;
+
+		try_to_unmap(folio, flags);
+		unmapped = true;
+		if (folio_mapped(folio)) {
+			stat->nr_unmap_fail += nr_pages;
+			if (!was_swapbacked &&
+			    folio_test_swapbacked(folio))
+				stat->nr_lazyfree_fail += nr_pages;
+		}
+	}
+
+	step = RECLAIM_STEP_STAGE;
+	goto out;
+
+activate_locked_split:
+	/*
+	 * The tail pages that are failed to add into swap cache
+	 * reach here.  Fixup nr_scanned and nr_pages.
+	 */
+	if (nr_pages > 1) {
+		sc->nr_scanned -= (nr_pages - 1);
+		nr_pages = 1;
+	}
+activate_locked:
+	step = RECLAIM_STEP_ACTIVATE;
+	goto out;
+keep_locked:
+	step = RECLAIM_STEP_KEEP_LOCKED;
+	goto out;
+keep:
+	step = RECLAIM_STEP_KEEP;
+out:
+	*nr_pagesp = nr_pages;
+	*unmappedp = unmapped;
+	return step;
 }
 
 /*
@@ -1624,6 +1979,8 @@ reclaim_folio_settle(struct reclaim_list *l, struct folio *folio,
 	struct scan_control *sc = l->sc;
 
 	switch (step) {
+	case RECLAIM_STEP_DONE:
+		return;
 	case RECLAIM_STEP_DEMOTE:
 		list_add(&folio->lru, &l->demote_folios);
 		folio_unlock(folio);
@@ -1684,17 +2041,12 @@ retry:
 	 * folios of that batch, before we pre-process more folios.
 	 *
 	 * Once all lists are empty, we are done.
-	 *
-	 * TODO: the stages of this algorithm should be cleanly separated.
 	 */
 	while (!list_empty(folio_list) || !staged_folios_empty(&l.staged)) {
 		enum reclaim_step step;
-		struct address_space *mapping;
+		unsigned int nr_pages;
 		struct folio *folio;
-		enum folio_references references = FOLIOREF_RECLAIM;
-		bool dirty, writeback;
-		bool unmapped = false;
-		unsigned int nr_pages = 0;
+		bool unmapped;
 
 		cond_resched();
 
@@ -1702,312 +2054,17 @@ retry:
 		if (folio) {
 			nr_pages = folio_nr_pages(folio);
 			step = reclaim_folio_reclaim(&l, folio, &nr_pages);
-			goto out;
-		}
+		} else {
+			folio = lru_to_folio(folio_list);
+			list_del(&folio->lru);
 
-		folio = lru_to_folio(folio_list);
-		list_del(&folio->lru);
-
-		if (!folio_trylock(folio))
-			goto keep;
-
-		if (folio_contain_hwpoisoned_page(folio)) {
-			/*
-			 * unmap_poisoned_folio() can't handle large
-			 * folio, just skip it. memory_failure() will
-			 * handle it if the UCE is triggered again.
-			 */
-			if (folio_test_large(folio))
-				goto keep_locked;
-
-			unmap_poisoned_folio(folio, folio_pfn(folio), false);
-			folio_unlock(folio);
-			folio_put(folio);
-			continue;
-		}
-
-		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
-
-		nr_pages = folio_nr_pages(folio);
-
-		/* Account the number of base pages */
-		sc->nr_scanned += nr_pages;
-
-		if (unlikely(!folio_evictable(folio)))
-			goto activate_locked;
-
-		if (!sc->may_unmap && folio_mapped(folio))
-			goto keep_locked;
-
-		/*
-		 * The number of dirty pages determines if a node is marked
-		 * reclaim_congested. kswapd will stall and start writing
-		 * folios if the tail of the LRU is all dirty unqueued folios.
-		 */
-		folio_check_dirty_writeback(folio, &dirty, &writeback);
-		if (dirty || writeback)
-			stat->nr_dirty += nr_pages;
-
-		if (dirty && !writeback)
-			stat->nr_unqueued_dirty += nr_pages;
-
-		/*
-		 * Treat this folio as congested if folios are cycling
-		 * through the LRU so quickly that the folios marked
-		 * for immediate reclaim are making it to the end of
-		 * the LRU a second time.
-		 */
-		if (writeback && folio_test_reclaim(folio))
-			stat->nr_congested += nr_pages;
-
-		/*
-		 * If a folio at the tail of the LRU is under writeback, there
-		 * are three cases to consider.
-		 *
-		 * 1) If reclaim is encountering an excessive number
-		 *    of folios under writeback and this folio has both
-		 *    the writeback and reclaim flags set, then it
-		 *    indicates that folios are being queued for I/O but
-		 *    are being recycled through the LRU before the I/O
-		 *    can complete. Waiting on the folio itself risks an
-		 *    indefinite stall if it is impossible to writeback
-		 *    the folio due to I/O error or disconnected storage
-		 *    so instead note that the LRU is being scanned too
-		 *    quickly and the caller can stall after the folio
-		 *    list has been processed.
-		 *
-		 * 2) Global or new memcg reclaim encounters a folio that is
-		 *    not marked for immediate reclaim, or the caller does not
-		 *    have __GFP_FS (or __GFP_IO if it's simply going to swap,
-		 *    not to fs), or the folio belongs to a mapping where
-		 *    waiting on writeback during reclaim may lead to a deadlock.
-		 *    In this case mark the folio for immediate reclaim and
-		 *    continue scanning.
-		 *
-		 *    Require may_enter_fs() because we would wait on fs, which
-		 *    may not have submitted I/O yet. And the loop driver might
-		 *    enter reclaim, and deadlock if it waits on a folio for
-		 *    which it is needed to do the write (loop masks off
-		 *    __GFP_IO|__GFP_FS for this reason); but more thought
-		 *    would probably show more reasons.
-		 *
-		 * 3) Legacy memcg encounters a folio that already has the
-		 *    reclaim flag set. memcg does not have any dirty folio
-		 *    throttling so we could easily OOM just because too many
-		 *    folios are in writeback and there is nothing else to
-		 *    reclaim. Wait for the writeback to complete.
-		 *
-		 * In cases 1) and 2) we activate the folios to get them out of
-		 * the way while we continue scanning for clean folios on the
-		 * inactive list and refilling from the active list. The
-		 * observation here is that waiting for disk writes is more
-		 * expensive than potentially causing reloads down the line.
-		 * Since they're marked for immediate reclaim, they won't put
-		 * memory pressure on the cache working set any longer than it
-		 * takes to write them to disk.
-		 */
-		if (folio_test_writeback(folio)) {
-			mapping = folio_mapping(folio);
-
-			/* Case 1 above */
-			if (current_is_kswapd() &&
-			    folio_test_reclaim(folio) &&
-			    test_bit(PGDAT_WRITEBACK, &pgdat->flags)) {
-				stat->nr_immediate += nr_pages;
-				goto activate_locked;
-
-			/* Case 2 above */
-			} else if (writeback_throttling_sane(sc) ||
-			    !folio_test_reclaim(folio) ||
-			    !may_enter_fs(folio, sc->gfp_mask) ||
-			    (mapping &&
-			     mapping_writeback_may_deadlock_on_reclaim(mapping))) {
-				/*
-				 * This is slightly racy -
-				 * folio_end_writeback() might have
-				 * just cleared the reclaim flag, then
-				 * setting the reclaim flag here ends up
-				 * interpreted as the readahead flag - but
-				 * that does not matter enough to care.
-				 * What we do want is for this folio to
-				 * have the reclaim flag set next time
-				 * memcg reclaim reaches the tests above,
-				 * so it will then wait for writeback to
-				 * avoid OOM; and it's also appropriate
-				 * in global reclaim.
-				 */
-				folio_set_reclaim(folio);
-				stat->nr_writeback += nr_pages;
-				goto activate_locked;
-
-			/* Case 3 above */
-			} else {
-				folio_unlock(folio);
-				/*
-				 * Don't wait for writeback while keeping
-				 * staged folios locked.
-				 */
-				staged_folios_flush(&l.staged);
-				folio_wait_writeback(folio);
-				/* then go back and try same folio again */
-				list_add_tail(&folio->lru, folio_list);
+			step = reclaim_folio_prepare(&l, folio, &nr_pages,
+						     &unmapped);
+			if (step == RECLAIM_STEP_STAGE) {
+				staged_folios_add(&l.staged, folio, unmapped);
 				continue;
 			}
 		}
-
-		if (!ignore_references)
-			references = folio_check_references(folio, sc);
-
-		switch (references) {
-		case FOLIOREF_ACTIVATE:
-			goto activate_locked;
-		case FOLIOREF_KEEP:
-			stat->nr_ref_keep += nr_pages;
-			goto keep_locked;
-		case FOLIOREF_RECLAIM:
-			; /* try to reclaim the folio below */
-		}
-
-		/*
-		 * Before reclaiming the folio, try to relocate
-		 * its contents to another node.
-		 */
-		if (l.do_demote_pass &&
-		    (thp_migration_supported() || !folio_test_large(folio))) {
-			step = RECLAIM_STEP_DEMOTE;
-			goto out;
-		}
-
-		/*
-		 * Anonymous process memory has backing store?
-		 * Try to allocate it some swap space here.
-		 * Lazyfree folio could be freed directly
-		 */
-		if (folio_test_anon(folio) && folio_test_swapbacked(folio) &&
-				!folio_test_swapcache(folio)) {
-			int ret;
-
-			if (!(sc->gfp_mask & __GFP_IO))
-				goto keep_locked;
-			if (folio_maybe_dma_pinned(folio))
-				goto keep_locked;
-			if (folio_test_large(folio)) {
-				/* cannot split folio, skip it */
-				if (folio_expected_ref_count(folio) !=
-				    folio_ref_count(folio) - 1)
-					goto activate_locked;
-				/*
-				 * Split partially mapped folios right away.
-				 * We can free the unmapped pages without IO.
-				 */
-				if (data_race(!list_empty(&folio->_deferred_list) &&
-				    folio_test_partially_mapped(folio)) &&
-				    split_folio_to_list(folio, folio_list))
-					goto activate_locked;
-			}
-			ret = staged_folios_alloc_swap(&l.staged, folio);
-			if (ret) {
-				int __maybe_unused order = folio_order(folio);
-
-				if (!folio_test_large(folio))
-					goto activate_locked_split;
-				if (ret != -E2BIG)
-					goto activate_locked;
-				/* Fallback to swap normal pages */
-				if (split_folio_to_list(folio, folio_list))
-					goto activate_locked;
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-				if (nr_pages >= HPAGE_PMD_NR) {
-					count_memcg_folio_events(folio,
-						THP_SWPOUT_FALLBACK, 1);
-					count_vm_event(THP_SWPOUT_FALLBACK);
-				}
-#endif
-				count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-				if (staged_folios_alloc_swap(&l.staged, folio))
-					goto activate_locked_split;
-			}
-			/*
-			 * Normally the folio will be dirtied in unmap because
-			 * its pte should be dirty. A special case is MADV_FREE
-			 * page. The page's pte could have dirty bit cleared but
-			 * the folio's SwapBacked flag is still set because
-			 * clearing the dirty bit and SwapBacked flag has no
-			 * lock protected. For such folio, unmap will not set
-			 * dirty bit for it, so folio reclaim will not write the
-			 * folio out. This can cause data corruption when the
-			 * folio is swapped in later. Always setting the dirty
-			 * flag for the folio solves the problem.
-			 */
-			folio_mark_dirty(folio);
-		}
-
-		/*
-		 * If the folio was split above, the tail pages will make
-		 * their own pass through this function and be accounted
-		 * then.
-		 */
-		if ((nr_pages > 1) && !folio_test_large(folio)) {
-			sc->nr_scanned -= (nr_pages - 1);
-			nr_pages = 1;
-		}
-
-		/*
-		 * The folio is mapped into the page tables of one or more
-		 * processes. Try to unmap it here.
-		 */
-		if (folio_mapped(folio)) {
-			enum ttu_flags flags = TTU_BATCH_FLUSH;
-			bool was_swapbacked = folio_test_swapbacked(folio);
-
-			if (folio_test_pmd_mappable(folio))
-				flags |= TTU_SPLIT_HUGE_PMD;
-			/*
-			 * Without TTU_SYNC, try_to_unmap will only begin to
-			 * hold PTL from the first present PTE within a large
-			 * folio. Some initial PTEs might be skipped due to
-			 * races with parallel PTE writes in which PTEs can be
-			 * cleared temporarily before being written new present
-			 * values. This will lead to a large folio is still
-			 * mapped while some subpages have been partially
-			 * unmapped after try_to_unmap; TTU_SYNC helps
-			 * try_to_unmap acquire PTL from the first PTE,
-			 * eliminating the influence of temporary PTE values.
-			 */
-			if (folio_test_large(folio))
-				flags |= TTU_SYNC;
-
-			try_to_unmap(folio, flags);
-			unmapped = true;
-			if (folio_mapped(folio)) {
-				stat->nr_unmap_fail += nr_pages;
-				if (!was_swapbacked &&
-				    folio_test_swapbacked(folio))
-					stat->nr_lazyfree_fail += nr_pages;
-			}
-		}
-
-		staged_folios_add(&l.staged, folio, unmapped);
-		continue;
-
-activate_locked_split:
-		/*
-		 * The tail pages that are failed to add into swap cache
-		 * reach here.  Fixup nr_scanned and nr_pages.
-		 */
-		if (nr_pages > 1) {
-			sc->nr_scanned -= (nr_pages - 1);
-			nr_pages = 1;
-		}
-activate_locked:
-		step = RECLAIM_STEP_ACTIVATE;
-		goto out;
-keep_locked:
-		step = RECLAIM_STEP_KEEP_LOCKED;
-		goto out;
-keep:
-		step = RECLAIM_STEP_KEEP;
-out:
 		reclaim_folio_settle(&l, folio, step, nr_pages);
 	}
 	/* 'folio_list' is always empty here */
