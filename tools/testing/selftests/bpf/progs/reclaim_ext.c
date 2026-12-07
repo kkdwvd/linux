@@ -5,8 +5,10 @@
  * cgroup, and counts what came. See prog_tests/reclaim_ext.c.
  */
 #include <vmlinux.h>
+#include <errno.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "bpf_misc.h"
 #include "bpf_experimental.h"
 
@@ -1319,3 +1321,298 @@ SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_ext_refused = {
 	.list = (void *)list_refused,
 };
+
+/*
+ * BPF kthreads as executor and worker. kt_start() creates the thread of a queue: its body
+ * is code of that program, which names list_kt() and kt_post() with __coro_prog(). A thread
+ * waits for work in bpf_task_park(), with no continuation in its hands and outside a round.
+ * The code that gives it work wakes it with bpf_task_wake(): the kernel wakes nobody.
+ *
+ * kt_post() gives a request to the worker thread. The worker runs its scan, whose lists
+ * enter list_kt() in the worker. Each folio waits in "prepare" for its batch and goes to the
+ * executor thread, which writes it.
+ */
+enum {
+	KT_EXEC,	/* serves the queue "exec" of kt_exec_key */
+	KT_SCAN,	/* serves the queue "scan" of kt_scan_key */
+	KT_NR,
+};
+
+/* Longer than the test waits, so that a wake that is lost fails the test. */
+#define KT_PARK_NS	(10ULL * 1000 * 1000 * 1000)
+
+struct kt_slot {
+	struct task_struct __kptr *task;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, KT_NR);
+	__type(key, __u32);
+	__type(value, struct kt_slot);
+} kt_threads SEC(".maps");
+
+/* The context of kt_start() and kt_stop(). */
+struct kt_args {
+	__u32 idx;
+};
+
+__u32 kt_exec_key = 4, kt_scan_key = 12;
+/* The thread of each queue as its body read it, and the task that ran its continuations. */
+__u32 kt_tids[KT_NR], kt_ran_tid[KT_NR];
+__u64 kt_enqueued, kt_declined, kt_wrote, kt_destroyed, kt_parked[KT_NR];
+__u64 kt_scan_ran, kt_scan_freed, kt_scan_destroyed, kt_scan_destroyed_asked;
+/* Nobody wakes a thread: what goes to its key waits while it is parked. */
+bool kt_no_wake;
+/* Set by the test: the scanning task waits this long once, after it gave a folio away. */
+__u64 kt_stall_ns;
+/* What the keeper gave back, by cause: folios of the path of a folio, and requests. */
+__u64 kt_back[2][8];
+
+static __always_inline void kt_wake(__u32 idx)
+{
+	struct kt_slot *slot = bpf_map_lookup_elem(&kt_threads, &idx);
+	struct task_struct *task;
+
+	if (!slot)
+		return;
+	bpf_rcu_read_lock();
+	task = slot->task;
+	if (task)
+		bpf_task_wake(task, 0);
+	bpf_rcu_read_unlock();
+}
+
+static __noinline __used void kt_destroy(void *frame)
+{
+	__sync_fetch_and_add(&kt_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+/* In the executor thread: the write. */
+static __noinline __used void kt_write(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	kt_ran_tid[KT_EXEC] = bpf_get_current_pid_tgid();
+	__sync_fetch_and_add(&kt_wrote, 1);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+/* In the scanning task, which is the worker thread, inside bpf_reclaim_prepare_all(). */
+static __noinline __used void kt_ready(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	((__u64 *)frame)[0] = (__u64)kt_write;
+	if (bpf_reclaim_enqueue(frame, kt_exec_key)) {
+		__u64 ns = kt_stall_ns;
+
+		__sync_fetch_and_add(&kt_enqueued, 1);
+		if (!kt_no_wake)
+			kt_wake(KT_EXEC);
+		kt_stall_ns = 0;
+		stall(ns);
+		return;
+	}
+	__sync_fetch_and_add(&kt_declined, 1);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_kt, struct bpf_reclaim_list *list)
+{
+	walk_batched(list, kt_ready, kt_destroy, true, 64);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_kt = {
+	.list = (void *)list_kt,
+};
+
+/* The body of the executor thread: rounds while the queue has folios, and a park between. */
+static int kt_serve_exec(__u64 arg)
+{
+	struct bpf_reclaim_round *round;
+	struct bpf_reclaim_cont *cont;
+	int i, n;
+
+	kt_tids[KT_EXEC] = bpf_get_current_pid_tgid();
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (bpf_kthread_should_stop())
+			return 0;
+		round = bpf_reclaim_round_begin();
+		if (!round)
+			return -ENOMEM;
+		n = 0;
+		bpf_for(i, 0, 64) {
+			cont = bpf_reclaim_dequeue(kt_exec_key);
+			if (!cont)
+				break;
+			n++;
+			coro_resume(cont);
+		}
+		bpf_reclaim_round_end(round);
+		if (!n) {
+			kt_parked[KT_EXEC]++;
+			bpf_task_park(KT_PARK_NS, 0);
+		}
+	}
+	return -ETIME;
+}
+
+/* In the worker thread: the scan of the request. */
+static __noinline __used void kt_scan_resume(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	kt_ran_tid[KT_SCAN] = bpf_get_current_pid_tgid();
+	if (bpf_reclaim_scan_run(scan)) {
+		__sync_fetch_and_add(&kt_scan_freed, scan->nr_reclaimed);
+		__sync_fetch_and_add(&kt_scan_ran, 1);
+	}
+	bpf_reclaim_scan_done(scan);
+}
+
+/* The keeper took the request back while it waited for the worker thread. */
+static __noinline __used void kt_scan_destroy(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	__sync_fetch_and_add(&kt_scan_destroyed, 1);
+	__sync_fetch_and_add(&kt_scan_destroyed_asked, scan->nr_to_reclaim);
+	bpf_reclaim_scan_done(scan);
+}
+
+/* The body of the worker thread. */
+static int kt_serve_scan(__u64 arg)
+{
+	struct bpf_reclaim_scan_cont *cont;
+
+	kt_tids[KT_SCAN] = bpf_get_current_pid_tgid();
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (bpf_kthread_should_stop())
+			return 0;
+		cont = bpf_reclaim_scan_dequeue(kt_scan_key);
+		if (!cont) {
+			kt_parked[KT_SCAN]++;
+			bpf_task_park(KT_PARK_NS, 0);
+			continue;
+		}
+		coro_resume(cont);
+	}
+	return -ETIME;
+}
+
+SEC("syscall")
+__coro_prog(list_kt)
+__coro_prog(kt_post)
+int kt_start(struct kt_args *args)
+{
+	struct kt_slot *slot;
+	struct task_struct *task;
+	__u32 idx = args->idx;
+	int ret;
+
+	slot = bpf_map_lookup_elem(&kt_threads, &idx);
+	if (!slot)
+		return -ENOENT;
+	if (idx == KT_EXEC)
+		task = bpf_kthread_create(kt_serve_exec, 0, 0);
+	else
+		task = bpf_kthread_create(kt_serve_scan, 0, 0);
+	if (!task)
+		return -EAGAIN;
+	ret = bpf_kthread_start(task, 0);
+	if (ret) {
+		bpf_kthread_stop(task, 0);
+		bpf_task_release(task);
+		return ret;
+	}
+	task = bpf_kptr_xchg(&slot->task, task);
+	if (task)
+		bpf_task_release(task);
+	return 0;
+}
+
+/* Stop the thread of a queue and wait for it. Returns what its body returned. */
+SEC("syscall")
+int kt_stop(struct kt_args *args)
+{
+	struct kt_slot *slot;
+	struct task_struct *task;
+	__u32 idx = args->idx;
+	int ret;
+
+	slot = bpf_map_lookup_elem(&kt_threads, &idx);
+	if (!slot)
+		return -ENOENT;
+	task = bpf_kptr_xchg(&slot->task, NULL);
+	if (!task)
+		return -ESRCH;
+	ret = bpf_kthread_stop(task, 0);
+	bpf_task_release(task);
+	return ret;
+}
+
+/* A request for the cgroup to the worker thread. Returns 0 if it waits there. */
+SEC("syscall")
+int kt_post(struct scan_args *ctx)
+{
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	__u64 *f;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, ctx->nr_pages, ctx->swappiness, ctx->list);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 3;
+	f = bpf_coro_frame_alloc_scan(24, scan);
+	if (f) {
+		f[0] = (__u64)kt_scan_resume;
+		f[1] = (__u64)kt_scan_destroy;
+		f[2] = (__u64)scan;
+		if (bpf_reclaim_scan_enqueue(f, scan, kt_scan_key)) {
+			if (!kt_no_wake)
+				kt_wake(KT_SCAN);
+			return 0;
+		}
+	}
+	bpf_reclaim_scan_done(scan);
+	return 4;
+}
+
+/*
+ * The keeper says what it gives back and why, for every queue of every path. This counts
+ * what comes back from the queues of reclaim.
+ */
+SEC("tp_btf/bpf_coro_queue_back")
+int BPF_PROG(kt_gone, const struct bpf_coro_queue *q, const struct bpf_coro_instance *inst,
+	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
+{
+	static const char folio_path[] = "reclaim_folio", scan_path[] = "reclaim_scan";
+	char graph[16];
+	__u32 path;
+
+	if (bpf_probe_read_kernel_str(graph, sizeof(graph), BPF_CORE_READ(q, graph, name)) < 0)
+		return 0;
+	if (!bpf_strncmp(graph, sizeof(folio_path), folio_path))
+		path = 0;
+	else if (!bpf_strncmp(graph, sizeof(scan_path), scan_path))
+		path = 1;
+	else
+		return 0;
+	/* The array has a slot for every cause, and a size that is a mask. */
+	__sync_fetch_and_add(&kt_back[path][cause & (ARRAY_SIZE(kt_back[0]) - 1)], 1);
+	return 0;
+}

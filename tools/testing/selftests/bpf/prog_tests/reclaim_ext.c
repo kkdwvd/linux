@@ -2575,6 +2575,271 @@ out:
 	child_stop(&c);
 }
 
+/*
+ * BPF kthreads serve both queues. The worker thread takes the request out and runs its
+ * scan, and the executor thread writes the folios of that scan. Both wait in
+ * bpf_task_park(), and the code that gives them work wakes them: the request was posted
+ * while the worker was parked, and it ran.
+ */
+enum { KT_EXEC, KT_SCAN };
+
+static int kt_run(struct bpf_program *prog, __u32 idx)
+{
+	struct { __u32 idx; } args = { idx };
+
+	return run_prog(prog, &args, sizeof(args));
+}
+
+static void test_kthreads(void)
+{
+	struct scan_args args = { .nr_pages = CHILD_SIZE / page_size / 2, .swappiness = -1 };
+	struct bpf_link *link = NULL;
+	typeof(*ext_stats()) *st;
+	bool exec = false, scan = false;
+	struct child c;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	counts_reset(MODE_NATIVE);
+	skel->bss->kt_enqueued = skel->bss->kt_declined = skel->bss->kt_wrote = 0;
+	skel->bss->kt_destroyed = skel->bss->kt_scan_ran = skel->bss->kt_scan_freed = 0;
+	skel->bss->kt_scan_destroyed = skel->bss->kt_scan_destroyed_asked = 0;
+	memset(skel->bss->kt_parked, 0, sizeof(skel->bss->kt_parked));
+	memset(skel->bss->kt_ran_tid, 0, sizeof(skel->bss->kt_ran_tid));
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_kt);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	exec = ASSERT_OK(kt_run(skel->progs.kt_start, KT_EXEC), "start the executor");
+	scan = ASSERT_OK(kt_run(skel->progs.kt_start, KT_SCAN), "start the worker");
+	if (!exec || !scan)
+		goto out;
+	/* Both threads find nothing and park. */
+	ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_EXEC], 1), "the executor parked");
+	ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_SCAN], 1), "the worker parked");
+	usleep(20000);
+	ASSERT_EQ(skel->bss->entries, 0, "no work, no folio");
+	if (!ASSERT_EQ(run_prog(skel->progs.kt_post, &args, sizeof(args)), 0, "kt_post"))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->kt_scan_ran, 1), "the worker ran the scan");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->kt_scan_freed, 0, "the scan reclaimed");
+	ASSERT_GT(skel->bss->entries, 0, "folios entered in the worker");
+	ASSERT_EQ(skel->bss->kt_ran_tid[KT_SCAN], skel->bss->kt_tids[KT_SCAN], "the worker thread");
+	ASSERT_GT(skel->bss->kt_wrote, 0, "the executor wrote");
+	ASSERT_EQ(skel->bss->kt_ran_tid[KT_EXEC], skel->bss->kt_tids[KT_EXEC], "the executor thread");
+	ASSERT_NEQ(skel->bss->kt_tids[KT_EXEC], skel->bss->kt_tids[KT_SCAN], "two threads");
+	ASSERT_EQ(st->enqueued, skel->bss->kt_enqueued, "enqueued");
+	/* Every folio that went to the executor ran its continuation there or was taken back. */
+	ASSERT_EQ(skel->bss->kt_wrote + st->taken_back + st->expired, skel->bss->kt_enqueued,
+		  "written or taken back");
+	ASSERT_EQ(skel->bss->kt_scan_destroyed, 0, "no request taken back");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "kthreads: %llu entries, %llu enqueued %llu declined, %llu written by "
+			"the executor, %llu taken back, %llu expired, %llu destroyed, parks %llu "
+			"executor %llu worker, %llu pages reclaimed\n", skel->bss->entries,
+			skel->bss->kt_enqueued, skel->bss->kt_declined, skel->bss->kt_wrote,
+			st->taken_back, st->expired, skel->bss->kt_destroyed,
+			skel->bss->kt_parked[KT_EXEC], skel->bss->kt_parked[KT_SCAN],
+			skel->bss->kt_scan_freed);
+out:
+	/* A thread that is stopped returns what its body returned. */
+	if (exec)
+		ASSERT_OK(kt_run(skel->progs.kt_stop, KT_EXEC), "stop the executor");
+	if (scan)
+		ASSERT_OK(kt_run(skel->progs.kt_stop, KT_SCAN), "stop the worker");
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
+ * The BPF kthread that serves a key ends while work waits there. A thread that found its key
+ * empty and parked is the server of the key, and nobody wakes it here. When it ends, the
+ * keeper gives back what waits at once, with the end of the server as the cause, and does
+ * not wait for the lease. What comes back counts as expired, as after a lease, and the key
+ * takes nothing until a thread asks it again.
+ *
+ * A request waits in "scan" for a worker thread. The keeper takes it back and runs the
+ * destroy function of its frame, which hands the request back, and no scan runs for it. The
+ * key declines the next request. The next thread asks the key, and runs the scan of the
+ * request that comes after that.
+ *
+ * A folio waits in "exec" for an executor thread while its scan is held up for 10 ms, far
+ * below the lease. A thread of the test stops the executor in that time. The scan gets the
+ * folio back at its join and runs the destroy function of the frame.
+ *
+ * A guest that is slow shows the lease of "scan" instead, or the join of the scan of the
+ * folio comes first. The test tries again then, five times.
+ */
+/* Mirrors enum bpf_coro_queue_cause. */
+enum { CAUSE_LEASE, CAUSE_CLOSE, CAUSE_DROP, CAUSE_REFUSED, CAUSE_SERVER };
+/* The rows of kt_back[] of progs/reclaim_ext.c. */
+enum { BACK_FOLIO, BACK_SCAN };
+
+struct kt_stopper {
+	__u64 enqueued;
+	int err;
+};
+
+/* Stop the executor thread as soon as a folio waits for it, or after 5 s. */
+static void *kt_stopper(void *arg)
+{
+	struct { __u32 idx; } args = { KT_EXEC };
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .ctx_in = &args, .ctx_size_in = sizeof(args));
+	struct kt_stopper *s = arg;
+	int i;
+
+	pin(nr_cpus > 2 ? 2 : nr_cpus - 1);
+	for (i = 0; i < 100000 && *(volatile __u64 *)&skel->bss->kt_enqueued == s->enqueued; i++)
+		usleep(50);
+	s->err = bpf_prog_test_run_opts(bpf_program__fd(skel->progs.kt_stop), &opts) ?: opts.retval;
+	return NULL;
+}
+
+static void test_kthread_end(void)
+{
+	struct scan_args args = { .nr_pages = 1000, .swappiness = -1 };
+	typeof(skel->bss->kt_back[0]) *back = skel->bss->kt_back;
+	struct bpf_link *link = NULL, *tp = NULL;
+	typeof(*ext_stats()) *st = NULL;
+	bool scan = false, exec = false;
+	__u64 t0, waited = 0;
+	pthread_t thread;
+	struct child c;
+	int i, n, err;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	counts_reset(MODE_NATIVE);
+	skel->bss->kt_enqueued = skel->bss->kt_declined = skel->bss->kt_wrote = 0;
+	skel->bss->kt_destroyed = skel->bss->kt_scan_ran = skel->bss->kt_scan_freed = 0;
+	skel->bss->kt_scan_destroyed = skel->bss->kt_scan_destroyed_asked = 0;
+	memset(skel->bss->kt_parked, 0, sizeof(skel->bss->kt_parked));
+	memset(skel->bss->kt_back, 0, sizeof(skel->bss->kt_back));
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_kt);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	tp = bpf_program__attach(skel->progs.kt_gone);
+	if (!ASSERT_OK_PTR(tp, "attach the tracepoint"))
+		goto out;
+	skel->bss->kt_no_wake = true;
+
+	/* A request, and the end of the worker thread. */
+	for (i = 0; i < 5; i++) {
+		scan = ASSERT_OK(kt_run(skel->progs.kt_start, KT_SCAN), "start the worker");
+		if (!scan)
+			goto out;
+		/* A thread parks once: the stop wakes it, and it returns. */
+		if (!ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_SCAN], i + 1), "the worker parked"))
+			goto out;
+		t0 = now_ns();
+		if (!ASSERT_EQ(run_prog(skel->progs.kt_post, &args, sizeof(args)), 0, "kt_post"))
+			goto out;
+		scan = false;
+		if (!ASSERT_OK(kt_run(skel->progs.kt_stop, KT_SCAN), "stop the worker"))
+			goto out;
+		/* The work of the key hands the request back. */
+		for (n = 0; n < 10000; n++) {
+			st = ext_stats();
+			if (st->requests_handed_back > i)
+				break;
+			usleep(100);
+		}
+		waited = now_ns() - t0;
+		if (!ASSERT_EQ(st->requests_handed_back, i + 1, "handed back"))
+			goto out;
+		if (back[BACK_SCAN][CAUSE_SERVER])
+			break;
+	}
+	if (!ASSERT_LT(i, 5, "the worker ended before the lease"))
+		goto out;
+	ASSERT_EQ(back[BACK_SCAN][CAUSE_SERVER], 1, "given back for the end of the server");
+	ASSERT_EQ(back[BACK_SCAN][CAUSE_LEASE], i, "and for the lease before");
+	ASSERT_EQ(st->requests_expired, i + 1, "expired, by either cause");
+	/* The keeper ran the destroy function of each request that it took back. */
+	ASSERT_TRUE(reaches(&skel->bss->kt_scan_destroyed, i + 1), "a destroy function for each");
+	st = ext_stats();
+	ASSERT_EQ(st->requests_destroyed, i + 1, "counted");
+	ASSERT_EQ(skel->bss->kt_scan_destroyed_asked, (i + 1) * args.nr_pages,
+		  "with the requests as they were posted");
+	ASSERT_EQ(skel->bss->kt_scan_ran, 0, "no scan");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "kthread_end: request handed back %.1f ms after it was made, try %d\n",
+			waited / 1e6, i + 1);
+	/* The key is stalled: it declines, and the program ends its request. */
+	ASSERT_EQ(run_prog(skel->progs.kt_post, &args, sizeof(args)), 4, "declined while stalled");
+	/* The next thread asks, which ends the stall, and parks. It is woken for its request. */
+	scan = ASSERT_OK(kt_run(skel->progs.kt_start, KT_SCAN), "start the next worker");
+	if (!scan ||
+	    !ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_SCAN], i + 2), "the next worker parked"))
+		goto out;
+	skel->bss->kt_no_wake = false;
+	if (!ASSERT_EQ(run_prog(skel->progs.kt_post, &args, sizeof(args)), 0, "kt_post"))
+		goto out;
+	ASSERT_TRUE(reaches(&skel->bss->kt_scan_ran, 1), "the next worker ran the scan");
+	skel->bss->kt_no_wake = true;
+	scan = false;
+	if (!ASSERT_OK(kt_run(skel->progs.kt_stop, KT_SCAN), "stop the next worker"))
+		goto out;
+	st = ext_stats();
+	ASSERT_EQ(st->requests_handed_back, i + 1, "none handed back since");
+	ASSERT_EQ(skel->bss->kt_scan_destroyed, i + 1, "and none destroyed");
+
+	/* A folio, and the end of the executor thread. */
+	args.nr_pages = 512;
+	for (i = 0; i < 5; i++) {
+		struct kt_stopper stopper = { .enqueued = skel->bss->kt_enqueued, .err = -1 };
+		__u64 server = back[BACK_FOLIO][CAUSE_SERVER];
+
+		exec = ASSERT_OK(kt_run(skel->progs.kt_start, KT_EXEC), "start the executor");
+		if (!exec ||
+		    !ASSERT_TRUE(reaches(&skel->bss->kt_parked[KT_EXEC], i + 1), "the executor parked"))
+			goto out;
+		skel->bss->kt_stall_ns = 10 * 1000 * 1000;
+		if (!ASSERT_OK(pthread_create(&thread, NULL, kt_stopper, &stopper), "pthread_create"))
+			goto out;
+		err = run_prog(skel->progs.scan, &args, sizeof(args));
+		pthread_join(thread, NULL);
+		exec = false;
+		if (!ASSERT_EQ(err, 0, "scan") || !ASSERT_OK(stopper.err, "stop the executor"))
+			goto out;
+		if (back[BACK_FOLIO][CAUSE_SERVER] > server)
+			break;
+	}
+	if (!ASSERT_LT(i, 5, "the executor ended while a folio waited"))
+		goto out;
+	st = ext_stats();
+	ASSERT_EQ(st->expired, back[BACK_FOLIO][CAUSE_SERVER] + back[BACK_FOLIO][CAUSE_LEASE],
+		  "expired, by either cause");
+	/* No executor was woken. Every folio came back from the keeper or at a join. */
+	ASSERT_EQ(skel->bss->kt_wrote, 0, "no executor wrote");
+	ASSERT_EQ(st->taken_back + st->expired, skel->bss->kt_enqueued, "every folio came back");
+	ASSERT_EQ(skel->bss->kt_destroyed, st->unprepared + st->taken_back + st->expired,
+		  "a destroy function for each");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "kthread_end: %llu folios to the executor, %llu back for the end of "
+			"the server, %llu for the lease, %llu at a join, try %d\n",
+			skel->bss->kt_enqueued, back[BACK_FOLIO][CAUSE_SERVER],
+			back[BACK_FOLIO][CAUSE_LEASE], st->taken_back, i + 1);
+out:
+	skel->bss->kt_no_wake = false;
+	skel->bss->kt_stall_ns = 0;
+	if (scan)
+		ASSERT_OK(kt_run(skel->progs.kt_stop, KT_SCAN), "stop the worker");
+	if (exec)
+		ASSERT_OK(kt_run(skel->progs.kt_stop, KT_EXEC), "stop the executor");
+	bpf_link__destroy(tp);
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
 /* One extension at a time. */
 static void test_busy(void)
 {
@@ -3653,6 +3918,11 @@ void serial_test_reclaim_ext(void)
 	skel = reclaim_ext__open();
 	if (!ASSERT_OK_PTR(skel, "reclaim_ext__open"))
 		goto out;
+	/*
+	 * The programs of the executors, of the workers and of the BPF kthreads call the
+	 * continuations of other programs of the object. They name those with __coro_prog(),
+	 * and libbpf loads the named programs first and binds.
+	 */
 	if (!ASSERT_OK(reclaim_ext__load(skel), "reclaim_ext__load"))
 		goto out;
 	skel->bss->cgid = get_cgroup_id(CG);
@@ -3735,10 +4005,14 @@ void serial_test_reclaim_ext(void)
 		test_request_lease();
 	if (test__start_subtest("high_lease"))
 		test_high_lease();
+	if (test__start_subtest("kthreads"))
+		test_kthreads();
 	if (test__start_subtest("exec_detach"))
 		test_exec_detach();
 	if (test__start_subtest("scan_lists"))
 		test_scan_lists();
+	if (test__start_subtest("kthread_end"))
+		test_kthread_end();
 	if (test__start_subtest("declined"))
 		test_declined();
 	if (test__start_subtest("irqs_off"))
