@@ -66,6 +66,10 @@
  *	maps it again, without a wait for the program, and then the end puts the folio back
  *	on the LRU. The kernel's own loop has a folio in this state between its write and
  *	the lock that it takes to free the folio.
+ *	- bpf_reclaim_join_enqueue() suspends the frame of the folio into the queue
+ *	  "finish". The scan resumes it at "written" at its join, in the scanning task. A
+ *	  program brings the folios that it gave to other tasks together again there. No
+ *	  folio is locked while it waits for that.
  *	- bpf_reclaim_finish() does what the kernel does after its write, in the calling
  *	  task. It locks a clean folio if it can at once, and takes it off its mapping
  *	  and frees it if it is still clean and nothing else uses it. Any other folio
@@ -119,6 +123,17 @@
  * frame at its join, with the folio at "prepared", and the kernel's path completes the
  * folio. The join comes earlier where the kernel's loop has to wait, see reclaim_ext_join().
  *
+ * The queue "finish" is the way of a folio back to its scanning task, after the write. A
+ * frame in it is always resumed: by the scan at its join, in the scanning task, where it
+ * may sleep. The join is after the kernel's loop, or earlier where that loop has to wait
+ * for a folio: it does not wait while the extension holds folios locked. A call has
+ * RECLAIM_EXEC_CAP folios with a frame at most, see bpf_coro_frame_alloc_folio(), and only
+ * a frame that a folio hosts waits here. So the queue never has more than its capacity, and
+ * no frame finds it full. The kernel enforces that number: a list of the LRU is
+ * shorter, and a list of reclaim_pages() can be longer. What the queue drops is
+ * a frame that no folio hosts, and one that the join has resumed once. A folio whose frame
+ * waits here is not locked, so the kernel's loop does not join early for such folios alone.
+ *
  * A destroy function ends the folio with an end kfunc, as the verifier requires. Where the
  * kernel runs it, the end is bpf_reclaim_finish(), whichever kfunc the code calls: the
  * kernel completes the folio from the node that it is at. The destroy function does not
@@ -162,6 +177,7 @@ enum {
 enum {
 	F_Q_PREPARE,
 	F_Q_EXEC,
+	F_Q_FINISH,
 };
 
 /*
@@ -179,6 +195,12 @@ enum {
  * mm/bpf_reclaim.c. The reserve has this many slots for all scans, and 16 more for the
  * cache of each CPU. So a key takes nearly every folio that can have a frame, and a key
  * that is full declines while the reserve may have those few slots left.
+ *
+ * It is also the most folios of one scan that have a frame at a time, which bounds the
+ * queue "finish": bpf_coro_frame_alloc_folio() gives a scan no more. A list of the LRU is
+ * shorter and never comes to the number. A list of reclaim_pages() has every folio that
+ * its caller isolated on one node, which for damon_pa_pageout() is a whole region, and
+ * such a scan can come to it.
  *
  * The number does not bound how long a folio waits. The lease does: after 10 s the keeper
  * gives the folio back, and the key declines until an executor serves it again. An
@@ -198,8 +220,8 @@ static const struct bpf_compute_resource reclaim_folio_res[] = {
 	/*
 	 * The folio is off the LRU, with the reference that the list of its scan had to it.
 	 * The scan waits for its folios before it puts the list back, so a folio is kept for
-	 * longer than its lock. No queue has its lease from the 30 s alone but "prepare", which
-	 * the scanning task serves before its call returns.
+	 * longer than its lock. No queue has its lease from the 30 s alone but "prepare" and
+	 * "finish", which the scanning task serves before its call returns.
 	 */
 	[F_R_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 30 * RECLAIM_S),
 	/*
@@ -228,6 +250,16 @@ static const struct bpf_compute_queue reclaim_folio_queues[] = {
 			"bpf_reclaim_cont",
 			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = RECLAIM_EXEC_CAP,
 			.full = BPF_COMPUTE_DECLINE, .drop = BPF_COMPUTE_COMPLETE),
+	/*
+	 * The folios that wait for the join of their scan, which resumes each of them in the
+	 * scanning task. A frame that waits is in a slot, and a scan has RECLAIM_EXEC_CAP
+	 * slots at most, see bpf_coro_frame_alloc_folio(): the queue never has more, so no
+	 * frame finds it full. A frame that no folio hosts is dropped, and so is one that the
+	 * join has resumed once.
+	 */
+	[F_Q_FINISH] = BPF_COMPUTE_KERNEL_QUEUE("finish", RECLAIM_SCANNER,
+			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = RECLAIM_EXEC_CAP,
+			.full = BPF_COMPUTE_DROP_NEW, .drop = BPF_COMPUTE_COMPLETE),
 };
 
 static const struct bpf_compute_edge reclaim_folio_edges[] = {
@@ -249,6 +281,9 @@ static const struct bpf_compute_edge reclaim_folio_edges[] = {
 	/* The write of stage (c): pageout(), which may sleep. */
 	BPF_COMPUTE_OP("bpf_reclaim_write", F_PREPARED, F_WRITTEN, .rel = BIT(F_LOCK),
 		       .ctx = RECLAIM_TASK),
+	/* Back to the scanning task, which resumes the folio at its join. */
+	BPF_COMPUTE_ENQ("bpf_reclaim_join_enqueue", F_WRITTEN, F_WRITTEN, F_Q_FINISH,
+			.ctx = RECLAIM_TASK),
 	/* The kernel runs the rest of its own path from the node that the folio is at. */
 	BPF_COMPUTE_END("bpf_reclaim_finish", BPF_COMPUTE_ANY, .ctx = RECLAIM_TASK),
 	/* Back on the LRU, not reclaimed. */

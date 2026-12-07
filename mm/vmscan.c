@@ -1484,7 +1484,9 @@ static __always_inline bool reclaim_list_holds(struct reclaim_list *l,
  * The loop of the kernel is about to wait, and it does not wait while other
  * folios stay locked. It flushes the TLB and unlocks the staged batch. The
  * folios that executors hold for an extension come back as well: the call
- * joins here, and every folio of the call has ended when the join returns.
+ * joins here, and every folio of the call has ended when the join returns. A
+ * call that only has frames in "finish" does not join here: their folios are
+ * not locked.
  */
 static __always_inline void reclaim_list_unlock(struct reclaim_list *l,
 						struct reclaim_ext_call *call)

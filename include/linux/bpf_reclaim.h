@@ -148,6 +148,8 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_NO_SLOT,	/* and those that it did not have a slot for */
 	/* Continuations that bpf_reclaim_prepare_all() resumed at "prepared". */
 	BPF_RECLAIM_STAT_RESUMED,
+	/* Continuations that a scan resumed at its join, out of the queue "finish". */
+	BPF_RECLAIM_STAT_JOINED,
 	BPF_RECLAIM_STAT_ENQUEUED,	/* folios that bpf_reclaim_enqueue() gave to an executor */
 	/* bpf_reclaim_enqueue() calls that declined: the queue of the key did not take the folio. */
 	BPF_RECLAIM_STAT_ENQUEUE_DECLINED,
@@ -167,8 +169,9 @@ enum bpf_reclaim_stat {
 	 * and one that still waited when list() returned. Frames that
 	 * bpf_reclaim_prepare_enqueue() did not let wait: no folio hosts the frame, the queue
 	 * has BPF_RECLAIM_PREPARE_MAX folios, or bpf_reclaim_prepare() has declined for the
-	 * folio. And out of the queue "exec" the folios that TAKEN_BACK, EXPIRED and DROPPED
-	 * count.
+	 * folio. Frames that bpf_reclaim_join_enqueue() did not let wait: no folio hosts the
+	 * frame, or the join has resumed it once. And out of the queue "exec" the folios that
+	 * TAKEN_BACK, EXPIRED and DROPPED count.
 	 */
 	BPF_RECLAIM_STAT_DESTROYED,
 	BPF_RECLAIM_STAT_NR,
@@ -206,8 +209,8 @@ struct reclaim_ext_state {
 /**
  * struct reclaim_ext_slot - a folio with a coroutine frame
  * @st: the state of the folio
- * @next: the next folio in the queue of its call that the folio waits in: "prepare", or
- *	the folios that the call gave to executors
+ * @next: the next folio in the queue of its call that the folio waits in: "prepare", the
+ *	folios that the call gave to executors, or "finish"
  * @frame: the header of the frame and the frame, see bpf_coro_frame_alloc_folio()
  * @link: the place of the folio in the queue "exec"
  * @wait: the scanning task, while it sleeps at its join or is about to. Whoever gives the
@@ -271,6 +274,8 @@ enum reclaim_ext_later {
  * @open: the call has entered the extension. current->reclaim_ext_call names it.
  * @round: this is the round of an executor, see bpf_reclaim_round_begin(). Only @ctx is
  *	used.
+ * @joining: the call is at its join. A frame that is resumed there cannot wait for the
+ *	join again.
  * @destroying: the kernel takes a folio back in this task, and runs the destroy function
  *	of its frame. The end is bpf_reclaim_finish(), whichever kfunc the function calls.
  * @resuming: the kernel runs a continuation in this task. With @destroying it says that
@@ -290,8 +295,13 @@ enum reclaim_ext_later {
  * @prepare: the queue "prepare": the folios that wait at "isolated" for
  *	bpf_reclaim_prepare_all()
  * @nr_prepare: their number
+ * @nr_frames: the folios of the call that have a frame, RECLAIM_EXEC_CAP at most. Each
+ *	queue of the call holds some of them.
  * @queued: the folios that the call gave to executors and has not got back, in the order
  *	in which it gave them
+ * @finish: the queue "finish": the folios that wait at "written" for the join of the call,
+ *	and that the scanning task suspended itself. Those that an executor suspended come
+ *	back through @queued.
  * @native: the folios that the code left to the loop of the kernel as they came off the
  *	list. The one that came off last is first.
  * @later: the folios that an end left to this task, by what is left to do, an enum
@@ -307,6 +317,7 @@ enum reclaim_ext_later {
 struct reclaim_ext_call {
 	bool open;
 	bool round;
+	bool joining;
 	bool destroying;
 	bool resuming;
 	struct bpf_reclaim_list list;
@@ -319,7 +330,9 @@ struct reclaim_ext_call {
 	struct reclaim_ext_state *cur;
 	struct reclaim_ext_slots prepare;
 	u32 nr_prepare;
+	u32 nr_frames;
 	struct reclaim_ext_slots queued;
+	struct reclaim_ext_slots finish;
 	struct list_head native;
 	struct list_head later[RECLAIM_EXT_LATER_NR];
 	u32 nr_later;
@@ -329,6 +342,7 @@ struct reclaim_ext_call {
 /*
  * Does the extension hold folios of @call that may be locked? They are with its executors:
  * a folio is locked until its write. The loop of the kernel does not wait while it does.
+ * The folios that wait for the join in "finish" are at "written", and so not locked.
  */
 static inline bool reclaim_ext_holds(const struct reclaim_ext_call *call)
 {
