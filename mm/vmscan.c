@@ -1431,6 +1431,108 @@ static int staged_folios_alloc_swap(struct staged_folios *staged,
 }
 
 /*
+ * Stage (c) for a folio whose TLB flush is done: check it again, write it out
+ * if it is dirty, and say how it ends, see reclaim_folio_settle(). *@nr_pagesp
+ * is the number of pages that the scan counts for the folio.
+ */
+static __always_inline enum reclaim_step
+reclaim_folio_reclaim(struct reclaim_list *l, struct folio *folio,
+		      unsigned int *nr_pagesp)
+{
+	struct list_head *folio_list = l->folio_list;
+	unsigned int nr_pages = *nr_pagesp;
+	struct scan_control *sc = l->sc;
+	enum reclaim_step step;
+	enum folio_write written;
+
+	if (!folio_trylock(folio))
+		goto keep;
+
+	/*
+	 * We failed to unmap the folio, or it was mapped again while it
+	 * was unlocked.
+	 */
+	if (folio_mapped(folio))
+		goto activate_locked;
+	/*
+	 * While the folio was unlocked, writeback might have started, or
+	 * it might have been poisoned.
+	 */
+	if (folio_test_writeback(folio) ||
+	    folio_contain_hwpoisoned_page(folio))
+		goto keep_locked;
+
+	/*
+	 * Folio is unmapped now so it cannot be newly pinned anymore.
+	 * No point in trying to reclaim folio if it is pinned.
+	 * Furthermore we don't want to reclaim underlying fs metadata
+	 * if the folio is pinned and thus potentially modified by the
+	 * pinning process as that may upset the filesystem.
+	 */
+	if (folio_maybe_dma_pinned(folio))
+		goto activate_locked;
+
+	if (folio_test_dirty(folio)) {
+		if (folio_is_file_lru(folio)) {
+			/*
+			 * Immediately reclaim when written back.
+			 * Similar in principle to folio_deactivate()
+			 * except we already have the folio isolated
+			 * and know it's dirty
+			 */
+			node_stat_mod_folio(folio, NR_VMSCAN_IMMEDIATE,
+					nr_pages);
+			if (!folio_test_reclaim(folio))
+				folio_set_reclaim(folio);
+
+			goto activate_locked;
+		}
+
+		if (!may_enter_fs(folio, sc->gfp_mask))
+			goto keep_locked;
+		if (!sc->may_writepage)
+			goto keep_locked;
+
+		written = reclaim_folio_write(&l->ctx, folio, folio_list);
+		/*
+		 * If shmem folio is split when writeback to swap,
+		 * the tail pages will make their own pass through
+		 * this function and be accounted then.
+		 */
+		if (nr_pages > 1 && !folio_test_large(folio)) {
+			sc->nr_scanned -= (nr_pages - 1);
+			nr_pages = 1;
+		}
+		switch (written) {
+		case FOLIO_WRITE_KEEP:
+		case FOLIO_WRITE_REDIRTIED:
+			goto keep_locked;
+		case FOLIO_WRITE_ACTIVATE:
+			goto activate_locked;
+		case FOLIO_WRITE_PENDING:
+			goto keep;
+		case FOLIO_WRITE_CLEAN:
+			; /* try to free the folio below */
+		}
+	}
+
+	step = RECLAIM_STEP_FREE;
+	goto out;
+
+activate_locked:
+	step = RECLAIM_STEP_ACTIVATE;
+	goto out;
+keep_locked:
+	step = RECLAIM_STEP_KEEP_LOCKED;
+	goto out;
+keep:
+	step = RECLAIM_STEP_KEEP;
+out:
+	*nr_pagesp = nr_pages;
+	return step;
+}
+
+/*
  * End a folio as @step says, without the lists and the counts of its scan:
  * take a clean folio off its mapping, activate, unlock. Any task that has the
  * folio can do this. Returns what the scan of the folio has to account, see
@@ -1590,7 +1692,6 @@ retry:
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
-		enum folio_write written;
 		bool dirty, writeback;
 		bool unmapped = false;
 		unsigned int nr_pages = 0;
@@ -1600,7 +1701,8 @@ retry:
 		folio = staged_folios_next(&l.staged, folio_list);
 		if (folio) {
 			nr_pages = folio_nr_pages(folio);
-			goto reclaim_staged;
+			step = reclaim_folio_reclaim(&l, folio, &nr_pages);
+			goto out;
 		}
 
 		folio = lru_to_folio(folio_list);
@@ -1887,81 +1989,6 @@ retry:
 
 		staged_folios_add(&l.staged, folio, unmapped);
 		continue;
-
-reclaim_staged:
-		if (!folio_trylock(folio))
-			goto keep;
-
-		/*
-		 * We failed to unmap the folio, or it was mapped again while it
-		 * was unlocked.
-		 */
-		if (folio_mapped(folio))
-			goto activate_locked;
-		/*
-		 * While the folio was unlocked, writeback might have started, or
-		 * it might have been poisoned.
-		 */
-		if (folio_test_writeback(folio) ||
-		    folio_contain_hwpoisoned_page(folio))
-			goto keep_locked;
-
-		/*
-		 * Folio is unmapped now so it cannot be newly pinned anymore.
-		 * No point in trying to reclaim folio if it is pinned.
-		 * Furthermore we don't want to reclaim underlying fs metadata
-		 * if the folio is pinned and thus potentially modified by the
-		 * pinning process as that may upset the filesystem.
-		 */
-		if (folio_maybe_dma_pinned(folio))
-			goto activate_locked;
-
-		if (folio_test_dirty(folio)) {
-			if (folio_is_file_lru(folio)) {
-				/*
-				 * Immediately reclaim when written back.
-				 * Similar in principle to folio_deactivate()
-				 * except we already have the folio isolated
-				 * and know it's dirty
-				 */
-				node_stat_mod_folio(folio, NR_VMSCAN_IMMEDIATE,
-						nr_pages);
-				if (!folio_test_reclaim(folio))
-					folio_set_reclaim(folio);
-
-				goto activate_locked;
-			}
-
-			if (!may_enter_fs(folio, sc->gfp_mask))
-				goto keep_locked;
-			if (!sc->may_writepage)
-				goto keep_locked;
-
-			written = reclaim_folio_write(&l.ctx, folio, folio_list);
-			/*
-			 * If shmem folio is split when writeback to swap,
-			 * the tail pages will make their own pass through
-			 * this function and be accounted then.
-			 */
-			if (nr_pages > 1 && !folio_test_large(folio)) {
-				sc->nr_scanned -= (nr_pages - 1);
-				nr_pages = 1;
-			}
-			switch (written) {
-			case FOLIO_WRITE_KEEP:
-			case FOLIO_WRITE_REDIRTIED:
-				goto keep_locked;
-			case FOLIO_WRITE_ACTIVATE:
-				goto activate_locked;
-			case FOLIO_WRITE_PENDING:
-				goto keep;
-			case FOLIO_WRITE_CLEAN:
-				; /* try to free the folio below */
-			}
-		}
-
-		step = RECLAIM_STEP_FREE;
-		goto out;
 
 activate_locked_split:
 		/*
