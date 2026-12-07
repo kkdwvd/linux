@@ -33,6 +33,7 @@
 enum { BPF_RECLAIM_KSWAPD, BPF_RECLAIM_DIRECT, BPF_RECLAIM_MEMCG, BPF_RECLAIM_PROACTIVE,
        BPF_RECLAIM_OTHER };
 enum { BPF_RECLAIM_NOT_WRITTEN, BPF_RECLAIM_STORED, BPF_RECLAIM_WRITTEN, BPF_RECLAIM_REFUSED };
+#define BPF_RECLAIM_KEYS 64
 /* And the modes of progs/reclaim_ext.c. */
 enum {
 	MODE_NATIVE, MODE_KEEP, MODE_ACTIVATE, MODE_THROW, MODE_DIVES, MODE_PREPARE,
@@ -41,6 +42,8 @@ enum {
 };
 /* What list_declined() does with a folio that bpf_reclaim_prepare() declined for. */
 enum { DECLINE_FINISH, DECLINE_KEEP, DECLINE_ENQUEUE };
+/* What exec_run() does with a continuation. */
+enum { EXEC_RUN, EXEC_DROP, EXEC_NO_ROUND };
 
 static char log_buf[1 << 20];
 static struct reclaim_ext *skel;
@@ -444,6 +447,9 @@ static void counts_reset(int mode)
 	skel->bss->prepared = skel->bss->declined = 0;
 	skel->bss->batch_took = skel->bss->batch_destroyed = skel->bss->batch_calls = 0;
 	skel->bss->batch_resumed = skel->bss->batch_no_frame = 0;
+	skel->bss->exec_enqueued = skel->bss->exec_declined = skel->bss->exec_destroyed = 0;
+	skel->bss->exec_ran = skel->bss->exec_dropped = skel->bss->exec_no_round = 0;
+	memset(skel->bss->exec_outcome, 0, sizeof(skel->bss->exec_outcome));
 }
 
 static int run_prog(struct bpf_program *prog, void *args, size_t size)
@@ -1074,6 +1080,269 @@ static void test_declined(void)
 }
 
 /*
+ * Executors: threads of the test that run exec_run() in a loop, each on a CPU of its own
+ * next to the CPU of the test. A round takes what the queue has, and the thread rests for a
+ * moment when it had nothing.
+ */
+#define EXEC_MAX 4
+static pthread_t exec_threads[EXEC_MAX];
+static int exec_nr;
+static bool exec_stop;
+static __u64 exec_rounds, exec_failed;
+
+static void *executor(void *arg)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int fd = bpf_program__fd(skel->progs.exec_run);
+
+	pin(1 + (long)arg);
+	while (!exec_stop) {
+		if (bpf_prog_test_run_opts(fd, &opts) || (int)opts.retval < 0)
+			__sync_fetch_and_add(&exec_failed, 1);
+		else if (opts.retval)
+			__sync_fetch_and_add(&exec_rounds, 1);
+		else
+			usleep(50);
+	}
+	return NULL;
+}
+
+static bool executors_start(int nr, int mode)
+{
+	long i;
+
+	skel->bss->exec_mode = mode;
+	exec_stop = false;
+	exec_rounds = exec_failed = 0;
+	for (i = 0; i < nr; i++) {
+		if (!ASSERT_OK(pthread_create(&exec_threads[i], NULL, executor, (void *)i),
+			       "pthread_create"))
+			break;
+		exec_nr++;
+	}
+	return exec_nr == nr;
+}
+
+static void executors_stop(void)
+{
+	exec_stop = true;
+	while (exec_nr)
+		pthread_join(exec_threads[--exec_nr], NULL);
+}
+
+/*
+ * Reclaim a child through list_exec() with @nr executors that do @mode, and with the key
+ * @key. Each folio that was prepared has gone to the swap, whoever wrote it: an executor, or
+ * the scan for a folio that it took back at its join, that came back from the queue after
+ * 10 s, that an executor dropped, or that the queue declined.
+ */
+static void exec_one(int nr, int mode, __u32 key, const char *name)
+{
+	__u64 *out = skel->bss->exec_outcome;
+	typeof(*ext_stats()) *st;
+	__u64 enqueued, back;
+	struct stats d;
+	int err;
+
+	skel->bss->batch_k = 64;
+	skel->bss->exec_key = key;
+	if (!executors_start(nr, mode))
+		goto out;
+	err = reclaim_child_of(skel->maps.reclaim_ext_exec, MODE_NATIVE, &d, CHILD_SIZE, true);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	executors_stop();
+	st = ext_stats();
+	enqueued = skel->bss->exec_enqueued;
+	back = st->dequeued + st->taken_back + st->expired;
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(exec_failed, 0, name);
+	ASSERT_EQ(st->enqueued, enqueued, name);
+	ASSERT_EQ(st->enqueue_declined, skel->bss->exec_declined, name);
+	ASSERT_EQ(enqueued + skel->bss->exec_declined, st->resumed, name);
+	/* Every folio that went into the queue came out of it one way. */
+	ASSERT_EQ(back, enqueued, name);
+	ASSERT_EQ(skel->bss->exec_ran + skel->bss->exec_dropped, st->dequeued, name);
+	ASSERT_EQ(st->dropped, skel->bss->exec_dropped, name);
+	ASSERT_EQ(skel->bss->exec_no_round, 0, name);
+	/*
+	 * The kernel ran the destroy function of every folio that it took back: one that had
+	 * no write to do after its prepare, that the scan took back at its join, that came back
+	 * after 10 s, and that an executor dropped. Every folio ran its continuation or that,
+	 * once.
+	 */
+	ASSERT_EQ(skel->bss->exec_destroyed,
+		  st->unprepared + st->taken_back + st->expired + st->dropped, name);
+	ASSERT_EQ(st->destroyed, skel->bss->exec_destroyed, name);
+	/*
+	 * Whoever wrote the folio ends it at "written", and frees it there.
+	 */
+	ASSERT_EQ(st->written, skel->bss->exec_ran + skel->bss->exec_declined, name);
+	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	/* The kernel wrote the folios that the code of the extension did not get to write. */
+	ASSERT_GE(swapped(&d), out[BPF_RECLAIM_STORED] + out[BPF_RECLAIM_WRITTEN], name);
+	ASSERT_LE(swapped(&d), seen(), name);
+	switch (mode) {
+	case EXEC_RUN:
+		if (nr && key < BPF_RECLAIM_KEYS)
+			ASSERT_GT(skel->bss->exec_ran, 0, name);
+		else
+			ASSERT_EQ(st->dequeued, 0, name);
+		break;
+	case EXEC_DROP:
+		ASSERT_EQ(skel->bss->exec_ran, 0, name);
+		ASSERT_GT(st->dropped, 0, name);
+		break;
+	case EXEC_NO_ROUND:
+		ASSERT_EQ(st->dequeued, 0, name);
+		break;
+	}
+	if (key >= BPF_RECLAIM_KEYS)
+		ASSERT_EQ(enqueued, 0, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu enqueued %llu declined, %llu dequeued "
+			"(%llu ran %llu dropped), %llu taken back, %llu expired, %llu destroyed, "
+			"%llu rounds, %lld swapped\n", name, skel->bss->entries,
+			enqueued, skel->bss->exec_declined, st->dequeued, skel->bss->exec_ran,
+			skel->bss->exec_dropped, st->taken_back, st->expired,
+			skel->bss->exec_destroyed, exec_rounds,
+			swapped(&d));
+out:
+	executors_stop();
+}
+
+/* Executors write, and the scan takes back what they did not get to. */
+static void test_exec(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_RUN, 0, "one executor");
+	exec_one(2, EXEC_RUN, 63, "two executors");
+}
+
+/* No executor serves the key: the scan gets every folio back and writes it. */
+static void test_exec_none(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	exec_one(0, EXEC_RUN, 1, "no executor");
+	exec_one(1, EXEC_NO_ROUND, 1, "an executor without a round");
+	exec_one(1, EXEC_RUN, BPF_RECLAIM_KEYS, "a key out of range");
+}
+
+/*
+ * A folio waits in the queue for 10 s at most. The scanning task is held up for 11 s
+ * after it gave its first folio away, and no executor comes: the keeper gives the folios
+ * back to the scan, and the queue declines the next ones.
+ */
+static void test_exec_lease(void)
+{
+	typeof(*ext_stats()) *st;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	skel->bss->exec_stall_ns = 11000ULL * 1000 * 1000;
+	exec_one(0, EXEC_RUN, 3, "no executor for 11 s");
+	st = ext_stats();
+	ASSERT_GT(st->expired, 0, "expired");
+	ASSERT_GT(st->enqueue_declined, 0, "declined after");
+	ASSERT_EQ(skel->bss->exec_stall_ns, 0, "stalled");
+}
+
+/* An executor gives every continuation back: the scan writes the folios. */
+static void test_exec_drop(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_DROP, 2, "an executor that drops");
+}
+
+static void *exec_detach_scan(void *arg)
+{
+	pin(1);
+	reclaim("64M");
+	return NULL;
+}
+
+/*
+ * A detach while a scan has folios in the queue "exec". The scanning task is held up in
+ * list() for 10 ms after it gave its first folio away, no executor comes, and the test
+ * detaches then. The detach waits for the scan. Its join takes the folios back and runs
+ * their destroy functions, so the close finds the queue empty: every folio that went in
+ * came out, and ran its destroy function. The scan goes the kernel's way from there on.
+ */
+static void test_exec_detach(void)
+{
+	__u64 half = CHILD_SIZE / page_size / 2, prepared = 0, enqueued = 0;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link;
+	pthread_t thread;
+	struct child c;
+	int i, try;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	/* A test that was held up itself detaches after the scan, and tries again. */
+	for (try = 0; try < 4; try++) {
+		counts_reset(MODE_NATIVE);
+		skel->bss->batch_k = 64;
+		skel->bss->exec_key = 5;
+		skel->bss->exec_stall_ns = 10 * 1000 * 1000;
+		if (!child_start(&c, CHILD_SIZE, false))
+			break;
+		link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_exec);
+		if (!ASSERT_OK_PTR(link, "attach")) {
+			child_stop(&c);
+			break;
+		}
+		if (!ASSERT_OK(pthread_create(&thread, NULL, exec_detach_scan, NULL),
+			       "pthread_create")) {
+			bpf_link__destroy(link);
+			child_stop(&c);
+			break;
+		}
+		for (i = 0; i < 50000 && !skel->bss->exec_enqueued; i++)
+			usleep(100);
+		bpf_link__destroy(link);
+		/* The detach has returned, so the counters of the extension are final. */
+		st = ext_stats();
+		prepared = st->prepared;
+		enqueued = skel->bss->exec_enqueued;
+		ASSERT_EQ(st->enqueued, enqueued, "enqueued");
+		ASSERT_EQ(st->dequeued, 0, "no executor");
+		ASSERT_EQ(st->taken_back + st->expired, enqueued, "every folio came out");
+		ASSERT_EQ(skel->bss->exec_destroyed, st->unprepared + st->taken_back + st->expired,
+			  "destroyed");
+		ASSERT_EQ(st->destroyed, skel->bss->exec_destroyed, "destroy functions");
+		pthread_join(thread, NULL);
+		child_stop(&c);
+		if (env.verbosity > VERBOSE_NONE)
+			fprintf(stderr, "exec_detach: %llu entries, %llu prepared, %llu enqueued, "
+				"%llu taken back, %llu expired, %llu destroyed\n",
+				skel->bss->entries, prepared, enqueued, st->taken_back, st->expired,
+				skel->bss->exec_destroyed);
+		if (enqueued && prepared < half)
+			break;
+	}
+	/*
+	 * list() also sees the folios that the kernel keeps on their first pass, so the folios
+	 * prepared tell how far the scan got, and the entries do not.
+	 */
+	ASSERT_GT(enqueued, 0, "folios in the queue at the detach");
+	ASSERT_LT(prepared, half, "detached in the scan");
+	skel->bss->exec_stall_ns = 0;
+}
+
+/*
  * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
  * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
  * that was prepared went to the swap, and the counters are those of a run without the
@@ -1311,7 +1580,24 @@ static const struct {
 	{ "case_cont_prepares",
 	  "kfunc bpf_reclaim_prepare cannot be called while the invocation is at node prepared of path reclaim_folio" },
 	{ "case_cont_leak", "Unreleased reference" },
+	{ "case_ok_enqueue" },
+	{ "case_ok_batch_enqueue" },
+	{ "case_enqueue_isolated",
+	  "kfunc bpf_reclaim_enqueue cannot suspend the invocation at node isolated of path reclaim_folio" },
+	{ "case_enqueue_again",
+	  "kfunc bpf_reclaim_enqueue needs a context with self, but this code runs in a context with task" },
+	{ "case_exec_cont_leak", "Unreleased reference" },
+	{ "case_exec_destroy_writes",
+	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write" },
+	{ "case_dequeue_in_list", "calling kernel function bpf_reclaim_dequeue is not allowed" },
 	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
+	{ "prepare_all_in_exec", "calling kernel function bpf_reclaim_prepare_all is not allowed" },
+	{ "ok_executor" },
+	{ "exec_leak", "Unreleased reference" },
+	{ "round_end_in_hand", "cannot sleep with a continuation of queue exec" },
+	{ "round_leak", "Unreleased reference" },
+	{ "round_twice", "R1 type=scalar expected=" },
+	{ "round_no_sleep", "calling kernel function bpf_reclaim_round_begin is not allowed" },
 };
 
 static void refused(const char *name, const char *msg)
@@ -1415,6 +1701,14 @@ void serial_test_reclaim_ext(void)
 		test_thp();
 	if (test__start_subtest("unwound"))
 		test_unwound();
+	if (test__start_subtest("exec"))
+		test_exec();
+	if (test__start_subtest("exec_none"))
+		test_exec_none();
+	if (test__start_subtest("exec_drop"))
+		test_exec_drop();
+	if (test__start_subtest("exec_lease"))
+		test_exec_lease();
 	if (test__start_subtest("detach"))
 		test_detach();
 	if (test__start_subtest("busy"))
@@ -1423,6 +1717,8 @@ void serial_test_reclaim_ext(void)
 		test_lookup();
 	if (test__start_subtest("refused"))
 		test_refused();
+	if (test__start_subtest("exec_detach"))
+		test_exec_detach();
 	if (test__start_subtest("declined"))
 		test_declined();
 out:

@@ -21,6 +21,11 @@ extern __u64 bpf_reclaim_cgroup_id(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_stat(__u32 item) __ksym;
 extern void *bpf_coro_frame_alloc_folio(__u64 size, struct folio *folio) __ksym;
+extern bool bpf_reclaim_enqueue(void *frame, __u32 key) __ksym;
+extern struct bpf_reclaim_round *bpf_reclaim_round_begin(void) __ksym;
+extern void bpf_reclaim_round_end(struct bpf_reclaim_round *round) __ksym;
+extern struct bpf_reclaim_cont *bpf_reclaim_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_drop(struct bpf_reclaim_cont *cont) __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -105,7 +110,7 @@ static unsigned long dives(void)
 
 /*
  * Hold the task up for @ns. The iterators bound the loop: one that can_loop bounds ends after
- * 250 ms.
+ * 250 ms, and a folio waits in the queue "exec" for 10 s.
  */
 static __always_inline void stall(__u64 ns)
 {
@@ -362,6 +367,123 @@ SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_ext_batch = {
 	.list = (void *)list_batch,
 };
+
+/*
+ * Executors. list_exec() lets each folio wait in "prepare" for a batch of batch_k folios,
+ * and then gives it to the executors of exec_key. An executor is a thread that runs
+ * exec_run(), which names list_exec() with __coro_prog(): it takes continuations out in a
+ * round and calls them. exec_write() is the continuation, in the executor: it writes the
+ * folio and ends it there, which frees it. A folio that the queue "exec" declines is written
+ * in line. The kernel runs exec_destroy() for a folio that it takes back, from "prepare" or
+ * from "exec".
+ */
+#define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
+
+__u32 exec_key;
+/* What exec_run() does with a continuation, and how many it takes in a round. */
+enum {
+	EXEC_RUN,	/* call it */
+	EXEC_DROP,	/* give it back */
+	EXEC_NO_ROUND,	/* ask for it outside a round */
+};
+__u32 exec_mode, exec_budget = 64;
+/* Set by the test: the scanning task waits this long once, after it gave a folio away. */
+__u64 exec_stall_ns;
+__u64 exec_enqueued, exec_declined, exec_ran, exec_dropped, exec_no_round, exec_destroyed;
+__u64 exec_outcome[4];
+
+static __noinline __used void exec_destroy(void *frame)
+{
+	__sync_fetch_and_add(&exec_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+static __noinline __used void exec_write(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+	__u32 out;
+
+	__sync_fetch_and_add(&exec_ran, 1);
+	out = bpf_reclaim_write(folio);
+	if (out < 4)
+		__sync_fetch_and_add(&exec_outcome[out], 1);
+	bpf_reclaim_finish(folio);
+}
+
+/* In the scanning task, inside bpf_reclaim_prepare_all(), at "prepared". */
+static __noinline __used void exec_ready(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+	__u32 out;
+
+	f[0] = (__u64)exec_write;
+	if (bpf_reclaim_enqueue(frame, exec_key)) {
+		__u64 ns = exec_stall_ns;
+
+		__sync_fetch_and_add(&exec_enqueued, 1);
+		exec_stall_ns = 0;
+		stall(ns);
+		return;
+	}
+	__sync_fetch_and_add(&exec_declined, 1);
+	out = bpf_reclaim_write(folio);
+	if (out < 4)
+		__sync_fetch_and_add(&exec_outcome[out], 1);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_exec, struct bpf_reclaim_list *list)
+{
+	walk_batched(list, exec_ready, exec_destroy, true, batch_k);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_exec = {
+	.list = (void *)list_exec,
+};
+
+/*
+ * One round of an executor of exec_key, of exec_budget folios at most. Returns the number
+ * of continuations that it took out, or -1 if it got no round.
+ */
+SEC("syscall")
+__coro_prog(list_exec)
+int exec_run(void *ctx)
+{
+	struct bpf_reclaim_round *round;
+	struct bpf_reclaim_cont *cont;
+	int i, n = 0;
+
+	if (exec_mode == EXEC_NO_ROUND) {
+		cont = bpf_reclaim_dequeue(exec_key);
+		if (!cont)
+			return 0;
+		/* Not reached: nothing comes out of the queue outside a round. */
+		__sync_fetch_and_add(&exec_no_round, 1);
+		bpf_reclaim_drop(cont);
+		return 1;
+	}
+	round = bpf_reclaim_round_begin();
+	if (!round)
+		return -1;
+	bpf_for(i, 0, exec_budget) {
+		cont = bpf_reclaim_dequeue(exec_key);
+		if (!cont)
+			break;
+		n++;
+		if (exec_mode == EXEC_DROP) {
+			__sync_fetch_and_add(&exec_dropped, 1);
+			bpf_reclaim_drop(cont);
+			continue;
+		}
+		coro_resume(cont);
+	}
+	bpf_reclaim_round_end(round);
+	return n;
+}
 
 /* The null extension: list() takes no folio, and the kernel's own loop takes every one. */
 SEC("struct_ops/list")
