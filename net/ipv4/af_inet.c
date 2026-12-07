@@ -146,6 +146,9 @@ void inet_sock_destruct(struct sock *sk)
 
 	sk_mem_reclaim_final(sk);
 
+	if (sk_is_tcp(sk))
+		tcp_bpf_tx_ext_free(sk);
+
 	if (sk->sk_type == SOCK_STREAM && sk->sk_state != TCP_CLOSE) {
 		pr_err("Attempt to release TCP socket in state %d %p\n",
 		       sk->sk_state, sk);

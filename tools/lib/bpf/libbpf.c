@@ -508,6 +508,19 @@ struct bpf_program {
 	__u32 attach_btf_obj_fd;
 	__u32 attach_btf_id;
 	__u32 attach_prog_fd;
+	/* the programs that it is bound to, see bpf_program__set_coro_prog_fds() */
+	int *coro_prog_fds;
+	__u32 coro_prog_cnt;
+	/*
+	 * The programs of the object that its source binds it to, see __coro_prog() in
+	 * bpf_helpers.h: their indexes in the object, and the list that it is loaded with, which
+	 * has their descriptors before those of coro_prog_fds.
+	 */
+	int *coro_prog_idxs;
+	__u32 coro_prog_idx_cnt;
+	int *coro_load_fds;
+	/* its load waits for those programs, see bpf_object_load_auto_prog() */
+	bool coro_loading;
 
 	void *func_info;
 	__u32 func_info_rec_size;
@@ -875,6 +888,9 @@ static void bpf_program__exit(struct bpf_program *prog)
 	zfree(&prog->sec_name);
 	zfree(&prog->insns);
 	zfree(&prog->reloc_desc);
+	zfree(&prog->coro_prog_fds);
+	zfree(&prog->coro_prog_idxs);
+	zfree(&prog->coro_load_fds);
 
 	prog->nr_reloc = 0;
 	prog->insns_cnt = 0;
@@ -8688,6 +8704,97 @@ static int bpf_object__bind_arena(struct bpf_object *obj, struct bpf_program *pr
 	return 0;
 }
 
+/* The loader program has no way to pass a binding on, nor a file descriptor to pass. */
+static int check_coro_gen_loader(const struct bpf_program *prog)
+{
+	if (!prog->obj->gen_loader)
+		return 0;
+	pr_warn("prog '%s': a light skeleton cannot bind a program to another one's coroutines\n",
+		prog->name);
+	return -EOPNOTSUPP;
+}
+
+/*
+ * The programs that @prog is bound to go into @attr: the programs of the object that its
+ * source names, see bpf_object_collect_coro_progs(), then those of
+ * bpf_program__set_coro_prog_fds(). One program goes as coro_prog_fd, which every kernel that
+ * binds programs knows. Several go as coro_prog_fds.
+ *
+ * A program of the object is loaded by now: bpf_object__load() loads it first, and the caller
+ * of bpf_program__load() does. One that is not to be loaded at all parks no frame, and is left
+ * out. The kernel takes each program once, so a descriptor that names such a program again is
+ * left out too.
+ */
+static int set_coro_progs(struct bpf_program *prog, struct bpf_prog_load_opts *attr)
+{
+	const struct bpf_program *owner;
+	int *fds = prog->coro_prog_fds;
+	__u32 i, j, cnt = prog->coro_prog_cnt;
+	int err;
+
+	if (prog->coro_prog_idx_cnt) {
+		err = check_coro_gen_loader(prog);
+		if (err)
+			return err;
+		fds = libbpf_reallocarray(prog->coro_load_fds, prog->coro_prog_idx_cnt + cnt,
+					  sizeof(*fds));
+		if (!fds)
+			return -ENOMEM;
+		prog->coro_load_fds = fds;
+		for (i = 0, cnt = 0; i < prog->coro_prog_idx_cnt; i++) {
+			owner = &prog->obj->programs[prog->coro_prog_idxs[i]];
+			if (owner->load_strategy == BPF_PROG_LOAD_STRATEGY_DISABLED)
+				continue;
+			if (owner->fd < 0) {
+				pr_warn("prog '%s': program '%s', which it is bound to, is not loaded\n",
+					prog->name, owner->name);
+				return -EINVAL;
+			}
+			fds[cnt++] = owner->fd;
+		}
+		for (i = 0; i < prog->coro_prog_cnt; i++) {
+			for (j = 0; j < cnt && fds[j] != prog->coro_prog_fds[i]; j++)
+				;
+			if (j == cnt)
+				fds[cnt++] = prog->coro_prog_fds[i];
+		}
+	}
+	if (cnt == 1) {
+		attr->coro_prog_fd = fds[0];
+	} else if (cnt) {
+		attr->coro_prog_fds = fds;
+		attr->coro_prog_cnt = cnt;
+	}
+	return 0;
+}
+
+/*
+ * @prog is loaded with coro_prog_fd or coro_prog_fds, which a kernel that does not know them
+ * refuses with a bare -EINVAL or -E2BIG
+ */
+static int check_coro_prog_fd(const struct bpf_program *prog,
+			      const struct bpf_prog_load_opts *attr)
+{
+	int err;
+
+	if (!attr->coro_prog_fd && !attr->coro_prog_cnt)
+		return 0;
+	err = check_coro_gen_loader(prog);
+	if (err)
+		return err;
+	if (attr->coro_prog_cnt && !kernel_supports(prog->obj, FEAT_CORO_PROG_FDS)) {
+		pr_warn("prog '%s': the kernel cannot bind a program to several programs' coroutines (coro_prog_fds)\n",
+			prog->name);
+		return -EOPNOTSUPP;
+	}
+	if (!attr->coro_prog_cnt && !kernel_supports(prog->obj, FEAT_CORO_PROG_FD)) {
+		pr_warn("prog '%s': the kernel cannot bind a program to another one's coroutines (coro_prog_fd)\n",
+			prog->name);
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
 static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog,
 				struct bpf_insn *insns, int insns_cnt,
 				const char *license, __u32 kern_version, int *prog_fd)
@@ -8731,6 +8838,9 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 	load_attr.attach_prog_fd = prog->attach_prog_fd;
 	load_attr.attach_btf_obj_fd = prog->attach_btf_obj_fd;
 	load_attr.attach_btf_id = prog->attach_btf_id;
+	err = set_coro_progs(prog, &load_attr);
+	if (err)
+		return err;
 	load_attr.kern_version = kern_version;
 	load_attr.prog_ifindex = prog->prog_ifindex;
 	load_attr.expected_attach_type = prog->expected_attach_type;
@@ -8767,6 +8877,10 @@ static int bpf_object_load_prog(struct bpf_object *obj, struct bpf_program *prog
 		insns = prog->insns;
 		insns_cnt = prog->insns_cnt;
 	}
+
+	err = check_coro_prog_fd(prog, &load_attr);
+	if (err)
+		return err;
 
 	if (obj->gen_loader) {
 		bpf_gen__prog_load(obj->gen_loader, prog->type, prog->name,
@@ -9119,6 +9233,47 @@ static int bpf_program_record_relos(struct bpf_program *prog)
 	return 0;
 }
 
+/*
+ * Load a program that the object loads by itself. The programs of the object that its source
+ * binds it to go first, see bpf_object_collect_coro_progs(): it is loaded with their
+ * descriptors, see set_coro_progs(). A light skeleton has none to give, and refuses there.
+ */
+static int bpf_object_load_auto_prog(struct bpf_object *obj, struct bpf_program *prog,
+				     int log_level)
+{
+	struct bpf_program *owner;
+	int err = 0;
+	__u32 i;
+
+	/* a program that is bound to it has loaded it */
+	if (prog->fd >= 0)
+		return 0;
+	if (prog->coro_loading) {
+		pr_warn("prog '%s': bound to itself by way of other programs\n", prog->name);
+		return -EINVAL;
+	}
+	prog->coro_loading = true;
+	for (i = 0; i < prog->coro_prog_idx_cnt && !obj->gen_loader && !err; i++) {
+		owner = &obj->programs[prog->coro_prog_idxs[i]];
+		if (owner->load_strategy == BPF_PROG_LOAD_STRATEGY_AUTO)
+			err = bpf_object_load_auto_prog(obj, owner, log_level);
+	}
+	prog->coro_loading = false;
+	if (err)
+		return err;
+
+	prog->log_level |= log_level;
+
+	if (obj->gen_loader)
+		bpf_program_record_relos(prog);
+
+	err = bpf_object_load_prog(obj, prog, prog->insns, prog->insns_cnt,
+				   obj->license, obj->kern_version, &prog->fd);
+	if (err)
+		pr_warn("prog '%s': failed to load: %s\n", prog->name, errstr(err));
+	return err;
+}
+
 static int
 bpf_object__load_progs(struct bpf_object *obj, int log_level)
 {
@@ -9134,17 +9289,9 @@ bpf_object__load_progs(struct bpf_object *obj, int log_level)
 			pr_debug("prog '%s': skipped auto-loading\n", prog->name);
 			continue;
 		}
-		prog->log_level |= log_level;
-
-		if (obj->gen_loader)
-			bpf_program_record_relos(prog);
-
-		err = bpf_object_load_prog(obj, prog, prog->insns, prog->insns_cnt,
-					   obj->license, obj->kern_version, &prog->fd);
-		if (err) {
-			pr_warn("prog '%s': failed to load: %s\n", prog->name, errstr(err));
+		err = bpf_object_load_auto_prog(obj, prog, log_level);
+		if (err)
 			return err;
-		}
 	}
 
 	bpf_object__free_relocs(obj);
@@ -9164,6 +9311,71 @@ static int bpf_object_prepare_progs(struct bpf_object *obj)
 		err = bpf_object__sanitize_prog(obj, prog);
 		if (err)
 			return err;
+	}
+	return 0;
+}
+
+/*
+ * A program names the programs of its object whose coroutine frames it calls, each with a
+ * decl tag "coro_prog:<program>" on its function, see __coro_prog() in bpf_helpers.h. The
+ * object loads those programs before it and binds it to them, as
+ * bpf_program__set_coro_prog_fds() does with descriptors: see bpf_object_load_auto_prog().
+ */
+static int bpf_object_collect_coro_progs(struct bpf_object *obj)
+{
+	const char *str = "coro_prog:";
+	size_t pfx_len = strlen(str);
+	struct bpf_program *prog, *owner;
+	const struct btf_type *t;
+	const char *name;
+	int i, n, idx, *idxs;
+	__u32 j;
+
+	if (!obj->btf)
+		return 0;
+
+	n = btf__type_cnt(obj->btf);
+	for (i = 1; i < n; i++) {
+		t = btf_type_by_id(obj->btf, i);
+		if (!btf_is_decl_tag(t) || btf_decl_tag(t)->component_idx != -1)
+			continue;
+
+		name = btf__str_by_offset(obj->btf, t->name_off);
+		if (strncmp(name, str, pfx_len) != 0)
+			continue;
+		name += pfx_len;
+
+		t = btf_type_by_id(obj->btf, t->type);
+		prog = NULL;
+		if (btf_is_func(t))
+			prog = bpf_object__find_program_by_name(obj,
+						btf__str_by_offset(obj->btf, t->name_off));
+		if (!prog) {
+			pr_warn("coro_prog:%s decl tag is not applied to a BPF program\n", name);
+			return -EINVAL;
+		}
+		owner = bpf_object__find_program_by_name(obj, name);
+		if (!owner) {
+			pr_warn("prog '%s': cannot find the program '%s' that it is bound to\n",
+				prog->name, name);
+			return -ENOENT;
+		}
+		if (owner == prog) {
+			pr_warn("prog '%s': a program is not bound to itself\n", prog->name);
+			return -EINVAL;
+		}
+		idx = owner - obj->programs;
+		for (j = 0; j < prog->coro_prog_idx_cnt && prog->coro_prog_idxs[j] != idx; j++)
+			;
+		/* named twice */
+		if (j < prog->coro_prog_idx_cnt)
+			continue;
+		idxs = libbpf_reallocarray(prog->coro_prog_idxs, prog->coro_prog_idx_cnt + 1,
+					   sizeof(*idxs));
+		if (!idxs)
+			return -ENOMEM;
+		prog->coro_prog_idxs = idxs;
+		idxs[prog->coro_prog_idx_cnt++] = idx;
 	}
 	return 0;
 }
@@ -9344,6 +9556,7 @@ static struct bpf_object *bpf_object_open(const char *path, const void *obj_buf,
 	err = err ? : bpf_object_fixup_btf(obj);
 	err = err ? : bpf_object__init_maps(obj, opts);
 	err = err ? : bpf_object_init_progs(obj, opts);
+	err = err ? : bpf_object_collect_coro_progs(obj);
 	err = err ? : bpf_object__collect_relos(obj);
 	if (err)
 		goto out;
@@ -10708,6 +10921,40 @@ void bpf_program__set_ifindex(struct bpf_program *prog, __u32 ifindex)
 	prog->prog_ifindex = ifindex;
 }
 
+int bpf_program__set_coro_prog_fds(struct bpf_program *prog, const int *coro_prog_fds, size_t cnt)
+{
+	int *fds = NULL;
+	size_t i;
+
+	if ((cnt && !coro_prog_fds) || cnt > UINT_MAX || prog_is_subprog(prog->obj, prog))
+		return libbpf_err(-EINVAL);
+	/* 0 is no program in coro_prog_fd, which names the one program of a list of one */
+	for (i = 0; i < cnt; i++) {
+		if (coro_prog_fds[i] <= 0)
+			return libbpf_err(-EINVAL);
+	}
+	if (prog->fd >= 0)
+		return libbpf_err(-EBUSY);
+
+	if (cnt) {
+		fds = malloc(cnt * sizeof(*fds));
+		if (!fds)
+			return libbpf_err(-ENOMEM);
+		memcpy(fds, coro_prog_fds, cnt * sizeof(*fds));
+	}
+	free(prog->coro_prog_fds);
+	prog->coro_prog_fds = fds;
+	prog->coro_prog_cnt = cnt;
+	return 0;
+}
+
+int bpf_program__set_coro_prog_fd(struct bpf_program *prog, int coro_prog_fd)
+{
+	if (coro_prog_fd < 0)
+		return libbpf_err(-EINVAL);
+	return bpf_program__set_coro_prog_fds(prog, &coro_prog_fd, coro_prog_fd ? 1 : 0);
+}
+
 const char *bpf_program__name(const struct bpf_program *prog)
 {
 	return prog->name;
@@ -10947,6 +11194,15 @@ int bpf_program__clone(struct bpf_program *prog, const struct bpf_prog_load_opts
 	 * prog/object defaults when the caller leaves them zero.
 	 */
 	attr.attach_prog_fd = OPTS_GET(opts, attach_prog_fd, 0) ?: prog->attach_prog_fd;
+	attr.coro_prog_fd = OPTS_GET(opts, coro_prog_fd, 0);
+	attr.coro_prog_fds = OPTS_GET(opts, coro_prog_fds, NULL);
+	attr.coro_prog_cnt = OPTS_GET(opts, coro_prog_cnt, 0);
+	err = 0;
+	if (!attr.coro_prog_fd && !attr.coro_prog_cnt)
+		err = set_coro_progs(prog, &attr);
+	err = err ?: check_coro_prog_fd(prog, &attr);
+	if (err)
+		return libbpf_err(err);
 	attr.prog_flags = OPTS_GET(opts, prog_flags, 0) ?: prog->prog_flags;
 	attr.prog_ifindex = OPTS_GET(opts, prog_ifindex, 0) ?: prog->prog_ifindex;
 	attr.kern_version = OPTS_GET(opts, kern_version, 0) ?: obj->kern_version;
