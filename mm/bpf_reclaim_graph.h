@@ -48,7 +48,15 @@
  *	resumed, and in an executor in a continuation that waited in "exec". The
  *	continuation may sleep.
  *	- bpf_reclaim_write() runs pageout(), which may sleep, and moves the folio to
- *	  "written". It returns what the write did, an enum bpf_reclaim_outcome.
+ *	  "written". It returns what the write did, an enum bpf_reclaim_outcome. The write
+ *	  gives way to a task that waits for the folio: the folio is not written, the
+ *	  kernel activates and unlocks it inside the kfunc, so that the task has it at
+ *	  once and maps it from the swap cache, and the kfunc says
+ *	  BPF_RECLAIM_NOT_WRITTEN. The kernel has completed the folio then, and nothing
+ *	  that its code does at "written" changes that. The kernel's own loop gives a
+ *	  fault the same, because it unlocks a folio after the flush.
+ *	  BPF_RECLAIM_STAT_YIELDED counts these folios: what a batch loses to the tasks
+ *	  that touch its folios.
  *	- bpf_reclaim_enqueue() suspends the frame of the folio into the queue "exec" of a
  *	  key, in the scanning task only. An executor takes the continuation out and calls
  *	  it at "prepared". It declines if the queue of the key does not take the folio.
@@ -58,18 +66,20 @@
  *	- bpf_reclaim_keep() puts the folio back on the LRU.
  *
  * written
- *	pageout() has run. The folio is not locked: the write released the lock, whatever it
- *	did. The folio is clean, or under writeback, or it was not taken. A program can rely
- *	on this much here: the folio is off the LRU, and the scan has its reference to it,
- *	so the folio stays and the program can name it. It cannot rely on the folio staying
- *	as the write left it. A task that finds the folio in the swap cache locks it and
- *	maps it again, without a wait for the program, and then the end puts the folio back
- *	on the LRU. The kernel's own loop has a folio in this state between its write and
- *	the lock that it takes to free the folio.
+ *	pageout() has run, or the write gave way. The folio is not locked: the write
+ *	released the lock, whatever it did. The folio is clean, or under writeback, or it
+ *	was not taken, or the kernel has completed it because it gave way: such a folio
+ *	is activated. A program can rely on this much here: the folio is off the LRU, and
+ *	the scan has its reference to it, so the folio stays and the program can name it.
+ *	It cannot rely on the folio staying as the write left it. A task that finds the
+ *	folio in the swap cache locks it and maps it again, without a wait for the
+ *	program, and then the end puts the folio back on the LRU. The kernel's own loop
+ *	has a folio in this state between its write and the lock that it takes to free
+ *	the folio.
  *	- bpf_reclaim_join_enqueue() suspends the frame of the folio into the queue
  *	  "finish". The scan resumes it at "written" at its join, in the scanning task. A
- *	  program brings the folios that it gave to other tasks together again there. No
- *	  folio is locked while it waits for that.
+ *	  program brings the folios that it gave to other tasks together again there,
+ *	  also those that gave way. No folio is locked while it waits for that.
  *	- bpf_reclaim_finish() does what the kernel does after its write, in the calling
  *	  task. It locks a clean folio if it can at once, and takes it off its mapping
  *	  and frees it if it is still clean and nothing else uses it. Any other folio
@@ -225,10 +235,11 @@ static const struct bpf_compute_resource reclaim_folio_res[] = {
 	 */
 	[F_R_ISOLATED] = BPF_COMPUTE_RESOURCE("isolated", 30 * RECLAIM_S),
 	/*
-	 * The folio lock. A fault on the folio sleeps on it. The keep time is the lease of the
-	 * queue "exec". It bounds the wait in the queue, and not how long the lock is held:
-	 * the scan takes a folio that waits back at its join, and nothing takes a folio from
-	 * an executor that has it. The 10 s are a start value and are not measured.
+	 * The folio lock. A fault on the folio sleeps on it, until the write of the folio
+	 * gives way to it. The keep time is the lease of the queue "exec". It bounds the wait
+	 * in the queue, and not how long the lock is held: the scan takes a folio that waits
+	 * back at its join, and nothing takes a folio from an executor that has it. The 10 s
+	 * are a start value and are not measured.
 	 */
 	[F_LOCK] = BPF_COMPUTE_RESOURCE("lock", 10 * RECLAIM_S),
 };
@@ -255,7 +266,8 @@ static const struct bpf_compute_queue reclaim_folio_queues[] = {
 	 * scanning task. A frame that waits is in a slot, and a scan has RECLAIM_EXEC_CAP
 	 * slots at most, see bpf_coro_frame_alloc_folio(): the queue never has more, so no
 	 * frame finds it full. A frame that no folio hosts is dropped, and so is one that the
-	 * join has resumed once.
+	 * join has resumed once. The frame of a folio that gave way at its write waits like
+	 * any other.
 	 */
 	[F_Q_FINISH] = BPF_COMPUTE_KERNEL_QUEUE("finish", RECLAIM_SCANNER,
 			.flags = BPF_COMPUTE_Q_SLEEPS, .cap = RECLAIM_EXEC_CAP,

@@ -40,9 +40,10 @@ enum bpf_reclaim_keep_how {
  */
 enum bpf_reclaim_outcome {
 	/*
-	 * The kernel did not write the folio, and it is dirty: something holds a reference to
-	 * it, a page of it is poisoned, or the caller is an executor outside a round.
-	 * bpf_reclaim_finish() puts it back on the LRU.
+	 * The kernel did not write the folio, and it is dirty. A task waits for it, which
+	 * BPF_RECLAIM_STAT_YIELDED counts: the kernel has activated the folio. Or something
+	 * holds a reference to it, a page of it is poisoned, or the caller is an executor
+	 * outside a round: bpf_reclaim_finish() puts it back on the LRU.
 	 */
 	BPF_RECLAIM_NOT_WRITTEN,
 	/*
@@ -108,7 +109,7 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_STAGED,
 	/*
 	 * Ended with bpf_reclaim_keep(), at any node. A folio that the kernel had completed
-	 * before, which UNPREPARED counts, is not counted again by its end.
+	 * before, which UNPREPARED or YIELDED counts, is not counted again by its end.
 	 */
 	BPF_RECLAIM_STAT_KEPT,
 	/*
@@ -122,14 +123,34 @@ enum bpf_reclaim_stat {
 	 */
 	BPF_RECLAIM_STAT_PREPARED,
 	/*
-	 * Folios that these two were asked for and that had no write to do. The kernel's path
-	 * took them.
+	 * Folios that these two were asked for and did not take. Such a folio had no write to
+	 * do, or a task waited for it already: the kernel gives the extension no folio that has
+	 * PG_waiters set, also where an earlier wait left the flag. The kernel's path took them.
 	 */
 	BPF_RECLAIM_STAT_UNPREPARED,
 	/*
+	 * Folios that gave way to a task where their write would start: a task came to wait
+	 * for the lock of the folio while it was locked at "prepared". The kernel activates and
+	 * unlocks such a folio there, in bpf_reclaim_write(), which returns
+	 * BPF_RECLAIM_NOT_WRITTEN, and where it has the write of a folio that the code
+	 * prepared. A folio that gave way in a kfunc has no end counted. One that gave way in the
+	 * kernel's write was counted as STAGED when its code ended it. This is what a batch
+	 * loses: the folios that were touched while they waited prepared.
+	 *
+	 * The kernel would not write such a folio without this either, because the task holds a
+	 * reference to it. It would unlock the folio and keep it, and count it as given to
+	 * pageout() and put back.
+	 *
+	 * The task is a fault on the folio in most cases. It is any task that waits for the
+	 * lock: swapoff, UFFDIO_MOVE and ksmd count as well. And the count is an upper bound: a
+	 * task that was killed while it waited leaves its mark on the folio, and so does
+	 * memory_failure() on a large folio that it has not marked as poisoned yet.
+	 */
+	BPF_RECLAIM_STAT_YIELDED,
+	/*
 	 * Folios that bpf_reclaim_write() gave to pageout(). The outcome that the kfunc returns
-	 * says what the write made of the folio. A folio that is poisoned, or that an executor
-	 * has outside a round, is not given.
+	 * says what the write made of the folio. A folio that yielded, that is poisoned, or
+	 * that an executor has outside a round is not given.
 	 */
 	BPF_RECLAIM_STAT_WRITTEN,
 	/*
@@ -192,6 +213,9 @@ enum bpf_reclaim_stat {
  * @done: how the kernel ended a folio that it has completed, an enum reclaim_done. Valid
  *	with @step RECLAIM_STEP_DONE.
  * @out: the folio is with the executors: in the queue "exec", or in the hands of one
+ * @yielded: bpf_reclaim_write() did not write the folio, because a task waited for it. The
+ *	kernel has completed the folio, see reclaim_ext_yield() in mm/bpf_reclaim.c: @step is
+ *	RECLAIM_STEP_DONE, and the folio is at "written" for its code.
  *
  * folio->lru.next names the state while code of the extension has the folio. The state is
  * in the call for a folio without a frame, and in the slot of the frame otherwise.
@@ -204,6 +228,7 @@ struct reclaim_ext_state {
 	u8 step;
 	u8 done;
 	bool out;
+	bool yielded;
 };
 
 /**

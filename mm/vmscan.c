@@ -2145,12 +2145,19 @@ struct folio *reclaim_list_next(struct reclaim_list *l)
  * mapped any more, in a scan that may write. The folio is locked since stage
  * (a) checked it for writeback, and the extension keeps it locked across the
  * flush, so it stays as it is now.
+ *
+ * It does not get a folio that has PG_waiters set: a task waits for the folio,
+ * or the flag is left from an earlier wait, see folio_wake_bit(). The loop of
+ * the kernel unlocks such a folio after the flush, which wakes the task and
+ * clears the flag. So PG_waiters is clear on every folio that an extension
+ * keeps locked, and a flag that is set later says that a task came to wait
+ * for the folio in that time, see reclaim_ext_yields() in mm/bpf_reclaim.c.
  */
 static bool reclaim_ext_takes(struct folio *folio, struct scan_control *sc)
 {
 	return folio_test_anon(folio) && folio_test_swapcache(folio) &&
 	       !folio_mapped(folio) && folio_test_dirty(folio) &&
-	       !folio_maybe_dma_pinned(folio) &&
+	       !folio_maybe_dma_pinned(folio) && !folio_test_waiters(folio) &&
 	       may_enter_fs(folio, sc->gfp_mask) && sc->may_writepage;
 }
 
