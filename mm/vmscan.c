@@ -1387,6 +1387,30 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 	return folio;
 }
 
+/*
+ * One shrink_folio_list() call: its list, what its caller says about the
+ * scan, and what the call collects. The stages of the call work on it.
+ */
+struct reclaim_list {
+	/* The folios that no stage has taken yet. */
+	struct list_head *folio_list;
+	struct pglist_data *pgdat;
+	struct scan_control *sc;
+	struct reclaim_stat *stat;
+	struct mem_cgroup *memcg;
+	bool ignore_references;
+	/* Folios that can be demoted are not reclaimed in this pass. */
+	bool do_demote_pass;
+	unsigned int nr_reclaimed;
+	/* Folios that are off their mappings and wait to be freed. */
+	struct folio_batch free_folios;
+	/* Folios that go back to the caller. */
+	struct list_head ret_folios;
+	struct list_head demote_folios;
+	struct staged_folios staged;
+	struct swap_io_ctx ctx;
+};
+
 static int staged_folios_alloc_swap(struct staged_folios *staged,
 		struct folio *folio)
 {
@@ -1414,22 +1438,27 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 		struct reclaim_stat *stat, bool ignore_references,
 		struct mem_cgroup *memcg)
 {
-	struct folio_batch free_folios;
-	LIST_HEAD(ret_folios);
-	LIST_HEAD(demote_folios);
-	struct staged_folios staged = {
-		.unflushed = LIST_HEAD_INIT(staged.unflushed),
-		.flushed = LIST_HEAD_INIT(staged.flushed),
-	};
-	unsigned int nr_reclaimed = 0, nr_demoted = 0;
+	struct reclaim_list l;
+	unsigned int nr_demoted = 0;
 	unsigned int pgactivate = 0;
-	bool do_demote_pass;
-	struct swap_io_ctx ctx = {};
 
-	folio_batch_init(&free_folios);
+	l.folio_list = folio_list;
+	l.pgdat = pgdat;
+	l.sc = sc;
+	l.stat = stat;
+	l.memcg = memcg;
+	l.ignore_references = ignore_references;
+	l.nr_reclaimed = 0;
+	folio_batch_init(&l.free_folios);
+	INIT_LIST_HEAD(&l.ret_folios);
+	INIT_LIST_HEAD(&l.demote_folios);
+	INIT_LIST_HEAD(&l.staged.unflushed);
+	INIT_LIST_HEAD(&l.staged.flushed);
+	l.staged.nr_folios = 0;
+	l.ctx = (struct swap_io_ctx){};
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
-	do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
+	l.do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
 
 retry:
 	/*
@@ -1451,7 +1480,7 @@ retry:
 	 *
 	 * TODO: the stages of this algorithm should be cleanly separated.
 	 */
-	while (!list_empty(folio_list) || !staged_folios_empty(&staged)) {
+	while (!list_empty(folio_list) || !staged_folios_empty(&l.staged)) {
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
@@ -1462,7 +1491,7 @@ retry:
 
 		cond_resched();
 
-		folio = staged_folios_next(&staged, folio_list);
+		folio = staged_folios_next(&l.staged, folio_list);
 		if (folio) {
 			nr_pages = folio_nr_pages(folio);
 			goto reclaim_staged;
@@ -1610,7 +1639,7 @@ retry:
 				 * Don't wait for writeback while keeping
 				 * staged folios locked.
 				 */
-				staged_folios_flush(&staged);
+				staged_folios_flush(&l.staged);
 				folio_wait_writeback(folio);
 				/* then go back and try same folio again */
 				list_add_tail(&folio->lru, folio_list);
@@ -1635,9 +1664,9 @@ retry:
 		 * Before reclaiming the folio, try to relocate
 		 * its contents to another node.
 		 */
-		if (do_demote_pass &&
+		if (l.do_demote_pass &&
 		    (thp_migration_supported() || !folio_test_large(folio))) {
-			list_add(&folio->lru, &demote_folios);
+			list_add(&folio->lru, &l.demote_folios);
 			folio_unlock(folio);
 			continue;
 		}
@@ -1669,7 +1698,7 @@ retry:
 				    split_folio_to_list(folio, folio_list))
 					goto activate_locked;
 			}
-			ret = staged_folios_alloc_swap(&staged, folio);
+			ret = staged_folios_alloc_swap(&l.staged, folio);
 			if (ret) {
 				int __maybe_unused order = folio_order(folio);
 
@@ -1688,7 +1717,7 @@ retry:
 				}
 #endif
 				count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-				if (staged_folios_alloc_swap(&staged, folio))
+				if (staged_folios_alloc_swap(&l.staged, folio))
 					goto activate_locked_split;
 			}
 			/*
@@ -1751,7 +1780,7 @@ retry:
 			}
 		}
 
-		staged_folios_add(&staged, folio, unmapped);
+		staged_folios_add(&l.staged, folio, unmapped);
 		continue;
 
 reclaim_staged:
@@ -1803,7 +1832,7 @@ reclaim_staged:
 			if (!sc->may_writepage)
 				goto keep_locked;
 
-			written = reclaim_folio_write(&ctx, folio, folio_list);
+			written = reclaim_folio_write(&l.ctx, folio, folio_list);
 			/*
 			 * If shmem folio is split when writeback to swap,
 			 * the tail pages will make their own pass through
@@ -1831,7 +1860,7 @@ reclaim_staged:
 		case FOLIO_FREE_DONE:
 			break;
 		case FOLIO_FREE_RACED:
-			nr_reclaimed += nr_pages;
+			l.nr_reclaimed += nr_pages;
 			continue;
 		case FOLIO_FREE_ACTIVATE:
 			goto activate_locked;
@@ -1843,8 +1872,8 @@ reclaim_staged:
 		 * Folio may get swapped out as a whole, need to account
 		 * all pages in it.
 		 */
-		nr_reclaimed += nr_pages;
-		reclaim_folio_batch_add(&free_folios, folio);
+		l.nr_reclaimed += nr_pages;
+		reclaim_folio_batch_add(&l.free_folios, folio);
 		continue;
 
 activate_locked_split:
@@ -1862,20 +1891,20 @@ activate_locked:
 keep_locked:
 		folio_unlock(folio);
 keep:
-		list_add(&folio->lru, &ret_folios);
+		list_add(&folio->lru, &l.ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
 	}
 	/* 'folio_list' is always empty here */
 
 	/* Migrate folios selected for demotion */
-	nr_demoted = demote_folio_list(&demote_folios, pgdat, memcg);
-	nr_reclaimed += nr_demoted;
+	nr_demoted = demote_folio_list(&l.demote_folios, pgdat, memcg);
+	l.nr_reclaimed += nr_demoted;
 	stat->nr_demoted += nr_demoted;
 	/* Folios that could not be demoted are still in @demote_folios */
-	if (!list_empty(&demote_folios)) {
+	if (!list_empty(&l.demote_folios)) {
 		/* Folios which weren't demoted go back on @folio_list */
-		list_splice_init(&demote_folios, folio_list);
+		list_splice_init(&l.demote_folios, folio_list);
 
 		/*
 		 * goto retry to reclaim the undemoted folios in folio_list if
@@ -1894,20 +1923,20 @@ keep:
 		 * not real memory pressure.
 		 */
 		if (!sc->proactive) {
-			do_demote_pass = false;
+			l.do_demote_pass = false;
 			goto retry;
 		}
 	}
 
 	pgactivate = stat->nr_activate[0] + stat->nr_activate[1];
 
-	reclaim_folio_batch_free(&free_folios);
+	reclaim_folio_batch_free(&l.free_folios);
 
-	list_splice(&ret_folios, folio_list);
+	list_splice(&l.ret_folios, folio_list);
 	count_vm_events(PGACTIVATE, pgactivate);
 
-	swap_write_submit(&ctx);
-	return nr_reclaimed;
+	swap_write_submit(&l.ctx);
+	return l.nr_reclaimed;
 }
 
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
