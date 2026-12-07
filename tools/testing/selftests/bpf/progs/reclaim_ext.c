@@ -14,6 +14,7 @@ extern struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list) __ksym;
 extern bool bpf_reclaim_prepare(struct folio *folio) __ksym;
 extern void bpf_reclaim_finish(struct folio *folio) __ksym;
 extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
+extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_cgroup_id(struct folio *folio) __ksym;
 extern __u32 bpf_reclaim_nr_pages(struct folio *folio) __ksym;
 extern __u64 bpf_reclaim_stat(__u32 item) __ksym;
@@ -33,6 +34,9 @@ enum {
 	/* and list_sleeps(), which may sleep: */
 	MODE_PREPARE,	/* prepares it, and ends it at "prepared": the kernel writes */
 	MODE_PREPARE_KEEP,	/* prepares it, and keeps it at "prepared" */
+	MODE_WRITE,	/* prepares, writes, and ends it at "written" */
+	MODE_WRITE_KEEP,	/* prepares, writes, and keeps it at "written" */
+	MODE_WRITE_ACTIVATE,	/* prepares, writes, and activates it at "written" */
 };
 
 /* Set by the test: what the extension does with the folios of cgroup @cgid. */
@@ -137,11 +141,13 @@ struct bpf_reclaim_ops reclaim_ext = {
 
 /*
  * A list() that may sleep. It prepares each folio of the cgroup alone, with one flush for
- * each. A folio that bpf_reclaim_prepare() declines has no write to do: the code ends it,
- * and the kernel completes what it decided.
+ * each, and writes it in the scanning task. A folio that bpf_reclaim_prepare() declines has
+ * no write to do: the code ends it, and the kernel completes what it decided.
  */
 static __always_inline void sleeps_one(struct folio *folio)
 {
+	__u32 out;
+
 	if (mode < MODE_PREPARE) {
 		bpf_reclaim_finish(folio);
 		return;
@@ -158,6 +164,17 @@ static __always_inline void sleeps_one(struct folio *folio)
 		return;
 	case MODE_PREPARE_KEEP:
 		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	out = bpf_reclaim_write(folio);
+	if (out < 4)
+		__sync_fetch_and_add(&outcome[out], 1);
+	switch (mode) {
+	case MODE_WRITE_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	case MODE_WRITE_ACTIVATE:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
 		return;
 	}
 	bpf_reclaim_finish(folio);

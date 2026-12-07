@@ -205,6 +205,49 @@ void BPF_PROG(stores, struct bpf_reclaim_list *list)
 }
 CASE(case_stores, stores);
 
+/* bpf_reclaim_write() is an edge from "prepared", and the folio is at "isolated". */
+SEC("struct_ops.s/list")
+void BPF_PROG(write_isolated, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_isolated, write_isolated);
+
+/* bpf_reclaim_prepare() may decline, and the folio is still at "isolated" then. */
+SEC("struct_ops.s/list")
+void BPF_PROG(write_declined, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	bpf_reclaim_prepare(folio);
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_declined, write_declined);
+
+/* The folio is written once. */
+SEC("struct_ops.s/list")
+void BPF_PROG(write_twice, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio)) {
+		bpf_reclaim_write(folio);
+		bpf_reclaim_write(folio);
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_twice, write_twice);
+
 /* bpf_reclaim_prepare() is an edge from "isolated", and the folio is at "prepared". */
 SEC("struct_ops.s/list")
 void BPF_PROG(prepare_twice, struct bpf_reclaim_list *list)
@@ -218,6 +261,53 @@ void BPF_PROG(prepare_twice, struct bpf_reclaim_list *list)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_prepare_twice, prepare_twice);
+
+/* And not from "written". */
+SEC("struct_ops.s/list")
+void BPF_PROG(prepare_written, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio)) {
+		bpf_reclaim_write(folio);
+		bpf_reclaim_prepare(folio);
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_prepare_written, prepare_written);
+
+/* The folio is at "prepared" on one way and at "isolated" on the other. */
+SEC("struct_ops.s/list")
+void BPF_PROG(write_maybe, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (list->why && !bpf_reclaim_prepare(folio)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_maybe, write_maybe);
+
+/* The write sleeps, and this member may not. */
+SEC("struct_ops/list")
+void BPF_PROG(write_no_sleep, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio))
+		bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_write_no_sleep, write_no_sleep);
 
 /* Only list() walks a list: a program that is no member has none. */
 SEC("?syscall")

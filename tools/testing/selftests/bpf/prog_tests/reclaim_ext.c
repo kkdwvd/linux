@@ -623,6 +623,17 @@ static void test_prepare(void)
 }
 
 /*
+ * A folio that the code wrote and then kept went to the swap, and the extension did not
+ * give it to be freed.
+ */
+static void test_written_keep(void)
+{
+	kept(skel->maps.reclaim_ext_sleeps, MODE_WRITE_KEEP, "keep at written");
+	ASSERT_GT(skel->bss->outcome[BPF_RECLAIM_STORED], 0, "stored");
+	kept(skel->maps.reclaim_ext_sleeps, MODE_WRITE_ACTIVATE, "activate at written");
+}
+
+/*
  * Why the folio came: memory.reclaim, memory.max set below what the child has, and the
  * MADV_PAGEOUT of the child. kswapd and direct reclaim need the whole guest short of memory.
  */
@@ -669,7 +680,7 @@ static void test_why(void)
 
 /*
  * A THP comes whole: one entry of 512 pages, and it is swapped out whole. By the kernel's
- * own path.
+ * own path, and by a list() that writes it.
  */
 static void thp_one(struct bpf_map *map, int mode, const char *name)
 {
@@ -708,6 +719,7 @@ out:
 static void test_thp(void)
 {
 	thp_one(skel->maps.reclaim_ext, MODE_NATIVE, "thp, the kernel's path");
+	thp_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "thp, written by list()");
 }
 
 /*
@@ -736,6 +748,54 @@ static void test_unwound(void)
 {
 	unwound(MODE_THROW, "bpf_throw");
 	unwound(MODE_DIVES, "stack");
+}
+
+/*
+ * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
+ * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
+ * that was prepared went to the swap, and the counters are those of a run without the
+ * extension. A folio that the prepare declined goes the kernel's way.
+ */
+static void written(struct bpf_map *map, const char *name)
+{
+	__u64 *out = skel->bss->outcome, prepared;
+	typeof(*ext_stats()) *st;
+	struct stats base, d;
+	int err;
+
+	err = reclaim_child(NULL, MODE_NATIVE, &base);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	err = reclaim_child(map, MODE_WRITE, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, name);
+	st = ext_stats();
+	prepared = skel->bss->prepared;
+	ASSERT_GT(prepared, CHILD_SIZE / page_size / 2, name);
+	ASSERT_EQ(prepared + skel->bss->declined, skel->bss->entries, name);
+	ASSERT_EQ(st->prepared, prepared, name);
+	ASSERT_EQ(out[0] + out[1] + out[2] + out[3], prepared, name);
+	ASSERT_EQ(st->written, prepared, name);
+	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	ASSERT_EQ(st->freed + st->put_back, prepared, name);
+	/* A declined prepare is not staged: the kernel completes its own decision. */
+	ASSERT_EQ(st->staged, skel->bss->others, name);
+	ASSERT_LE(swapped(&d), seen(), name);
+	if (!ASSERT_GE(swapped(&d), out[BPF_RECLAIM_STORED] + out[BPF_RECLAIM_WRITTEN], name) ||
+	    !ASSERT_TRUE(near(d.v[S_PGSTEAL], base.v[S_PGSTEAL]), name) ||
+	    env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu entries, %llu prepared %llu declined, not written %llu "
+			"stored %llu written %llu refused %llu, swapped %lld, pgsteal %lld (%lld "
+			"without)\n", name, skel->bss->entries, prepared, skel->bss->declined,
+			out[0], out[1], out[2], out[3], swapped(&d), d.v[S_PGSTEAL],
+			base.v[S_PGSTEAL]);
+}
+
+static void test_write(void)
+{
+	written(skel->maps.reclaim_ext_sleeps, "write");
+	if (!zswap_was[0] || write_file(ZSWAP_ENABLED, "Y"))
+		return;
+	written(skel->maps.reclaim_ext_sleeps, "write, zswap");
+	write_file(ZSWAP_ENABLED, "N");
 }
 
 /*
@@ -791,6 +851,7 @@ static void test_detach(void)
 {
 	detach_one(skel->maps.reclaim_ext, MODE_NATIVE, "detach");
 	detach_one(skel->maps.reclaim_ext_sleeps, MODE_PREPARE, "detach, prepare");
+	detach_one(skel->maps.reclaim_ext_sleeps, MODE_WRITE, "detach, write");
 }
 
 /* One extension at a time. */
@@ -831,8 +892,20 @@ static const struct {
 	{ "case_read_after", "invalid mem access 'scalar'" },
 	{ "case_ask_after", "R1 type=scalar expected=" },
 	{ "case_stores", "only read is supported" },
+	{ "case_write_isolated",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node isolated of path reclaim_folio" },
+	{ "case_write_declined",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node isolated of path reclaim_folio" },
+	{ "case_write_twice",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node written of path reclaim_folio" },
 	{ "case_prepare_twice",
 	  "kfunc bpf_reclaim_prepare cannot be called while the invocation is at node prepared of path reclaim_folio" },
+	{ "case_prepare_written",
+	  "kfunc bpf_reclaim_prepare cannot be called while the invocation is at node written of path reclaim_folio" },
+	{ "case_write_maybe",
+	  "kfunc bpf_reclaim_write cannot be called while the invocation is at node isolated of path reclaim_folio" },
+	/* bpf_reclaim_prepare() sleeps, and it comes before the write. */
+	{ "case_write_no_sleep", "program must be sleepable to call sleepable kfunc bpf_reclaim_prepare" },
 	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
 };
 
@@ -915,6 +988,10 @@ void serial_test_reclaim_ext(void)
 		test_activate();
 	if (test__start_subtest("prepare"))
 		test_prepare();
+	if (test__start_subtest("write"))
+		test_write();
+	if (test__start_subtest("written_keep"))
+		test_written_keep();
 	if (test__start_subtest("why"))
 		test_why();
 	if (test__start_subtest("thp"))
