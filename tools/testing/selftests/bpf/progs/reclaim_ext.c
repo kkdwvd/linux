@@ -37,11 +37,16 @@ enum {
 	MODE_WRITE,	/* prepares, writes, and ends it at "written" */
 	MODE_WRITE_KEEP,	/* prepares, writes, and keeps it at "written" */
 	MODE_WRITE_ACTIVATE,	/* prepares, writes, and activates it at "written" */
+	MODE_SLOW,	/* waits for slow_ns at "isolated" and at "prepared", then ends it */
 };
 
 /* Set by the test: what the extension does with the folios of cgroup @cgid. */
 int mode;
 __u64 cgid;
+/*
+ * Set by the test: how long MODE_SLOW waits.
+ */
+__u64 slow_ns;
 
 /* The folios of @cgid, their pages, why they came, and the large ones. */
 __u64 entries, pages, large;
@@ -55,6 +60,22 @@ __u64 outcome[4];
 __u64 prepared, declined;
 
 unsigned long frames;
+
+/*
+ * While code of the extension has a folio, the kernel keeps a word of its own in
+ * folio->lru.next. That is the first word of the union of struct page, the compound_info of
+ * the folio's first page. A lookup of the folio by another task reads it while the code
+ * runs, and bit 0 set would make the page a tail page to it. These count the words seen
+ * with bit 0 set, at the entry and after the code ended the folio, and the words looked at.
+ */
+__u64 odd_entry, odd_end, words;
+
+static __always_inline void word_check(struct folio *folio, __u64 *odd)
+{
+	__sync_fetch_and_add(&words, 1);
+	if (folio->page.compound_info & 1)
+		__sync_fetch_and_add(odd, 1);
+}
 
 /* It calls itself until the stack has no room, and the kernel unwinds the program. */
 __naked __noinline __used
@@ -74,6 +95,25 @@ static unsigned long dives(void)
 	);
 }
 
+/*
+ * Hold the task up for @ns. The iterators bound the loop: one that can_loop bounds ends after
+ * 250 ms.
+ */
+static __always_inline void stall(__u64 ns)
+{
+	__u64 t = bpf_ktime_get_ns();
+	int i, j;
+
+	if (!ns)
+		return;
+	bpf_for(i, 0, 1 << 16) {
+		bpf_for(j, 0, 1 << 16) {
+			if (bpf_ktime_get_ns() - t >= ns)
+				return;
+		}
+	}
+}
+
 /* Count a folio. Returns false for a folio of another cgroup. */
 static __always_inline bool counted(struct folio *folio, __u32 reason)
 {
@@ -83,6 +123,7 @@ static __always_inline bool counted(struct folio *folio, __u32 reason)
 		__sync_fetch_and_add(&others, 1);
 		return false;
 	}
+	word_check(folio, &odd_entry);
 	nr = bpf_reclaim_nr_pages(folio);
 	__sync_fetch_and_add(&entries, 1);
 	__sync_fetch_and_add(&pages, nr);
@@ -152,6 +193,8 @@ static __always_inline void sleeps_one(struct folio *folio)
 		bpf_reclaim_finish(folio);
 		return;
 	}
+	if (mode == MODE_SLOW)
+		stall(slow_ns);
 	if (!bpf_reclaim_prepare(folio)) {
 		__sync_fetch_and_add(&declined, 1);
 		bpf_reclaim_finish(folio);
@@ -164,6 +207,10 @@ static __always_inline void sleeps_one(struct folio *folio)
 		return;
 	case MODE_PREPARE_KEEP:
 		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	case MODE_SLOW:
+		stall(slow_ns);
+		bpf_reclaim_finish(folio);
 		return;
 	}
 	out = bpf_reclaim_write(folio);
@@ -214,6 +261,21 @@ SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_null = {
 	.list = (void *)list_null,
 };
+
+/* The word after the code ended the folio, see word_check(). */
+SEC("fexit/bpf_reclaim_finish")
+int BPF_PROG(word_finish, struct folio *folio)
+{
+	word_check(folio, &odd_end);
+	return 0;
+}
+
+SEC("fexit/bpf_reclaim_keep")
+int BPF_PROG(word_keep, struct folio *folio, __u32 how)
+{
+	word_check(folio, &odd_end);
+	return 0;
+}
 
 /* The kernel's counters of the extension that was attached last. */
 struct {

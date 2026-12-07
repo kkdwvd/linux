@@ -287,6 +287,21 @@ static void touch(volatile char *p, size_t size)
 	(void)sink;
 }
 
+struct toucher_arg {
+	char *p;
+	size_t size;
+	volatile bool stop;
+};
+
+static void *toucher(void *arg)
+{
+	struct toucher_arg *a = arg;
+
+	while (!a->stop)
+		touch(a->p, a->size);
+	return NULL;
+}
+
 /*
  * It runs and touches no memory, so the address space of the child stays on its CPU. Its
  * stack is memory of the cgroup too: a counter there faults on the page when reclaim has
@@ -341,6 +356,15 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 				madvise(p, size, MADV_PAGEOUT);
 				touch(p, size);
 			}
+		case CHILD_STRESS: {
+			/* One thread writes its memory back while the other pages it out. */
+			struct toucher_arg a = { p, size };
+
+			if (pthread_create(&t, NULL, toucher, &a))
+				_exit(1);
+			for (;;)
+				madvise(p, size, MADV_PAGEOUT);
+		}
 		}
 		if (write(ack, &c, 1) != 1)
 			_exit(1);
@@ -874,6 +898,67 @@ static void test_busy(void)
 }
 
 /*
+ * While code of the extension has a folio, the kernel keeps a word in folio->lru.next. That
+ * is the first word of the union of struct page, whose bit 0 is PageTail(). Another task that
+ * looks the folio up by its first page reads it meanwhile: a fault that finds the folio in
+ * the swap cache does. A word with bit 0 set has page_folio() take the page for a tail page,
+ * and the fault goes on with a folio that is not one.
+ *
+ * One thread of the child pages its memory out in a loop while the other writes it back,
+ * with an extension that takes its time over each folio. The extension reads the word at
+ * the entry and after each kfunc that ends the folio. The test runs until LOOKUP_SWAPINS
+ * pages came back, or for LOOKUP_SECS at most on a slow guest. It asserts the bit and not
+ * the pace, and skips if there were too few faults to tell.
+ */
+#define LOOKUP_SWAPINS	2000
+#define LOOKUP_SECS	20
+
+static void test_lookup(void)
+{
+	struct bpf_link *link = NULL, *words[2] = {};
+	struct stats before, d;
+	struct child c;
+	int i;
+
+	counts_reset(MODE_SLOW);
+	skel->bss->slow_ns = 50 * 1000;
+	skel->bss->odd_entry = skel->bss->odd_end = skel->bss->words = 0;
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_sleeps);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	words[0] = bpf_program__attach(skel->progs.word_finish);
+	words[1] = bpf_program__attach(skel->progs.word_keep);
+	if (!ASSERT_OK_PTR(words[0], "attach word_finish") ||
+	    !ASSERT_OK_PTR(words[1], "attach word_keep"))
+		goto out;
+	stats_read(&before);
+	child_do(&c, CHILD_STRESS);
+	for (i = 0; i < LOOKUP_SECS * 10; i++) {
+		usleep(100 * 1000);
+		stats_read(&d);
+		if (d.v[S_PSWPIN] - before.v[S_PSWPIN] >= LOOKUP_SWAPINS)
+			break;
+	}
+	child_stop(&c);
+	stats_delta(&d, &before);
+	ASSERT_GT(skel->bss->words, 0, "words looked at");
+	ASSERT_EQ(skel->bss->odd_entry, 0, "bit 0 at the entry");
+	ASSERT_EQ(skel->bss->odd_end, 0, "bit 0 after the end");
+	if (env.verbosity > VERBOSE_NONE || d.v[S_PSWPIN] < LOOKUP_SWAPINS)
+		fprintf(stderr, "lookup: %llu entries, %lld swapped in, in %d ms\n",
+			skel->bss->entries, d.v[S_PSWPIN], (i + 1) * 100);
+	if (d.v[S_PSWPIN] < LOOKUP_SWAPINS / 10)
+		test__skip();
+out:
+	bpf_link__destroy(words[0]);
+	bpf_link__destroy(words[1]);
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+/*
  * A case is one struct_ops map of progs/reclaim_ext_fail.c. The load fails with @msg in the
  * log, or succeeds if @msg is NULL.
  */
@@ -1002,6 +1087,8 @@ void serial_test_reclaim_ext(void)
 		test_detach();
 	if (test__start_subtest("busy"))
 		test_busy();
+	if (test__start_subtest("lookup"))
+		test_lookup();
 	if (test__start_subtest("refused"))
 		test_refused();
 out:
