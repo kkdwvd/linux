@@ -1738,6 +1738,21 @@ union bpf_attr {
 		 * verification.
 		 */
 		__s32		keyring_id;
+		/* A program whose parked coroutine frames this program calls.
+		 * It stays loaded for as long as this program is, and the two
+		 * share the maps that hold the frames. This program parks no
+		 * frame of its own.
+		 */
+		__u32		coro_prog_fd;
+		/*
+		 * The form for several programs: coro_prog_fds points to
+		 * coro_prog_cnt file descriptors, up to 8, and coro_prog_fd
+		 * is 0. This program calls the frames of each of them that it
+		 * takes out of a queue of a computation graph. It shares the
+		 * maps that hold parked frames with one of them.
+		 */
+		__u32		coro_prog_cnt;
+		__aligned_u64	coro_prog_fds;
 	};
 
 	struct { /* anonymous struct used by BPF_OBJ_* commands */
@@ -6733,6 +6748,10 @@ struct bpf_xdp_sock {
  * A valid XDP program must return one of these defined values. All other
  * return codes are reserved for future use. Unknown return codes will
  * result in packet drops and a warning via bpf_warn_invalid_xdp_action().
+ *
+ * XDP_CONSUME is returned after a kfunc such as bpf_xdp_frame_steal() made
+ * the program the owner of the frame. The driver is then told to redirect,
+ * and the redirect core completes that without touching the frame.
  */
 enum xdp_action {
 	XDP_ABORTED = 0,
@@ -6740,6 +6759,7 @@ enum xdp_action {
 	XDP_PASS,
 	XDP_TX,
 	XDP_REDIRECT,
+	XDP_CONSUME,
 };
 
 /* user accessible metadata for XDP packet hook

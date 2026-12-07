@@ -114,6 +114,50 @@ static int probe_kern_fd_array_cnt(int token_fd)
 	return probe_fd(ret);
 }
 
+/* Load a trivial program that is bound to another one, with coro_prog_fd or coro_prog_fds. */
+static int probe_coro_bound(int token_fd, bool several)
+{
+	struct bpf_insn insns[] = {
+		BPF_MOV64_IMM(BPF_REG_0, 0),
+		BPF_EXIT_INSN(),
+	};
+	LIBBPF_OPTS(bpf_prog_load_opts, prog_opts,
+		.token_fd = token_fd,
+		.prog_flags = token_fd ? BPF_F_TOKEN_FD : 0,
+	);
+	int ret, prog, insn_cnt = ARRAY_SIZE(insns);
+
+	prog = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
+	if (prog < 0) {
+		ret = -errno;
+		pr_warn("Error in %s(): %s. Couldn't load trivial BPF program.\n",
+			__func__, errstr(ret));
+		return ret;
+	}
+
+	if (several) {
+		prog_opts.coro_prog_fds = &prog;
+		prog_opts.coro_prog_cnt = 1;
+	} else {
+		prog_opts.coro_prog_fd = prog;
+	}
+	ret = bpf_prog_load(BPF_PROG_TYPE_SOCKET_FILTER, NULL, "GPL", insns, insn_cnt, &prog_opts);
+	close(prog);
+	return probe_fd(ret);
+}
+
+/* A kernel that does not know coro_prog_fd refuses the load with a bare -EINVAL. */
+static int probe_kern_coro_prog_fd(int token_fd)
+{
+	return probe_coro_bound(token_fd, false);
+}
+
+/* A kernel that knows coro_prog_fd may not know the form for several programs. */
+static int probe_kern_coro_prog_fds(int token_fd)
+{
+	return probe_coro_bound(token_fd, true);
+}
+
 /*
  * The kernel checks an exclusive map bound through fd_array_cnt against the
  * digest of the final program. Earlier kernels compared it as the map was
@@ -823,6 +867,13 @@ static struct kern_feature_desc {
 	},
 	[FEAT_EXCL_MAP_FD_ARRAY_CNT] = {
 		"exclusive map bound through fd_array_cnt", probe_kern_excl_map_fd_array_cnt,
+	},
+	[FEAT_CORO_PROG_FD] = {
+		"program bound to another one's coroutines (coro_prog_fd)", probe_kern_coro_prog_fd,
+	},
+	[FEAT_CORO_PROG_FDS] = {
+		"program bound to several programs' coroutines (coro_prog_fds)",
+		probe_kern_coro_prog_fds,
 	},
 };
 

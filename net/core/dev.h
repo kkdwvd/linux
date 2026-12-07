@@ -2,6 +2,8 @@
 #ifndef _NET_CORE_DEV_H
 #define _NET_CORE_DEV_H
 
+#include <linux/bpf_computation_graph.h>
+#include <linux/bpf_coro_queue.h>
 #include <linux/cleanup.h>
 #include <linux/types.h>
 #include <linux/rwsem.h>
@@ -29,6 +31,7 @@ extern int netdev_flow_limit_table_len;
 
 struct napi_struct *
 netdev_napi_by_id_lock(struct net *net, unsigned int napi_id);
+struct napi_struct *napi_by_id(unsigned int napi_id);
 struct net_device *dev_get_by_napi_id(unsigned int napi_id);
 
 struct net_device *netdev_put_lock(struct net_device *dev, struct net *net,
@@ -365,6 +368,10 @@ static inline void napi_set_irq_suspend_timeout(struct napi_struct *n,
 
 static inline enum netdev_napi_threaded napi_get_threaded(struct napi_struct *n)
 {
+	/* A BPF kthread polls it, the kernel's threaded mode is off. */
+	if (test_bit(NAPI_STATE_BPF, &n->state))
+		return NETDEV_NAPI_THREADED_DISABLED;
+
 	if (test_bit(NAPI_STATE_THREADED_BUSY_POLL, &n->state))
 		return NETDEV_NAPI_THREADED_BUSY_POLL;
 
@@ -384,6 +391,76 @@ napi_get_threaded_config(struct net_device *dev, struct napi_struct *n)
 
 int napi_set_threaded(struct napi_struct *n,
 		      enum netdev_napi_threaded threaded);
+
+#ifdef CONFIG_BPF_SYSCALL
+int napi_bpf_bind_locked(struct napi_struct *napi, struct task_struct *task);
+void napi_bpf_unbind_locked(struct napi_struct *napi);
+void napi_bpf_unbind_dev(struct net_device *dev);
+void napi_bpf_unbind_stop(struct net_device *dev);
+struct napi_struct *napi_bpf_by_id_lock(unsigned int napi_id);
+int napi_bpf_poll(unsigned int napi_id, u64 flags);
+bool napi_bpf_schedule(struct napi_struct *napi);
+bool napi_bpf_thread_takes(const struct napi_struct *napi);
+void napi_bpf_wake(const struct napi_struct *napi);
+void napi_bpf_claim_owned(struct napi_struct *napi);
+int napi_bpf_poll_owned(struct napi_struct *napi);
+void napi_bpf_leave_work(struct napi_struct *napi, int work);
+void napi_schedule_local(struct napi_struct *napi);
+void napi_schedule_native(struct napi_struct *napi);
+
+/*
+ * The queue "thread" of a NAPI, for the BPF kthread that the NAPI is bound to. The first bind
+ * of the NAPI allocates it, see napi_ext_bind_alloc(), so a NAPI that is never bound pays for
+ * a pointer. It stays through an unbind and a new bind, and goes with the NAPI, see
+ * napi_ext_del().
+ *
+ * napi_struct::bpf_thread is NULL until the first bind. That bind sets it before the bits
+ * that say that the NAPI is bound, see napi_bpf_bind_locked(). Only the deletion of the NAPI
+ * clears it, behind the unbind, and the memory is freed a grace period later.
+ *
+ * So two readers need no test. One owns a poll of a NAPI and has seen the bits: the NAPI is
+ * not deleted under it, and it orders its load of the bits before its load of the pointer
+ * with smp_rmb(). The other holds a poll that it took out of the queue: the unbind waits for
+ * it. A reader that has only a read section of RCU, or the lock of the device, tests the
+ * pointer: the NAPI may never have been bound, and without the lock it may be deleted
+ * meanwhile.
+ *
+ * @inst: The queue "thread" of the NAPI: a poll that waits with a frame for the thread. The
+ * keeper of <linux/bpf_coro_queue.h> keeps it.
+ * @link: The place of that poll in @inst.
+ * @napi: The NAPI.
+ * @rcu: Frees the memory.
+ */
+struct napi_bpf_thread {
+	struct bpf_coro_instance inst;
+	struct bpf_coro_link link;
+	struct napi_struct *napi;
+	struct rcu_head rcu;
+};
+
+/* The kernel took @napi, or a poll of it, from its thread: no turn of the thread has a result. */
+static inline void napi_bpf_forget_work(struct napi_struct *napi)
+{
+	atomic64_set(&napi->bpf_thread_work, 0);
+}
+#else
+static inline void napi_bpf_unbind_locked(struct napi_struct *napi)
+{
+}
+
+static inline void napi_bpf_unbind_dev(struct net_device *dev)
+{
+}
+
+static inline void napi_bpf_unbind_stop(struct net_device *dev)
+{
+}
+
+static inline bool napi_bpf_schedule(struct napi_struct *napi)
+{
+	return false;
+}
+#endif
 
 int netif_set_threaded(struct net_device *dev,
 		       enum netdev_napi_threaded threaded);
@@ -418,5 +495,188 @@ int dev_set_hwtstamp_phylib(struct net_device *dev,
 int dev_get_hwtstamp_phylib(struct net_device *dev,
 			    struct kernel_hwtstamp_config *cfg);
 int net_hwtstamp_validate(const struct kernel_hwtstamp_config *cfg);
+
+/*
+ * The extension at the step where a NAPI is scheduled: the path "napi" of net/core/napi_bpf.c.
+ * napi_ext_enter() returns one of these if the extension took the poll, and 0 if not.
+ * NAPI_EXT_REPOLLS: the poller keeps the NAPI and polls it again.
+ */
+#define NAPI_EXT_ENTERED	1
+#define NAPI_EXT_REPOLLS	2
+#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_BPF_JIT)
+DECLARE_STATIC_KEY_FALSE(napi_ext_key);
+DECLARE_STATIC_KEY_FALSE(napi_poll_hook_key);
+int napi_ext_enter(struct napi_struct *napi, u32 reason);
+int napi_ext_poll(struct napi_struct *napi);
+void napi_ext_add(struct napi_struct *napi);
+void napi_ext_del(struct napi_struct *napi);
+int napi_ext_bind_alloc(struct napi_struct *napi);
+void napi_ext_bind(struct napi_struct *napi);
+bool napi_ext_unbind(struct napi_struct *napi);
+void napi_ext_unbound(void);
+
+/* Is an extension attached, to some device? */
+static inline bool napi_ext_attached(void)
+{
+	return static_branch_unlikely(&napi_ext_key);
+}
+
+DECLARE_BPF_COMPUTE_KEY(napi);
+
+/*
+ * Is a program of the path "napi" loaded? The key of the graph says so, see
+ * DEFINE_BPF_COMPUTE_KEY(). Only such a program suspends a poll into the queue "thread" of a
+ * NAPI, and only the thread that runs one gets the result of a turn. So a thread that polls
+ * its NAPI while no such program is loaded looks for neither.
+ */
+static inline bool napi_ext_loaded(void)
+{
+	return bpf_compute_path_active(napi);
+}
+
+/*
+ * Does the extension that is attached get the polls that the kernel owes @napi? Not while
+ * the NAPI is in the kernel's threaded mode, which its administrator chose for it.
+ */
+static inline bool napi_ext_on(const struct napi_struct *napi)
+{
+	unsigned long val = READ_ONCE(napi->state);
+
+	return (val & NAPIF_STATE_EXT) &&
+	       (val & (NAPIF_STATE_THREADED | NAPIF_STATE_BPF)) != NAPIF_STATE_THREADED;
+}
+
+/* Is a poll of @napi pending with a frame? The caller owns the NAPI. See napi_ext_poll(). */
+static inline bool napi_ext_has_poll(const struct napi_struct *napi)
+{
+	return static_branch_unlikely(&napi_ext_key) && napi->bpf_poll_gen;
+}
+
+/*
+ * Does a poll of @napi wait in the queue "thread"? Read under the lock of the queue, in order
+ * with bpf_napi_enqueue_thread(): see bpf_coro_instance_look(). For the bind, which has
+ * stored the thread that the enqueue wakes. The NAPI has its queue by then.
+ */
+static inline bool napi_ext_look(struct napi_struct *napi)
+{
+	return bpf_coro_instance_look(&napi->bpf_thread->inst);
+}
+
+/*
+ * Does a poll of @napi wait in the queue "thread" with a frame? A snapshot. The callers found
+ * the NAPI by its ID in a read section of RCU, or have the lock of its device, so the pointer
+ * is tested: see struct napi_bpf_thread. A hint: the read takes no lock and is in no order
+ * with bpf_napi_enqueue_thread(). A caller that the enqueue must not miss looks with
+ * napi_ext_look().
+ */
+static inline bool napi_ext_waits(const struct napi_struct *napi)
+{
+	const struct napi_bpf_thread *t;
+
+	if (!napi_ext_loaded())
+		return false;
+	t = READ_ONCE(napi->bpf_thread);
+	return t && bpf_coro_instance_pending(&t->inst);
+}
+#else
+static inline int napi_ext_enter(struct napi_struct *napi, u32 reason)
+{
+	return 0;
+}
+
+static inline bool napi_ext_attached(void)
+{
+	return false;
+}
+
+static inline bool napi_ext_loaded(void)
+{
+	return false;
+}
+
+static inline int napi_ext_poll(struct napi_struct *napi)
+{
+	return -1;
+}
+
+static inline void napi_ext_add(struct napi_struct *napi)
+{
+}
+
+static inline void napi_ext_del(struct napi_struct *napi)
+{
+}
+
+static inline int napi_ext_bind_alloc(struct napi_struct *napi)
+{
+	return 0;
+}
+
+static inline bool napi_ext_has_poll(const struct napi_struct *napi)
+{
+	return false;
+}
+
+static inline void napi_ext_bind(struct napi_struct *napi)
+{
+}
+
+static inline bool napi_ext_unbind(struct napi_struct *napi)
+{
+	return false;
+}
+
+static inline void napi_ext_unbound(void)
+{
+}
+
+static inline bool napi_ext_look(struct napi_struct *napi)
+{
+	return false;
+}
+
+static inline bool napi_ext_waits(const struct napi_struct *napi)
+{
+	return false;
+}
+#endif
+
+/*
+ * The extension on the path of a packet: the path "rx" of net/core/napi_bpf.c. That file is
+ * built under CONFIG_BPF_JIT, so net/core/gro.c asks RX_EXT before it names any of this.
+ */
+#define RX_EXT	(IS_ENABLED(CONFIG_BPF_SYSCALL) && IS_ENABLED(CONFIG_BPF_JIT))
+DECLARE_STATIC_KEY_FALSE(rx_ext_key);
+extern u32 rx_ext_gen;
+gro_result_t rx_ext_arrive(struct gro_node *gro, struct sk_buff *skb);
+bool rx_ext_resume(struct gro_node *gro, struct sk_buff *skb);
+enum gro_result rx_ext_gro_receive(struct gro_node *gro, struct sk_buff *skb);
+
+/* The NAPI that @gro is the node of. Not for a node of its own, which has no id. */
+#define gro_napi(node)	container_of_const(node, struct napi_struct, gro)
+
+DECLARE_STATIC_KEY_FALSE(rx_ext_merge_key);
+int rx_ext_merge(struct sk_buff *p, struct sk_buff *skb);
+
+bool rx_ext_steered(struct sk_buff *skb);
+bool backlog_enqueue(struct sk_buff *skb, int cpu);
+
+/*
+ * The control block of a packet that waits in the queue "backlog" with a frame suspended in
+ * its head. Nothing else stores the address in @owner there.
+ */
+struct rx_ext_cb {
+	const void *owner;
+	u32 gen;	/* the attachment of the frame, see rx_ext_gen */
+};
+
+#define RX_EXT_CB(skb)	((struct rx_ext_cb *)(skb)->cb)
+
+/* Did an extension put @skb, which comes off a backlog, there? */
+static inline bool rx_ext_backlogged(const struct sk_buff *skb)
+{
+	return RX_EXT && static_branch_unlikely(&rx_ext_key) &&
+	       RX_EXT_CB(skb)->owner == &rx_ext_gen;
+}
 
 #endif

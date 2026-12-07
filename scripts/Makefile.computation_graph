@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Check computation graphs while the kernel builds.
+#
+# A Makefile lists the headers that define the computation graphs of its
+# directory and includes this file:
+#
+#	computation-graphs := foo_graph.h
+#	include $(srctree)/scripts/Makefile.computation_graph
+#
+# Each header is compiled for the build host together with the checks of
+# kernel/bpf/computation_graph_check.c, and the result runs once. The build
+# fails if a graph breaks a rule. See kernel/bpf/computation_graph_lint.c for
+# what a header has to define.
+
+computation-graph-lint := $(srctree)/kernel/bpf/computation_graph_lint.c
+computation-graph-deps := $(computation-graph-lint) \
+			  $(srctree)/kernel/bpf/computation_graph_check.c \
+			  $(srctree)/include/linux/bpf_computation_graph.h
+
+# The headers of tools/include stand in for the kernel's. The graph header is
+# the only kernel header that the host compiles.
+quiet_cmd_computation_graph_lint = LINT    $<
+      cmd_computation_graph_lint = $(HOSTCC) $(KBUILD_HOSTCFLAGS) \
+		-I$(srctree)/tools/include -idirafter $(srctree)/include \
+		-include $< -o $@ $(computation-graph-lint) && $(abspath $@) $<
+
+computation-graph-lints := $(addprefix $(obj)/,$(computation-graphs:.h=.lint))
+
+$(computation-graph-lints): $(obj)/%.lint: $(src)/%.h $(computation-graph-deps) FORCE
+	$(call if_changed,computation_graph_lint)
+
+always-y += $(computation-graphs:.h=.lint)
+targets += $(computation-graphs:.h=.lint)
