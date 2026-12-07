@@ -21,6 +21,7 @@ that goes into great technical depth about the BPF Architecture.
    helpers
    kfuncs
    computation_graph
+   reclaim_graph
    cpumasks
    fs_kfuncs
    programs
