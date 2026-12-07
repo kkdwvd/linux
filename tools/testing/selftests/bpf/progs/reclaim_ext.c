@@ -455,6 +455,53 @@ struct bpf_reclaim_ops reclaim_ext_batch = {
 };
 
 /*
+ * The same with staged batches of 64 for the folios that list() leaves to the kernel. With
+ * batch_k 64 this is the batch of the kernel that always collects 64.
+ */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_batch_b64 = {
+	.list = (void *)list_batch,
+	.batch = 64,
+};
+
+/*
+ * The policy of a constant batch and nothing else, for the measurements: a frame for each
+ * folio, which waits in "prepare" for a batch of batch_k folios, and a continuation that
+ * writes. It counts nothing and asks nothing about the folio, so what it costs is what the
+ * path costs. A folio that gets no frame goes the kernel's way.
+ */
+static __noinline __used void policy_resume(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+static __noinline __used void policy_destroy(void *frame)
+{
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_policy, struct bpf_reclaim_list *list)
+{
+	walk_batched(list, policy_resume, policy_destroy, false, batch_k);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy = {
+	.list = (void *)list_policy,
+};
+
+/* With staged batches of 64: the kernel that always collects 64, as a policy. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy_b64 = {
+	.list = (void *)list_policy,
+	.batch = 64,
+};
+
+/*
  * Executors. list_exec() lets each folio wait in "prepare" for a batch of batch_k folios,
  * and then gives it to the executors of exec_key. An executor is a thread that runs
  * exec_run(), which names list_exec() with __coro_prog(): it takes continuations out in a
@@ -608,11 +655,40 @@ struct bpf_reclaim_ops reclaim_ext_exec = {
 };
 
 /*
+ * The same policy as list_policy() with the write in an executor, for the measurements:
+ * after the prepare of its batch, a folio goes to the executors of exec_key, and
+ * policy_resume() is its continuation there. A folio that the queue declines is written
+ * in line.
+ */
+static __noinline __used void policy_exec_ready(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	((__u64 *)frame)[0] = (__u64)policy_resume;
+	if (bpf_reclaim_enqueue(frame, exec_key))
+		return;
+	bpf_reclaim_write(folio);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_policy_exec, struct bpf_reclaim_list *list)
+{
+	walk_batched(list, policy_exec_ready, policy_destroy, false, batch_k);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_policy_exec = {
+	.list = (void *)list_policy_exec,
+};
+
+/*
  * One round of an executor of exec_key, of exec_budget folios at most. Returns the number
  * of continuations that it took out, or -1 if it got no round.
  */
 SEC("syscall")
 __coro_prog(list_exec)
+__coro_prog(list_policy_exec)
 int exec_run(void *ctx)
 {
 	struct bpf_reclaim_round *round;
@@ -703,6 +779,13 @@ void BPF_PROG(list_null, struct bpf_reclaim_list *list)
 SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_null = {
 	.list = (void *)list_null,
+};
+
+/* The null extension with staged batches of 64: the kernel's own path, and its batch. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_null_b64 = {
+	.list = (void *)list_null,
+	.batch = 64,
 };
 
 /* The word after the code ended the folio, see word_check(). */

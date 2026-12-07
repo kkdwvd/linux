@@ -799,6 +799,17 @@ void BPF_PROG(join_prepared, struct bpf_reclaim_list *list)
 CASE(case_join_prepared, join_prepared);
 
 /*
+ * A list() that leaves every folio to the kernel. The map takes the values below at the
+ * attachment, past the verifier.
+ */
+SEC("struct_ops/list")
+void BPF_PROG(native, struct bpf_reclaim_list *list)
+{
+}
+/* A staged batch above BPF_RECLAIM_LIST_MAX. */
+CASE(case_batch, native, .batch = 1025);
+
+/*
  * The path "reclaim_scan": programs that are no member of a struct_ops. A program makes a
  * request for the root memcg, which is never run with a number of pages of 0.
  */
