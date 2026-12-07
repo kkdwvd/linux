@@ -27,6 +27,15 @@ extern struct bpf_reclaim_round *bpf_reclaim_round_begin(void) __ksym;
 extern void bpf_reclaim_round_end(struct bpf_reclaim_round *round) __ksym;
 extern struct bpf_reclaim_cont *bpf_reclaim_dequeue(__u32 key) __ksym;
 extern void bpf_reclaim_drop(struct bpf_reclaim_cont *cont) __ksym;
+extern struct bpf_reclaim_scan *bpf_reclaim_request(struct mem_cgroup *memcg,
+						    unsigned long nr_pages, int swappiness,
+						    __u32 list) __ksym;
+extern bool bpf_reclaim_scan_run(struct bpf_reclaim_scan *scan) __ksym;
+extern void bpf_reclaim_scan_done(struct bpf_reclaim_scan *scan) __ksym;
+extern struct cgroup *bpf_cgroup_from_id(__u64 cgid) __ksym;
+extern void bpf_cgroup_release(struct cgroup *cgrp) __ksym;
+extern struct mem_cgroup *bpf_get_mem_cgroup(struct cgroup_subsys_state *css) __ksym;
+extern void bpf_put_mem_cgroup(struct mem_cgroup *memcg) __ksym;
 extern void bpf_local_irq_save(unsigned long *flags) __weak __ksym;
 extern void bpf_local_irq_restore(unsigned long *flags) __weak __ksym;
 
@@ -533,6 +542,53 @@ int exec_run(void *ctx)
 	return n;
 }
 
+/*
+ * What a round is. A task has one round at a time, and a request to scan does not run in
+ * it. Returns a bit for each thing that went wrong.
+ */
+SEC("syscall")
+int round_rules(void *ctx)
+{
+	struct bpf_reclaim_round *round, *second;
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	int ret = 0;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, 16, -1, 0);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 4;
+	round = bpf_reclaim_round_begin();
+	if (!round) {
+		bpf_reclaim_scan_done(scan);
+		return 8;
+	}
+	second = bpf_reclaim_round_begin();
+	if (second) {
+		bpf_reclaim_round_end(second);
+		ret |= 16;
+	}
+	if (bpf_reclaim_scan_run(scan))
+		ret |= 32;
+	bpf_reclaim_round_end(round);
+	/* After the round the task can have another one. */
+	round = bpf_reclaim_round_begin();
+	if (round)
+		bpf_reclaim_round_end(round);
+	else
+		ret |= 64;
+	bpf_reclaim_scan_done(scan);
+	return ret;
+}
+
 /* The null extension: list() takes no folio, and the kernel's own loop takes every one. */
 SEC("struct_ops/list")
 void BPF_PROG(list_null, struct bpf_reclaim_list *list)
@@ -602,6 +658,52 @@ int read_stats(void *ctx)
 	st.lists = bpf_reclaim_stat(BPF_RECLAIM_STAT_LISTS);
 	st.lists_contended = bpf_reclaim_stat(BPF_RECLAIM_STAT_LISTS_CONTENDED);
 	return 0;
+}
+
+/*
+ * A request to reclaim from the cgroup, which the program runs in the calling task. The
+ * scan takes @list folios off the LRU at a time.
+ */
+struct scan_args {
+	__u64 nr_pages;
+	__u32 list;
+	int swappiness;
+};
+
+/* What the request reclaimed, and its own counters. */
+__u64 scan_reclaimed;
+struct {
+	__u64 scanned, entries, prepared, flushes, resumed;
+} req;
+
+SEC("syscall")
+int scan(struct scan_args *ctx)
+{
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	bool ran;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, ctx->nr_pages, ctx->swappiness, ctx->list);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 3;
+	ran = bpf_reclaim_scan_run(scan);
+	scan_reclaimed = scan->nr_reclaimed;
+	req.scanned = scan->stat[BPF_RECLAIM_STAT_SCANNED];
+	req.entries = scan->stat[BPF_RECLAIM_STAT_ENTRIES];
+	req.prepared = scan->stat[BPF_RECLAIM_STAT_PREPARED];
+	req.flushes = scan->stat[BPF_RECLAIM_STAT_FLUSHES];
+	req.resumed = scan->stat[BPF_RECLAIM_STAT_RESUMED];
+	bpf_reclaim_scan_done(scan);
+	return ran ? 0 : 4;
 }
 
 /*

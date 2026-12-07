@@ -1080,6 +1080,129 @@ static void test_declined(void)
 	declined_one(DECLINE_ENQUEUE, "declined, prepare_enqueue");
 }
 
+/* Mirrors struct scan_args of progs/reclaim_ext.c. */
+struct scan_args {
+	__u64 nr_pages;
+	__u32 list;
+	int swappiness;
+};
+
+/*
+ * A request to reclaim, which a program makes and runs in the calling task. The scan of the
+ * request takes lists of @list folios off the LRU, where the kernel takes 32, so a batch can
+ * have that many. The request counts for itself what the extension counts for all scans,
+ * and nothing else scans here.
+ */
+static void scan_one(__u32 list, int k, const char *name)
+{
+	struct scan_args args = { .nr_pages = CHILD_SIZE / page_size, .list = list, .swappiness = -1 };
+	typeof(skel->bss->req) *req = &skel->bss->req;
+	typeof(*ext_stats()) *st;
+	struct bpf_link *link = NULL;
+	struct stats before, d;
+	__u64 per_flush;
+	struct child c;
+	int i;
+
+	counts_reset(MODE_BATCH);
+	skel->bss->batch_k = k;
+	if (!child_start(&c, CHILD_SIZE, false) || !child_do(&c, CHILD_SPIN))
+		goto out;
+	link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext_batch);
+	if (!ASSERT_OK_PTR(link, "attach"))
+		goto out;
+	stats_read(&before);
+	/* A request is one pass, which may stop short. */
+	for (i = 0; i < 4 && args.nr_pages > 64; i++) {
+		if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, name))
+			goto out;
+		args.nr_pages -= args.nr_pages < skel->bss->scan_reclaimed ?
+				 args.nr_pages : skel->bss->scan_reclaimed;
+		if (i)
+			continue;
+		/* The first request scanned alone since the attach. */
+		st = ext_stats();
+		ASSERT_GT(req->entries, 0, name);
+		ASSERT_EQ(req->entries, st->entries, name);
+		ASSERT_EQ(req->scanned, st->scanned, name);
+		ASSERT_EQ(req->prepared, st->prepared, name);
+		ASSERT_EQ(req->flushes, st->flushes, name);
+		ASSERT_EQ(req->resumed, st->resumed, name);
+		ASSERT_GE(req->scanned, req->entries, name);
+		ASSERT_GT(skel->bss->scan_reclaimed, 0, name);
+	}
+	stats_delta(&d, &before);
+	st = ext_stats();
+	per_flush = st->flushes ? st->prepared / st->flushes : 0;
+	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
+	ASSERT_GT(d.v[S_PGSTEAL], CHILD_SIZE / page_size / 2, name);
+	/* A batch has what the list has, up to k. */
+	/* The list of the LRU has 32 folios, or 64 with MGLRU. */
+	if (!list)
+		ASSERT_LE(per_flush, 64, name);
+	else
+		ASSERT_GE(per_flush, (list < k ? list : k) / 2, name);
+	ASSERT_LE(per_flush, k, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu scanned, %llu entries, %llu prepared, %llu flushes (%llu "
+			"for each), %llu unprepared, %lld stolen\n", name, st->scanned, st->entries,
+			st->prepared, st->flushes, per_flush, st->unprepared, d.v[S_PGSTEAL]);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+static void test_scan(void)
+{
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	scan_one(0, 1024, "scan, the list of the LRU");
+	scan_one(256, 1024, "scan, lists of 256");
+	scan_one(1024, 512, "scan, lists of 1024, batches of 512");
+	scan_one(512, 64, "scan, lists of 512, batches of 64");
+}
+
+/*
+ * A request ends where it has reclaimed what it asked for, and its scan takes no list behind
+ * that: with the lists of the LRU, which have 32 folios or 64 with MGLRU, with lists of a
+ * size of its own, for fewer pages than a list of the LRU has, and with no extension
+ * attached. The memory of the child has no large folio, which could take a scan above.
+ */
+static void exact_one(__u64 nr_pages, __u32 list, bool attach, const char *name)
+{
+	struct scan_args args = { .nr_pages = nr_pages, .list = list, .swappiness = -1 };
+	struct bpf_link *link = NULL;
+	struct child c;
+
+	counts_reset(MODE_NATIVE);
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	if (attach) {
+		link = bpf_map__attach_struct_ops(skel->maps.reclaim_ext);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, name))
+		goto out;
+	ASSERT_EQ(skel->bss->scan_reclaimed, nr_pages, name);
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu pages asked, %llu reclaimed\n", name,
+			(unsigned long long)nr_pages, skel->bss->scan_reclaimed);
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+}
+
+static void test_scan_exact(void)
+{
+	exact_one(1100, 0, true, "scan_exact, the list of the LRU");
+	exact_one(1100, 1024, true, "scan_exact, lists of 1024");
+	exact_one(10, 0, true, "scan_exact, fewer pages than a list");
+	exact_one(1100, 256, false, "scan_exact, no extension");
+}
+
 /*
  * Executors: threads of the test that run exec_run() in a loop, each on a CPU of its own
  * next to the CPU of the test. A round takes what the queue has, and the thread rests for a
@@ -1424,6 +1547,12 @@ static void test_exec_irqs_off(void)
 	skel->bss->irqs_off = false;
 }
 
+/* A task has one round, and no request to scan runs in it. */
+static void test_round(void)
+{
+	ASSERT_EQ(run_prog(skel->progs.round_rules, NULL, 0), 0, "round_rules");
+}
+
 /*
  * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
  * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
@@ -1730,6 +1859,13 @@ static const struct {
 	  "kfunc bpf_reclaim_join_enqueue cannot suspend the invocation at node prepared of path reclaim_folio" },
 	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
 	{ "prepare_all_in_exec", "calling kernel function bpf_reclaim_prepare_all is not allowed" },
+	{ "ok_scan" },
+	{ "scan_leak", "Unreleased reference" },
+	{ "scan_twice",
+	  "kfunc bpf_reclaim_scan_run cannot be called while the invocation is at node scanned of path reclaim_scan" },
+	{ "scan_read_after", "invalid mem access 'scalar'" },
+	{ "scan_stores", "only read is supported" },
+	{ "scan_no_sleep", "calling kernel function bpf_reclaim_request is not allowed" },
 	{ "ok_executor" },
 	{ "exec_leak", "Unreleased reference" },
 	{ "round_end_in_hand", "cannot sleep with a continuation of queue exec" },
@@ -1839,6 +1975,8 @@ void serial_test_reclaim_ext(void)
 		test_thp();
 	if (test__start_subtest("unwound"))
 		test_unwound();
+	if (test__start_subtest("scan"))
+		test_scan();
 	if (test__start_subtest("exec"))
 		test_exec();
 	if (test__start_subtest("exec_finish"))
@@ -1851,6 +1989,8 @@ void serial_test_reclaim_ext(void)
 		test_exec_drop();
 	if (test__start_subtest("exec_lease"))
 		test_exec_lease();
+	if (test__start_subtest("round"))
+		test_round();
 	if (test__start_subtest("detach"))
 		test_detach();
 	if (test__start_subtest("busy"))
@@ -1859,6 +1999,8 @@ void serial_test_reclaim_ext(void)
 		test_lookup();
 	if (test__start_subtest("refused"))
 		test_refused();
+	if (test__start_subtest("scan_exact"))
+		test_scan_exact();
 	if (test__start_subtest("exec_detach"))
 		test_exec_detach();
 	if (test__start_subtest("declined"))
