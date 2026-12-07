@@ -580,6 +580,7 @@ enum {
 	MIGHT_THROW	 = BIT(2),
 	MIGHT_PARK	 = BIT(3),
 	ADDR		 = BIT(4),	/* the node of an address or of a map, see below */
+	MIGHT_DISABLE_BH = BIT(5),
 };
 
 /*
@@ -599,6 +600,9 @@ enum {
  * synchronous callback is refused at the park, with the frames of its caller in view, and an
  * asynchronous callback is a root of its own, so the subprog that loads the address does not
  * park on its account.
+ *
+ * callx of a parked coroutine frame calls a continuation that no node stands for, and it may be
+ * that of another program: it may disable bottom halves, see bpf_local_bh_disable().
  */
 static int merge_callee_effects(struct bpf_verifier_env *env)
 {
@@ -615,8 +619,11 @@ static int merge_callee_effects(struct bpf_verifier_env *env)
 		cg.marks[s] = (si[s].changes_pkt_data ? CHANGES_PKT_DATA : 0) |
 			      (si[s].might_sleep ? MIGHT_SLEEP : 0) |
 			      (si[s].might_throw ? MIGHT_THROW : 0) |
-			      (si[s].might_park ? MIGHT_PARK : 0);
+			      (si[s].might_park ? MIGHT_PARK : 0) |
+			      (si[s].might_disable_bh ? MIGHT_DISABLE_BH : 0);
 		for (t = si[s].start; t < si[s + 1].start && !err; t++) {
+			if (env->may_call_parked && bpf_is_callx(&insn[t]))
+				cg.marks[s] |= MIGHT_DISABLE_BH;
 			if (bpf_pseudo_call(&insn[t]))
 				err = bpf_call_graph_add(&cg, s, bpf_find_subprog(env,
 							 t + insn[t].imm + 1));
@@ -647,12 +654,14 @@ static int merge_callee_effects(struct bpf_verifier_env *env)
 	bpf_call_graph_sort(&cg, skip);
 	bpf_call_graph_mark_callers(&cg, MIGHT_PARK, skip);
 	bpf_call_graph_sort(&cg, 0);
-	bpf_call_graph_mark_callers(&cg, CHANGES_PKT_DATA | MIGHT_SLEEP | MIGHT_THROW, 0);
+	bpf_call_graph_mark_callers(&cg, CHANGES_PKT_DATA | MIGHT_SLEEP | MIGHT_THROW |
+					 MIGHT_DISABLE_BH, 0);
 	for (s = 0; s < cnt; s++) {
 		si[s].changes_pkt_data = cg.marks[s] & CHANGES_PKT_DATA;
 		si[s].might_sleep = cg.marks[s] & MIGHT_SLEEP;
 		si[s].might_throw = cg.marks[s] & MIGHT_THROW;
 		si[s].might_park = cg.marks[s] & MIGHT_PARK;
+		si[s].might_disable_bh = cg.marks[s] & MIGHT_DISABLE_BH;
 	}
 out:
 	bpf_call_graph_free(&cg);
@@ -721,6 +730,11 @@ static int visit_insn(int t, struct bpf_verifier_env *env)
 				sub->might_sleep = true;
 			if (ret == 0 && bpf_is_task_park_kfunc(&meta))
 				sub->might_park = true;
+			if (ret == 0 && bpf_is_local_bh_kfunc(&meta))
+				sub->might_disable_bh = true;
+			if (ret == 0 && bpf_is_coro_frame_kfunc(&meta) &&
+			    env->prog->type != BPF_PROG_TYPE_EXT)
+				env->may_call_parked = true;
 			if (ret == 0 && bpf_is_kfunc_pkt_changing(&meta))
 				sub->changes_pkt_data = true;
 			if (ret == 0 && bpf_is_throw_kfunc(insn))
@@ -778,6 +792,12 @@ int bpf_check_cfg(struct bpf_verifier_env *env)
 		return -ENOMEM;
 	}
 
+	/*
+	 * visit_insn() finds the kfuncs that give the program a coroutine frame, and
+	 * merge_callee_effects() asks. A program that is bound to another one takes the frames
+	 * of that one out of a map. An extension program calls no frame, see check_coro_callx().
+	 */
+	env->may_call_parked = env->prog->aux->coro_prog_cnt && env->prog->type != BPF_PROG_TYPE_EXT;
 	root = 0; /* 0 is the first instruction */
 walk_cfg:
 	insn_state[root] = DISCOVERED;
@@ -852,11 +872,160 @@ walk_cfg:
 	ret = merge_callee_effects(env);
 	env->prog->aux->changes_pkt_data = env->subprog_info[0].changes_pkt_data;
 	env->prog->aux->might_sleep = env->subprog_info[0].might_sleep;
+	env->prog->aux->might_disable_bh = env->subprog_info[0].might_disable_bh;
 
 err_free:
 	kvfree(insn_state);
 	kvfree(insn_stack);
 	env->cfg.insn_state = env->cfg.insn_stack = NULL;
+	return ret;
+}
+
+/* The subprog that the insn at @idx calls, if it never returns, see bpf_compute_might_return() */
+static const struct bpf_subprog_info *callee_never_returns(struct bpf_verifier_env *env, int idx)
+{
+	const struct bpf_insn *insn = &env->prog->insnsi[idx];
+	int callee;
+
+	if (!bpf_pseudo_call(insn))
+		return NULL;
+	callee = bpf_find_subprog(env, idx + insn->imm + 1);
+	if (callee < 0 || env->subprog_info[callee].might_return)
+		return NULL;
+	return &env->subprog_info[callee];
+}
+
+/* Is the insn at @idx a call of a subprog that never returns, see bpf_compute_might_return()? */
+bool bpf_call_never_returns(struct bpf_verifier_env *env, int idx)
+{
+	return callee_never_returns(env, idx);
+}
+
+/*
+ * Is the insn at @idx a call of a subprog that never returns and that comes back unwound or
+ * cancelled? A subprog that only traps does not come back at all, see subprog_might_return().
+ */
+bool bpf_call_only_unwinds(struct bpf_verifier_env *env, int idx)
+{
+	const struct bpf_subprog_info *callee = callee_never_returns(env, idx);
+
+	return callee && !callee->only_traps;
+}
+
+/*
+ * Might @subprog return to its caller? It does if a path from its first insn reaches an exit insn
+ * or an insn with a hidden exit, see bpf_insn_has_hidden_exit(). A path ends at unwind_exit, at a
+ * call of bpf_throw() or __bpf_trap(), and at a call of a subprog that never returns. After such a
+ * call the path continues only at the target of an unwind_goto of the program, where unwind_exit
+ * of the callee comes back. A cancellation adds no path: it enters no landing pad of the program.
+ *
+ * bpf_check_cfg() is more lenient. There the insn after such a call stays reachable, so that what
+ * a compiler leaves after a call that never returns is not rejected as unreachable code.
+ *
+ * A subprog that never returns 'only_traps' if no frame of it can be unwound or cancelled either:
+ * each of its paths ends at __bpf_trap() or at a call of such a subprog, and it has no loop and no
+ * other call into the program. A state that enters it gets to a trap, which is an error. So in a
+ * program that loads its calls are dead code.
+ */
+static bool subprog_might_return(struct bpf_verifier_env *env, int subprog,
+				 unsigned long *seen, int *stack)
+{
+	struct bpf_subprog_info *sub = &env->subprog_info[subprog];
+	struct bpf_insn *insns = env->prog->insnsi;
+	const struct bpf_subprog_info *callee;
+	struct bpf_iarray *succ;
+	int top = 0, t, i, pad;
+	bool traps = true;
+
+	bitmap_clear(seen, sub->start, sub[1].start - sub->start);
+	t = sub->start;
+	__set_bit(t, seen);
+	stack[top++] = t;
+	while (top) {
+		struct bpf_insn *insn;
+
+		t = stack[--top];
+		insn = &insns[t];
+		if (bpf_is_unwind_exit(insn)) {
+			traps = false;
+			continue;
+		}
+		if (insn->code == (BPF_JMP | BPF_EXIT) || bpf_insn_has_hidden_exit(insn))
+			return true;
+		if (bpf_is_trap_kfunc(insn))
+			continue;
+		callee = callee_never_returns(env, t);
+		if (callee) {
+			traps &= callee->only_traps;
+			if (!bpf_is_unwind_goto(&insns[t + 1]))
+				continue;
+			/* unwind_exit of the callee leads to the program's landing pad */
+			pad = t + 1 + bpf_jmp_offset(&insns[t + 1]) + 1;
+			if (!__test_and_set_bit(pad, seen))
+				stack[top++] = pad;
+			continue;
+		}
+		/* the kernel cancels the frame at bpf_throw(), and any other callee can unwind it */
+		if (bpf_is_throw_kfunc(insn) || bpf_pseudo_call(insn) || bpf_is_callx(insn) ||
+		    bpf_is_sync_callback_calling_insn(insn))
+			traps = false;
+		/* a call of bpf_throw() has no successor */
+		succ = bpf_insn_successors(env, t);
+		for (i = 0; i < succ->cnt; i++) {
+			/* a jump back can close a loop, in which the kernel can cancel the frame */
+			traps &= succ->items[i] > t;
+			if (__test_and_set_bit(succ->items[i], seen))
+				continue;
+			stack[top++] = succ->items[i];
+		}
+	}
+	sub->only_traps = traps;
+	return false;
+}
+
+/*
+ * Compute 'might_return' of every subprog. No subprog returns until a path shows that it does, and
+ * the subprogs are walked until nothing changes. Callees come first, so only a cycle of calls takes
+ * more than one walk. A subprog that stays unmarked never returns: it only throws, for example, or
+ * calls itself on every path. Of those, mark the ones that only trap ('only_traps').
+ */
+int bpf_compute_might_return(struct bpf_verifier_env *env)
+{
+	struct bpf_subprog_info *si = env->subprog_info;
+	int *stack, i, subprog, ret = 0;
+	bool changed, only_traps;
+	unsigned long *seen;
+
+	seen = bitmap_zalloc(env->prog->len, BPF_VERIFIER_GFP);
+	stack = kvmalloc_objs(*stack, env->prog->len, BPF_VERIFIER_GFP);
+	if (!seen || !stack) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < env->subprog_cnt; i++)
+		si[i].might_return = si[i].only_traps = false;
+	do {
+		changed = false;
+		/* a cycle of calls takes a round for each link */
+		ret = bpf_add_cost_and_check(env, env->cfg.cur_postorder, BPF_COST_SCAN);
+		if (ret)
+			goto out;
+		for (i = 0; i < env->subprog_cnt; i++) {
+			subprog = env->subprog_topo_order[i];
+			if (si[subprog].might_return)
+				continue;
+			only_traps = si[subprog].only_traps;
+			if (subprog_might_return(env, subprog, seen, stack)) {
+				si[subprog].might_return = true;
+				changed = true;
+			}
+			changed |= only_traps != si[subprog].only_traps;
+		}
+	} while (changed);
+out:
+	bitmap_free(seen);
+	kvfree(stack);
 	return ret;
 }
 
