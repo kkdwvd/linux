@@ -479,7 +479,7 @@ static bool near(long long a, long long b)
  * Each folio is ended at "isolated", where list() got it, and the kernel's own loop does the
  * rest. The extension sees every folio of the list, also those that the kernel keeps, so it
  * saw at least what went to the swap. The counters are those of a run without it. The same
- * with zswap.
+ * from a list() that may sleep, and with zswap.
  */
 static void test_native(void)
 {
@@ -508,6 +508,12 @@ static void test_native(void)
 	ASSERT_GE(ext_stats()->scanned, seen(), "counted scanned");
 	ASSERT_EQ(ext_stats()->flushes + ext_stats()->prepared + ext_stats()->unprepared +
 		  ext_stats()->written + ext_stats()->kept, 0, "nothing else");
+
+	err = reclaim_child(skel->maps.reclaim_ext_sleeps, MODE_NATIVE, &ext);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim sleepable");
+	ASSERT_GT(skel->bss->entries, 0, "entries sleepable");
+	ASSERT_GE(seen(), swapped(&ext), "entries, swapped sleepable");
+	ASSERT_TRUE(near(swapped(&ext), swapped(&base)), "swapped sleepable");
 
 	if (!zswap_was[0] || write_file(ZSWAP_ENABLED, "Y"))
 		return;
@@ -570,11 +576,50 @@ out:
 static void test_keep(void)
 {
 	kept(skel->maps.reclaim_ext, MODE_KEEP, "keep at isolated");
+	kept(skel->maps.reclaim_ext_sleeps, MODE_PREPARE_KEEP, "keep at prepared");
 }
 
 static void test_activate(void)
 {
 	kept(skel->maps.reclaim_ext, MODE_ACTIVATE, "activate at isolated");
+}
+
+/*
+ * bpf_reclaim_prepare() without a frame: each folio is prepared alone and ended at
+ * "prepared", where the kernel writes it. A thread of the child runs on another CPU, so
+ * nearly every prepare flushes, once for its folio. A folio that the prepare declined is
+ * ended at "isolated" and goes the kernel's way.
+ */
+static void test_prepare(void)
+{
+	__u64 prepared, declined, entries;
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	err = reclaim_child_of(skel->maps.reclaim_ext_sleeps, MODE_PREPARE, &d, CHILD_SIZE, true);
+	ASSERT_TRUE(!err || err == -EAGAIN, "reclaim");
+	st = ext_stats();
+	entries = skel->bss->entries;
+	prepared = skel->bss->prepared;
+	declined = skel->bss->declined;
+	ASSERT_GT(prepared, CHILD_SIZE / page_size / 2, "prepared");
+	ASSERT_EQ(prepared + declined, entries, "prepared or declined");
+	ASSERT_EQ(st->prepared, prepared, "counted prepared");
+	ASSERT_EQ(st->unprepared, declined, "counted declined");
+	ASSERT_GE(st->flushes, prepared * 9 / 10, "one flush for each folio");
+	ASSERT_LE(st->flushes, entries, "one flush for each folio at most");
+	ASSERT_GE(st->staged, prepared, "staged at prepared");
+	ASSERT_EQ(st->written + st->frames + st->resumed, 0, "nothing else");
+	ASSERT_GE(swapped(&d), prepared, "the kernel wrote what was prepared");
+	ASSERT_GE(seen(), swapped(&d), "entries, swapped");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "prepare: %llu entries, %llu prepared %llu declined, %llu flushes, "
+			"%lld swapped\n", entries, prepared, declined, st->flushes, swapped(&d));
 }
 
 /*
@@ -745,6 +790,7 @@ out:
 static void test_detach(void)
 {
 	detach_one(skel->maps.reclaim_ext, MODE_NATIVE, "detach");
+	detach_one(skel->maps.reclaim_ext_sleeps, MODE_PREPARE, "detach, prepare");
 }
 
 /* One extension at a time. */
@@ -779,11 +825,14 @@ static const struct {
 	{ "case_ok_throw" },
 	{ "case_leak", "Unreleased reference" },
 	{ "case_next_leak", "Unreleased reference" },
+	{ "case_leak_prepared", "Unreleased reference" },
 	{ "case_twice", "R1 type=scalar expected=" },
 	{ "case_keep_after", "R1 type=scalar expected=" },
 	{ "case_read_after", "invalid mem access 'scalar'" },
 	{ "case_ask_after", "R1 type=scalar expected=" },
 	{ "case_stores", "only read is supported" },
+	{ "case_prepare_twice",
+	  "kfunc bpf_reclaim_prepare cannot be called while the invocation is at node prepared of path reclaim_folio" },
 	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
 };
 
@@ -864,6 +913,8 @@ void serial_test_reclaim_ext(void)
 		test_keep();
 	if (test__start_subtest("activate"))
 		test_activate();
+	if (test__start_subtest("prepare"))
+		test_prepare();
 	if (test__start_subtest("why"))
 		test_why();
 	if (test__start_subtest("thp"))

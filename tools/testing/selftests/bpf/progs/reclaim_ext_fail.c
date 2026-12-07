@@ -129,6 +129,17 @@ void BPF_PROG(next_leak, struct bpf_reclaim_list *list)
 }
 CASE(case_next_leak, next_leak);
 
+/* It returns with the folio at "prepared". */
+SEC("struct_ops.s/list")
+void BPF_PROG(leak_prepared, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (folio && !bpf_reclaim_prepare(folio))
+		bpf_reclaim_finish(folio);
+}
+CASE(case_leak_prepared, leak_prepared);
+
 /* It ends the folio twice. */
 SEC("struct_ops/list")
 void BPF_PROG(twice, struct bpf_reclaim_list *list)
@@ -193,6 +204,20 @@ void BPF_PROG(stores, struct bpf_reclaim_list *list)
 	bpf_reclaim_finish(folio);
 }
 CASE(case_stores, stores);
+
+/* bpf_reclaim_prepare() is an edge from "isolated", and the folio is at "prepared". */
+SEC("struct_ops.s/list")
+void BPF_PROG(prepare_twice, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio))
+		bpf_reclaim_prepare(folio);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_prepare_twice, prepare_twice);
 
 /* Only list() walks a list: a program that is no member has none. */
 SEC("?syscall")

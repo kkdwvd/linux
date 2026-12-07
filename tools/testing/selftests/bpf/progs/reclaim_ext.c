@@ -11,6 +11,7 @@
 #include "bpf_experimental.h"
 
 extern struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list) __ksym;
+extern bool bpf_reclaim_prepare(struct folio *folio) __ksym;
 extern void bpf_reclaim_finish(struct folio *folio) __ksym;
 extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
 extern __u64 bpf_reclaim_cgroup_id(struct folio *folio) __ksym;
@@ -29,6 +30,9 @@ enum {
 	MODE_ACTIVATE,	/* activates it at "isolated" */
 	MODE_THROW,	/* throws */
 	MODE_DIVES,	/* runs out of stack */
+	/* and list_sleeps(), which may sleep: */
+	MODE_PREPARE,	/* prepares it, and ends it at "prepared": the kernel writes */
+	MODE_PREPARE_KEEP,	/* prepares it, and keeps it at "prepared" */
 };
 
 /* Set by the test: what the extension does with the folios of cgroup @cgid. */
@@ -129,6 +133,58 @@ void BPF_PROG(list_ext, struct bpf_reclaim_list *list)
 SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_ext = {
 	.list = (void *)list_ext,
+};
+
+/*
+ * A list() that may sleep. It prepares each folio of the cgroup alone, with one flush for
+ * each. A folio that bpf_reclaim_prepare() declines has no write to do: the code ends it,
+ * and the kernel completes what it decided.
+ */
+static __always_inline void sleeps_one(struct folio *folio)
+{
+	if (mode < MODE_PREPARE) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	if (!bpf_reclaim_prepare(folio)) {
+		__sync_fetch_and_add(&declined, 1);
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	__sync_fetch_and_add(&prepared, 1);
+	switch (mode) {
+	case MODE_PREPARE:
+		bpf_reclaim_finish(folio);
+		return;
+	case MODE_PREPARE_KEEP:
+		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_sleeps, struct bpf_reclaim_list *list)
+{
+	__u32 reason = list->why;
+	struct folio *folio;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		folio = bpf_reclaim_next(list);
+		if (!folio)
+			break;
+		if (!counted(folio, reason)) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		sleeps_one(folio);
+	}
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_sleeps = {
+	.list = (void *)list_sleeps,
 };
 
 /* The null extension: list() takes no folio, and the kernel's own loop takes every one. */
