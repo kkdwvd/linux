@@ -782,6 +782,30 @@ typedef enum {
 } pageout_t;
 
 /*
+ * pageout() after the write of the folio, which returned @res. Inline, so
+ * that pageout() is the code that it was with this written out in it. So is
+ * handle_write_error(), which the compiler inlined for its one caller.
+ */
+static __always_inline pageout_t pageout_written(struct address_space *mapping,
+		struct folio *folio, int res)
+{
+	if (res < 0)
+		handle_write_error(mapping, folio, res);
+	if (res == AOP_WRITEPAGE_ACTIVATE) {
+		folio_clear_reclaim(folio);
+		return PAGE_ACTIVATE;
+	}
+
+	/* synchronous write? */
+	if (!folio_test_writeback(folio))
+		folio_clear_reclaim(folio);
+
+	trace_mm_vmscan_write_folio(folio);
+	lruvec_stat_mod_folio(folio, NR_VMSCAN_WRITE, folio_nr_pages(folio));
+	return PAGE_SUCCESS;
+}
+
+/*
  * pageout is called by shrink_folio_list() for each dirty folio.
  *
  * Inline, so that reclaim_folio_write() is the code that it was: the write of
@@ -830,20 +854,7 @@ static __always_inline pageout_t pageout(struct swap_io_ctx *ctx,
 	else
 		res = swap_writeout(ctx, folio);
 
-	if (res < 0)
-		handle_write_error(mapping, folio, res);
-	if (res == AOP_WRITEPAGE_ACTIVATE) {
-		folio_clear_reclaim(folio);
-		return PAGE_ACTIVATE;
-	}
-
-	/* synchronous write? */
-	if (!folio_test_writeback(folio))
-		folio_clear_reclaim(folio);
-
-	trace_mm_vmscan_write_folio(folio);
-	lruvec_stat_mod_folio(folio, NR_VMSCAN_WRITE, folio_nr_pages(folio));
-	return PAGE_SUCCESS;
+	return pageout_written(mapping, folio, res);
 }
 
 /*
@@ -1256,6 +1267,7 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 
 /*
  * What the write of a folio left to do with it, from what pageout() says.
+ * Inline, so that reclaim_folio_write() is the code that it was.
  */
 static __always_inline enum folio_write reclaim_folio_written(struct folio *folio,
 		pageout_t out)
@@ -1337,6 +1349,72 @@ enum folio_write reclaim_folio_write_unlock(struct swap_io_ctx *ctx,
 	return reclaim_folio_written_unlock(folio,
 					    pageout(ctx, folio_mapping(folio),
 						    folio, folio_list));
+}
+
+/*
+ * reclaim_folio_write_unlock() of a folio in the swap cache, in two parts
+ * around its store in zswap. The caller stores the pages between the two, in
+ * ranges and in several tasks, see zswap_store_pages() and mm/bpf_reclaim.c.
+ */
+
+/**
+ * reclaim_folio_write_begin - the write of a folio up to its store in zswap
+ * @folio: the folio, as reclaim_folio_write_unlock() takes it, in the swap
+ *	cache
+ * @written: what reclaim_folio_write_unlock() returns, if the write ends here
+ *
+ * This is pageout() and swap_writeout() before zswap_store().
+ *
+ * Return: true if the folio is to be stored. It is locked, and the caller
+ * ends the write with reclaim_folio_write_end(). false if the write has
+ * ended: the folio is pinned, clean, all zero, or has no swap entry in use
+ * any more, and it is not locked.
+ */
+bool reclaim_folio_write_begin(struct folio *folio, enum folio_write *written)
+{
+	struct address_space *mapping = folio_mapping(folio);
+	int res;
+
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_swapcache(folio), folio);
+	if (folio_ref_count(folio) != 1 + folio_nr_pages(folio) || !mapping) {
+		*written = reclaim_folio_written_unlock(folio, PAGE_KEEP);
+		return false;
+	}
+	if (!folio_clear_dirty_for_io(folio)) {
+		*written = reclaim_folio_written_unlock(folio, PAGE_CLEAN);
+		return false;
+	}
+	folio_set_reclaim(folio);
+	res = swap_writeout_begin(folio);
+	if (res == 1)
+		return true;
+	*written = reclaim_folio_written_unlock(folio,
+						pageout_written(mapping, folio,
+								res));
+	return false;
+}
+
+/**
+ * reclaim_folio_write_end - the write of a folio after its store in zswap
+ * @ctx: the swap writes of the caller, which submits them
+ * @folio: the folio, locked, after reclaim_folio_write_begin() returned true
+ * @stored: whether zswap has every page of the folio
+ *
+ * This is swap_writeout() and pageout() after zswap_store(). A folio that
+ * zswap does not have goes to the swap device whole, or is activated if its
+ * memcg does not write back.
+ *
+ * Return: what reclaim_folio_write_unlock() returns. The folio is not locked.
+ */
+enum folio_write reclaim_folio_write_end(struct swap_io_ctx *ctx,
+		struct folio *folio, bool stored)
+{
+	struct address_space *mapping = folio_mapping(folio);
+	int res = swap_writeout_end(ctx, folio, stored);
+
+	return reclaim_folio_written_unlock(folio,
+					    pageout_written(mapping, folio,
+							    res));
 }
 
 /* What reclaim_folio_free() did with a folio. */

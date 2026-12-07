@@ -482,7 +482,7 @@ static void reclaim_ext_exec_dropped(struct bpf_coro_instance *inst, struct bpf_
  *
  * The folio would not be written without this either. A task that waits holds a reference
  * to the folio while it sleeps, and pageout() keeps a folio that has one, see
- * reclaim_folio_write_unlock(). The write would unlock the folio as well, so the task would
+ * reclaim_folio_write_begin(). The write would unlock the folio as well, so the task would
  * have it at the same time. This changes the rest. The folio is activated where it would
  * be kept. The kernel completes it here, so its end changes nothing. And the folio is
  * counted, BPF_RECLAIM_STAT_YIELDED, and not as one that pageout() got.

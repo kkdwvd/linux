@@ -1259,6 +1259,9 @@ enum folio_write {
 
 enum folio_write reclaim_folio_write_unlock(struct swap_io_ctx *ctx,
 		struct folio *folio, struct list_head *folio_list);
+bool reclaim_folio_write_begin(struct folio *folio, enum folio_write *written);
+enum folio_write reclaim_folio_write_end(struct swap_io_ctx *ctx,
+		struct folio *folio, bool stored);
 
 /* What shrink_folio_list() does with a folio that a stage is done with. */
 enum reclaim_step {
