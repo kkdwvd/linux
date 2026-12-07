@@ -674,6 +674,7 @@ struct scan_args {
 __u64 scan_reclaimed;
 struct {
 	__u64 scanned, entries, prepared, flushes, resumed;
+	__u64 lists, lists_contended;
 } req;
 
 SEC("syscall")
@@ -702,6 +703,8 @@ int scan(struct scan_args *ctx)
 	req.prepared = scan->stat[BPF_RECLAIM_STAT_PREPARED];
 	req.flushes = scan->stat[BPF_RECLAIM_STAT_FLUSHES];
 	req.resumed = scan->stat[BPF_RECLAIM_STAT_RESUMED];
+	req.lists = scan->stat[BPF_RECLAIM_STAT_LISTS];
+	req.lists_contended = scan->stat[BPF_RECLAIM_STAT_LISTS_CONTENDED];
 	bpf_reclaim_scan_done(scan);
 	return ran ? 0 : 4;
 }
