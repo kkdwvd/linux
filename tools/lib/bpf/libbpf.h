@@ -387,6 +387,48 @@ bpf_object__prev_program(const struct bpf_object *obj, struct bpf_program *prog)
 LIBBPF_API void bpf_program__set_ifindex(struct bpf_program *prog,
 					 __u32 ifindex);
 
+/**
+ * @brief **bpf_program__set_coro_prog_fd()** binds a BPF program to the
+ * program whose parked coroutine frames it calls. The kernel keeps that
+ * program loaded for as long as this one is, and lets this one use the maps
+ * that hold the frames.
+ *
+ * The other program is loaded already: it is a program of another object or
+ * of another process. A program of the same object is named in the source of
+ * the BPF program instead, with **__coro_prog()** of bpf_helpers.h, and
+ * **bpf_object__load()** loads it first and binds the program to it. The
+ * program is bound to the programs that its source names and to those that
+ * are set here. A program that the source names and that is not to be loaded
+ * is left out.
+ *
+ * @param prog BPF program to bind, which is not loaded yet
+ * @param coro_prog_fd file descriptor of the program to bind it to, 0 for
+ * none
+ * @return 0 on success; -EINVAL for an invalid file descriptor or a
+ * subprogram; -EBUSY if the program is loaded already
+ */
+LIBBPF_API int bpf_program__set_coro_prog_fd(struct bpf_program *prog, int coro_prog_fd);
+
+/**
+ * @brief **bpf_program__set_coro_prog_fds()** binds a BPF program to several
+ * programs whose coroutine frames it calls, like
+ * **bpf_program__set_coro_prog_fd()** does to one. The program calls the
+ * frames of each of them that it takes out of a queue of a computation graph.
+ * The maps that it uses and that can hold a parked frame belong to one of
+ * them. The kernel takes up to 8 programs.
+ *
+ * libbpf copies the file descriptors. A list of one is loaded like a program
+ * that **bpf_program__set_coro_prog_fd()** bound.
+ *
+ * @param prog BPF program to bind, which is not loaded yet
+ * @param coro_prog_fds file descriptors of the programs to bind it to
+ * @param cnt number of file descriptors, 0 for none
+ * @return 0 on success; -EINVAL for an invalid file descriptor or a
+ * subprogram; -EBUSY if the program is loaded already; -ENOMEM
+ */
+LIBBPF_API int bpf_program__set_coro_prog_fds(struct bpf_program *prog,
+					      const int *coro_prog_fds, size_t cnt);
+
 LIBBPF_API const char *bpf_program__name(const struct bpf_program *prog);
 LIBBPF_API const char *bpf_program__section_name(const struct bpf_program *prog);
 LIBBPF_API bool bpf_program__autoload(const struct bpf_program *prog);
