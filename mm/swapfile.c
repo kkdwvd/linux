@@ -1527,6 +1527,30 @@ start_over:
 	return false;
 }
 
+/*
+ * Would swap_sync_discard() find a cluster to discard? This looks at the
+ * devices and does not wait. The work of a device may discard the cluster
+ * meanwhile, which makes this answer stale as it would make that of
+ * swap_sync_discard().
+ */
+static bool swap_discard_pending(void)
+{
+	struct swap_info_struct *si;
+	bool ret = false;
+
+	spin_lock(&swap_lock);
+	plist_for_each_entry(si, &swap_active_head, list) {
+		if ((si->flags & SWP_PAGE_DISCARD) &&
+		    !data_race(list_empty(&si->discard_clusters))) {
+			ret = true;
+			break;
+		}
+	}
+	spin_unlock(&swap_lock);
+
+	return ret;
+}
+
 static int swap_extend_table_alloc(struct swap_info_struct *si,
 				   struct swap_cluster_info *ci,
 				   unsigned int ci_off, gfp_t gfp)
@@ -1800,8 +1824,8 @@ failed:
  *
  * Context: Caller needs to hold the folio lock.
  * Return: %0 on success, %-E2BIG if splitting the folio might allow swapout,
- * %-EBUSY if allocation failed but retrying with @may_sync_discard might
- * succeed,
+ * %-EBUSY if allocation failed and a discard is pending, so that retrying
+ * with @may_sync_discard would wait for it and might succeed,
  * %-ENOSPC if no global swap space is available, or %-ENOMEM if splitting
  * would not help.
  */
@@ -1838,10 +1862,12 @@ again:
 	local_unlock(&percpu_swap_cluster.lock);
 
 	if (!order && unlikely(!folio_test_swapcache(folio))) {
-		if (!may_sync_discard)
+		if (may_sync_discard) {
+			if (swap_sync_discard())
+				goto again;
+		} else if (swap_discard_pending()) {
 			return -EBUSY;
-		if (swap_sync_discard())
-			goto again;
+		}
 	}
 
 	/* Need to call this even if allocation failed, for MEMCG_SWAP_FAIL. */
