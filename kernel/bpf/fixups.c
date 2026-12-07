@@ -701,6 +701,9 @@ bool bpf_site_is_used(struct bpf_verifier_env *env, int i, const struct bpf_pad_
 	case BPF_SITE_CANCEL_CALL:
 		if (!plan->visited)
 			return false;
+		/* the kernel unwinds what is not the program's wherever it does that */
+		if (plan->external)
+			return true;
 		bpf_pad_for_each_callee(plan, s)
 			if (env->subprog_info[s].can_cancel)
 				return true;
@@ -2305,6 +2308,7 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 
 		func[i]->aux->name[0] = 'F';
 		func[i]->aux->stack_depth = env->subprog_info[i].stack_depth;
+		func[i]->aux->coro_defer = env->subprog_info[i].coro_defer;
 		if (env->subprog_info[i].priv_stack_mode == PRIV_STACK_ADAPTIVE)
 			func[i]->aux->jits_use_priv_stack = true;
 
@@ -2722,6 +2726,62 @@ static int may_goto_expand_timed(struct bpf_insn *insn_buf, int *jmp,
 	return cnt;
 }
 
+/*
+ * The first insns of a function that is an invocation of its own for the time slice of may_goto,
+ * what bpf_timed_may_goto_save() is for the call of an async callback: keep the slice that it finds
+ * in the three words at @saved_off of its stack, start one, and own it. R0 holds the address of the
+ * slice, and AX is free.
+ */
+static int emit_slice_save(struct bpf_insn *insn_buf, int saved_off)
+{
+	int count_off = offsetof(struct bpf_timed_may_goto, count);
+	int timestamp_off = offsetof(struct bpf_timed_may_goto, timestamp);
+	int owner_off = offsetof(struct bpf_timed_may_goto, owner);
+	int cnt = 0;
+
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, BPF_REG_AX, BPF_REG_0, count_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_AX, saved_off + count_off);
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, BPF_REG_AX, BPF_REG_0, timestamp_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_AX, saved_off + timestamp_off);
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, BPF_REG_AX, BPF_REG_0, owner_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, BPF_REG_FP, BPF_REG_AX, saved_off + owner_off);
+	insn_buf[cnt++] = BPF_MOV64_REG(BPF_REG_AX, BPF_REG_FP);
+	insn_buf[cnt++] = BPF_ALU64_IMM(BPF_ADD, BPF_REG_AX, saved_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, BPF_REG_0, BPF_REG_AX, owner_off);
+	insn_buf[cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_0, count_off, BPF_MAX_TIMED_LOOPS);
+	insn_buf[cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_0, timestamp_off, 0);
+	return cnt;
+}
+
+/*
+ * Where such a function leaves: put back the slice that it kept at @saved_off if it still owns it,
+ * as bpf_timed_may_goto_restore() does. @ptr, @a and @b are registers that hold nothing there.
+ */
+static int emit_slice_restore(struct bpf_insn *insn_buf, struct bpf_timed_may_goto __percpu *tmg,
+			      int saved_off, int ptr, int a, int b)
+{
+	struct bpf_insn ld_tmg[] = { BPF_LD_IMM64(ptr, (__force unsigned long)tmg) };
+	int count_off = offsetof(struct bpf_timed_may_goto, count);
+	int timestamp_off = offsetof(struct bpf_timed_may_goto, timestamp);
+	int owner_off = offsetof(struct bpf_timed_may_goto, owner);
+	int cnt = 0;
+
+	insn_buf[cnt++] = ld_tmg[0];
+	insn_buf[cnt++] = ld_tmg[1];
+	insn_buf[cnt++] = BPF_MOV64_PERCPU_REG(ptr, ptr);
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, a, ptr, owner_off);
+	insn_buf[cnt++] = BPF_MOV64_REG(b, BPF_REG_FP);
+	insn_buf[cnt++] = BPF_ALU64_IMM(BPF_ADD, b, saved_off);
+	insn_buf[cnt++] = BPF_JMP_REG(BPF_JNE, a, b, 6);
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, a, BPF_REG_FP, saved_off + count_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, ptr, a, count_off);
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, a, BPF_REG_FP, saved_off + timestamp_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, ptr, a, timestamp_off);
+	insn_buf[cnt++] = BPF_LDX_MEM(BPF_DW, a, BPF_REG_FP, saved_off + owner_off);
+	insn_buf[cnt++] = BPF_STX_MEM(BPF_DW, ptr, a, owner_off);
+	return cnt;
+}
+
 #ifdef CONFIG_64BIT
 struct bpf_div_magic {
 	u64 m;		/* multiplier, sign extended for signed division */
@@ -2929,6 +2989,8 @@ int bpf_do_misc_fixups(struct bpf_verifier_env *env)
 	/* arch_bpf_timed_may_goto() takes and returns AX in a cpu register: for JITs only */
 	bool timed_may_goto = prog->jit_requested && bpf_jit_supports_timed_may_goto();
 	struct bpf_timed_may_goto __percpu *tmg = NULL;
+	/* code of the prog runs on a slice of its own, which the main prog can interrupt */
+	bool interrupts = false;
 
 	for (i = 0; i < insn_cnt;) {
 		if (is_addr_space_cast32(env->prog, insn)) {
@@ -3709,7 +3771,8 @@ patch_map_ops_generic:
 			goto next_insn;
 		}
 patch_call_imm:
-		fn = env->ops->get_func_proto(insn->imm, env->prog);
+		/* as the states that got to the call found it, see note_helper_prog_type() */
+		fn = bpf_helper_proto_as(env, insn->imm, env->insn_aux_data[i].helper_prog_type);
 		/* all functions that have prototype and verifier allowed
 		 * programs to call them, must be real in-kernel functions
 		 */
@@ -3745,6 +3808,19 @@ next_insn:
 	prog = env->prog;
 
 	env->prog->aux->stack_depth = subprogs[0].stack_depth;
+	/*
+	 * An async callback of the prog is an invocation of its own, on a slice of its own, see
+	 * bpf_timed_may_goto_save(), and so is a continuation of a coroutine frame, which is one.
+	 * An invocation of the prog can interrupt it on its cpu, from an interrupt, or preempt it:
+	 * a bpf_wq callback or a continuation that a kernel thread calls runs with bottom halves
+	 * on, and the prog may be one that runs in softirq. If the main prog then started a slice
+	 * as if it was alone on the cpu, the callback would continue with that slice afterwards, and
+	 * an invocation every 250 ms would keep a callback that never ends from being ended. So
+	 * the main prog of such a prog keeps the slice that it finds and puts it back, like the
+	 * caller of an async callback.
+	 */
+	for (i = 1; tmg && i < env->subprog_cnt; i++)
+		interrupts |= subprogs[i].is_async_cb && !subprogs[i].is_exception_cb;
 	for (i = 0; i < env->subprog_cnt; i++) {
 		int stack_slots = subprogs[i].stack_extra / 8;
 		/* an invocation begins, see bpf_timed_may_goto_save() for async callbacks */
@@ -3752,8 +3828,25 @@ next_insn:
 		/* only a helper calls it, in a loop that ends when it returns 1 */
 		bool loop_cb = tmg && i && subprogs[i].is_loop_cb && !subprogs[i].is_called &&
 			       !subprogs[i].is_other_cb && !subprogs[i].is_async_cb;
+		/*
+		 * The continuation of a parked coroutine frame, which a program calls, see
+		 * check_coro_callx() in verifier.c, with no kernel code in between that would do
+		 * bpf_timed_may_goto_save() for it: it does that itself. What it finds is the
+		 * slice of its caller when that is the same program, and what an invocation of
+		 * this program left on the CPU some time ago when it is another one. It keeps
+		 * that in its stack and owns the slice, like the caller of an async callback, and
+		 * puts it back where it leaves if it still owns it: such a function can also be
+		 * called by a function of the program, another continuation among them, and an
+		 * invocation of the program can interrupt it or go on next to it. Also where the
+		 * kernel unwinds it: its caller may have interrupted an invocation of this program,
+		 * which goes on with the slice when the caller is unwound.
+		 */
+		bool coro = tmg && i && subprogs[i].coro_parked;
+		/* it keeps the slice that it finds, and puts it back where it leaves */
+		bool saves = coro || (main_prog && interrupts);
+		int saved_off = 0;
 
-		if (timed_may_goto ? !main_prog && !loop_cb : !stack_slots)
+		if (timed_may_goto ? !main_prog && !loop_cb && !coro : !stack_slots)
 			continue;
 		if (stack_slots > 1) {
 			verifier_bug(env, "stack_slots supports may_goto only");
@@ -3774,7 +3867,20 @@ next_insn:
 			insn_buf[cnt++] = ld_tmg[0];
 			insn_buf[cnt++] = ld_tmg[1];
 			insn_buf[cnt++] = BPF_MOV64_PERCPU_REG(BPF_REG_0, BPF_REG_0);
-			if (main_prog) {
+			if (saves) {
+				/* three words below all that the function has in its stack */
+				saved_off = -round_up(stack_depth, BPF_REG_SIZE) -
+					    (int)sizeof(struct bpf_timed_may_goto);
+				subprogs[i].stack_depth = -saved_off;
+				if (main_prog)
+					env->prog->aux->stack_depth = -saved_off;
+				/*
+				 * R1 to R5 may be arguments, of a call of the program if not of
+				 * the continuation. AX is free between the insns of a program, and
+				 * no insn that blinding rewrites stands where it is in use.
+				 */
+				cnt += emit_slice_save(insn_buf + cnt, saved_off);
+			} else if (main_prog) {
 				insn_buf[cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_0, count_off,
 							     BPF_MAX_TIMED_LOOPS);
 				insn_buf[cnt++] = BPF_ST_MEM(BPF_DW, BPF_REG_0, timestamp_off, 0);
@@ -3808,6 +3914,41 @@ next_insn:
 		ret = bpf_patch_list_insert(env, subprogs[i].start, insn_buf, cnt);
 		if (ret)
 			return ret;
+		if (saves) {
+			struct bpf_insn back[16], *exit;
+			int j, n;
+
+			for (j = subprogs[i].start; j < subprogs[i + 1].start; j++) {
+				u8 code = prog->insnsi[j].code;
+
+				if (code == (BPF_JMP | BPF_EXIT)) {
+					/*
+					 * exit, cancel_exit and unwind_exit. The value is in R0,
+					 * and in R2 too if it is a pair or the insn is
+					 * cancel_exit.
+					 */
+					n = emit_slice_restore(back, tmg, saved_off, BPF_REG_3,
+							       BPF_REG_4, BPF_REG_5);
+				} else if (code == (BPF_JMP | BPF_TAIL_CALL) && main_prog) {
+					/*
+					 * One that succeeds ends the invocation. R1 to R3 are its
+					 * arguments, and R0 is not live across it. One that fails
+					 * continues with the slice that it put back, which this
+					 * invocation then shares: it does not start a slice again,
+					 * which would let a loop around it run forever. A tail
+					 * call of a subprog returns to its caller.
+					 */
+					n = emit_slice_restore(back, tmg, saved_off, BPF_REG_0,
+							       BPF_REG_4, BPF_REG_5);
+				} else {
+					continue;
+				}
+				back[n] = prog->insnsi[j];
+				exit = bpf_patch_list_add(env, j, back, n + 1);
+				if (IS_ERR(exit))
+					return PTR_ERR(exit);
+			}
+		}
 	}
 
 	ret = bpf_patch_list_commit(env);
