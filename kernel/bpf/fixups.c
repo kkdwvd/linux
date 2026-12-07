@@ -624,7 +624,7 @@ static int emit_unwind_exit(struct bpf_verifier_env *env, int s, struct bpf_insn
  * can leave that way gets the insn, and such a program needs a JIT that knows it already. A pad of
  * any other program is plain BPF: the interpreter and the other JITs run it.
  * bpf_mark_subprogs_that_unwind() ran, so it is known which callback that is.
- * Returns the number of insns, BPF_PAD_MAX_INSNS + 2 at most.
+ * Returns the number of insns, BPF_PAD_MAX_INSNS + 2 at most, see BPF_PAD_MAX_INSNS.
  */
 static int emit_pad(struct bpf_verifier_env *env, int s, const struct bpf_pad_plan *plan,
 		    struct bpf_insn *buf, struct bpf_insn_aux_data *aux)
@@ -691,7 +691,7 @@ bool bpf_site_is_used(struct bpf_verifier_env *env, int i, const struct bpf_pad_
 /*
  * The main pass looked at more ways to unwind than the program has in the end: a loop that has a
  * trip count after all has no may_goto. Find the subprogs that get cancel_exit: those that are left
- * at a site where the kernel unwinds. And those that get unwind_exit: they have a call with no
+ * at a site of a cancellation. And those that get unwind_exit: they have a call with no
  * unwind_goto, to which unwind_exit of the program comes back. A call is a site if it calls one of
  * them: of one kind, of the other, or of both. The main pass asks the same when a global subprog
  * unwinds, see settle_late_unwinds(). The main program leaves with exit: it is marked for
@@ -828,10 +828,11 @@ static const struct bpf_pad_plan *goto_plan(struct bpf_verifier_env *env, int i,
 
 /*
  * Add unwind_goto and cancel_goto after the sites, now that the pads are in the program. @added is
- * the number of insns appended to each subprog, @stubbed the number of its unwind_gotos with a
- * stub. An access to arena that is a site gets an unwind_goto, and so does a call without one to
- * which unwind_exit of a callee comes back. A call whose callee can be cancelled gets a
- * cancel_goto, after its unwind_goto:
+ * the number of insns appended to each subprog. An access to arena that is a site and where
+ * something is held gets an unwind_goto. One where nothing is held gets no insn and shares one
+ * pad, see collect_pads(). A call without an unwind_goto to which unwind_exit of a callee comes
+ * back gets one too. A call whose callee can be cancelled gets a cancel_goto, after its
+ * unwind_goto:
  *
  *	call foo		call foo		call foo
  *	cancel_goto cancel_pad	unwind_goto pad		unwind_goto P	of the program
@@ -1006,14 +1007,14 @@ static int insert_slot_stores(struct bpf_verifier_env *env, struct bpf_insn *buf
  *
  *	may_goto pad		before an insn of a loop, see check_loop_guard(). A may_goto
  *	insn			of the program that is a site jumps to its pad too.
- *	call foo		or an access to arena
+ *	call foo		or an access to arena where something is held
  *	unwind_goto pad		or cancel_goto, or both, see insert_unwind_gotos()
  *	gotol pad		in place of a call of bpf_throw()
  *	...
  *	last insn of the subprog
- * pad:	the releases		each site has its own pad, see collect_pads()
+ * pad:	the releases		sites whose pads are the same share one, see collect_pads()
  *	r0 = bpf_cancelled_retval()
- *	cancel_exit		or exit, see unwind_exit_insn()
+ *	cancel_exit		or unwind_exit or exit, see unwind_exit_insn()
  *
  * bpf_do_misc_fixups() keeps the address of the count of may_goto in a register that is
  * dead at the may_goto. What is live in front of the insn is live in front of its guard.
@@ -1281,7 +1282,7 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
 	struct bpf_insn trap = BPF_JMP_IMM(BPF_JA, 0, 0, -1);
 	struct bpf_insn *insn = env->prog->insnsi;
 	const int insn_cnt = env->prog->len;
-	bool unwinds, calls;
+	bool unwinds, calls, traps;
 	int i;
 
 	for (i = 0; i < insn_cnt; i++, insn++) {
@@ -1292,8 +1293,12 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env)
 		 * its cancel_exit needs cancel_goto.
 		 * The cpu predicts that it returns to what follows, or speculates to an exit.
 		 * Don't let the removal of dead code put something else there.
+		 * After a call of a subprog that never returns, see bpf_compute_might_return(),
+		 * the trap is kept whoever loads the program: should a return ever get there, it
+		 * must not find code that was verified for another path.
 		 */
-		if ((unwinds || (calls && !env->bypass_spec_v1)) && !aux_data[i + 1].seen) {
+		traps = calls && (!env->bypass_spec_v1 || bpf_call_never_returns(env, i));
+		if ((unwinds || traps) && !aux_data[i + 1].seen) {
 			memcpy(insn + 1, &trap, sizeof(trap));
 			aux_data[i + 1].zext_dst = false;
 			aux_data[i + 1].seen = env->check_cnt;
@@ -1393,11 +1398,12 @@ static bool cast_may_be_nop(const struct bpf_insn *insn)
 
 /*
  * Mark each may_goto that jumps over nothing, or over nothing but insns like itself. clang emits
- * them when it unrolls a loop with can_loop. bpf_opt_remove_nops() removes such an insn, so the
- * main pass does not make it a site, see check_may_goto_site().
+ * them when it unrolls a loop with can_loop. bpf_opt_remove_nops() usually removes such an insn,
+ * so the main pass does not make it a site, see check_may_goto_site().
  *
  * A cast that may be removed counts as nothing too. If the cast stays, so does the may_goto that
- * jumps over it. It then jumps where the program says, and the main pass has verified that jump.
+ * jumps over it. A may_goto that stays jumps where the program says, and the main pass has
+ * verified that jump.
  */
 void bpf_mark_may_goto_nops(struct bpf_verifier_env *env)
 {
