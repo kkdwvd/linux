@@ -514,6 +514,8 @@ struct bpf_reclaim_ops reclaim_policy_b64 = {
  * runs exec_destroy() for a folio that it takes back, from "prepare" or from "exec".
  */
 #define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
+/* The same for the destroy function of the frame, in place of the continuation. */
+#define coro_destroy(coro)	((void (*)(void *))((void **)(coro))[1])(coro)
 
 __u32 exec_key;
 /* What exec_run() does with a continuation, and how many it takes in a round. */
@@ -1335,6 +1337,7 @@ struct bpf_reclaim_ops reclaim_ext_refused = {
 enum {
 	KT_EXEC,	/* serves the queue "exec" of kt_exec_key */
 	KT_SCAN,	/* serves the queue "scan" of kt_scan_key */
+	KT_PIECE,	/* serves the queue "pieces" of exec_key, see piece_kt_start() */
 	KT_NR,
 };
 
@@ -1366,8 +1369,8 @@ __u64 kt_scan_ran, kt_scan_freed, kt_scan_destroyed, kt_scan_destroyed_asked;
 bool kt_no_wake;
 /* Set by the test: the scanning task waits this long once, after it gave a folio away. */
 __u64 kt_stall_ns;
-/* What the keeper gave back, by cause: folios of the path of a folio, and requests. */
-__u64 kt_back[2][8];
+/* What the keeper gave back, by cause: folios of the path of a folio, requests, and pieces. */
+__u64 kt_back[3][8];
 
 static __always_inline void kt_wake(__u32 idx)
 {
@@ -1601,6 +1604,7 @@ int BPF_PROG(kt_gone, const struct bpf_coro_queue *q, const struct bpf_coro_inst
 	     const struct bpf_coro_link *link, enum bpf_coro_queue_cause cause)
 {
 	static const char folio_path[] = "reclaim_folio", scan_path[] = "reclaim_scan";
+	static const char piece_path[] = "reclaim_piece";
 	char graph[16];
 	__u32 path;
 
@@ -1610,9 +1614,371 @@ int BPF_PROG(kt_gone, const struct bpf_coro_queue *q, const struct bpf_coro_inst
 		path = 0;
 	else if (!bpf_strncmp(graph, sizeof(scan_path), scan_path))
 		path = 1;
+	else if (!bpf_strncmp(graph, sizeof(piece_path), piece_path))
+		path = 2;
 	else
 		return 0;
 	/* The array has a slot for every cause, and a size that is a mask. */
 	__sync_fetch_and_add(&kt_back[path][cause & (ARRAY_SIZE(kt_back[0]) - 1)], 1);
+	return 0;
+}
+
+/*
+ * Pieces. list_cut() prepares each folio and writes it with bpf_reclaim_write_cut(), in
+ * cut_nr pieces. The kernel enters piece() for each piece: it leaves the first cut_here
+ * pieces of a folio to the scanning task, and gives the others to the executors of
+ * exec_key. An executor of pieces is a thread that runs piece_exec(), which names piece()
+ * with __coro_prog(): it takes continuations out in a round and calls them. piece_resume()
+ * is the continuation, in the executor: it stores the pages of the piece. A folio that the
+ * kernel does not cut is written whole by the same call.
+ *
+ * The frame of a piece has a destroy function, piece_destroy(), as every frame that programs
+ * call. The kernel does not run it for a piece that it takes back: an executor calls it in
+ * place of the continuation, with PIECE_DESTROY.
+ */
+extern __u32 bpf_reclaim_write_cut(struct folio *folio, __u32 nr) __ksym;
+extern __u64 bpf_reclaim_piece_stat(__u32 item) __ksym;
+extern void *bpf_coro_frame_alloc_piece(__u64 size, struct bpf_reclaim_piece *piece) __ksym;
+extern bool bpf_reclaim_piece_enqueue(void *frame, struct bpf_reclaim_piece *piece,
+				      __u32 key) __ksym;
+extern struct bpf_reclaim_piece_cont *bpf_reclaim_piece_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_piece_drop(struct bpf_reclaim_piece_cont *cont) __ksym;
+extern void bpf_reclaim_piece_run(struct bpf_reclaim_piece *piece) __ksym;
+extern void bpf_reclaim_piece_leave(struct bpf_reclaim_piece *piece) __ksym;
+
+/* What piece_exec() and piece_resume() do with a piece. */
+enum {
+	PIECE_RUN,	/* the continuation stores it */
+	PIECE_LEAVE,	/* the continuation gives it back to the scanning task */
+	PIECE_DROP,	/* the executor gives the continuation back */
+	PIECE_NO_ROUND,	/* the executor asks for it outside a round */
+	PIECE_DESTROY,	/* the executor calls the destroy function of the frame */
+};
+__u32 cut_nr = 4, cut_here, piece_mode;
+/* Set by the test: piece() wakes the BPF kthread that serves exec_key, see piece_kt_start(). */
+bool piece_wake;
+/*
+ * Set by the test: the scanning task is held up this long in piece() of the last piece of a
+ * folio, when every piece has its place and the join has not begun.
+ */
+__u64 cut_stall_ns;
+/*
+ * The kernel counts only what no program sees, see read_piece_stats(). The programs count
+ * what they do and what they are entered for.
+ */
+/* By list_cut(): the calls of bpf_reclaim_write_cut(), and what the writes said. */
+__u64 cut_calls, cut_outcome[4];
+/* By piece(): the folios that were cut, their pieces, the pages, and where the pieces went. */
+__u64 piece_cuts, piece_entered, piece_pages, piece_enqueued, piece_declined, piece_left;
+/* Pieces that are not what the cut promises: out of order, too small, past the folio. */
+__u64 piece_bad;
+/* By the executors: what they took out, and what they did with it. */
+__u64 piece_dequeued, piece_ran, piece_gave_back, piece_dropped, piece_no_round;
+/* The destroy functions that ran, and the task that stored a piece last. */
+__u64 piece_destroyed;
+__u32 piece_ran_tid;
+
+static __noinline __used void piece_resume(void *frame)
+{
+	struct bpf_reclaim_piece *piece = (struct bpf_reclaim_piece *)((__u64 *)frame)[2];
+
+	if (piece_mode == PIECE_LEAVE) {
+		__sync_fetch_and_add(&piece_gave_back, 1);
+		bpf_reclaim_piece_leave(piece);
+		return;
+	}
+	piece_ran_tid = bpf_get_current_pid_tgid();
+	__sync_fetch_and_add(&piece_ran, 1);
+	bpf_reclaim_piece_run(piece);
+}
+
+/* At "handed", in an executor that calls it. The piece goes back to the scanning task. */
+static __noinline __used void piece_destroy(void *frame)
+{
+	__sync_fetch_and_add(&piece_destroyed, 1);
+	bpf_reclaim_piece_leave((struct bpf_reclaim_piece *)((__u64 *)frame)[2]);
+}
+
+/* The pieces of a folio come in order, one after the other, in the task that cut it. */
+__u32 piece_next, piece_from;
+
+/* Hold the scanning task up after the last piece of a folio. The code has no piece here. */
+static __always_inline void piece_stall(bool last)
+{
+	if (last)
+		stall(cut_stall_ns);
+}
+
+SEC("struct_ops/piece")
+void BPF_PROG(piece, struct bpf_reclaim_piece *piece)
+{
+	__u32 index = piece->index, nr = piece->nr;
+	bool last = index + 1 == piece->of;
+	__u64 *f;
+
+	/* The first piece of a folio: the kernel has cut it. */
+	if (!index) {
+		piece_next = piece_from = 0;
+		__sync_fetch_and_add(&piece_cuts, 1);
+	}
+	if (index != piece_next || index >= piece->of || piece->first != piece_from || nr < 16)
+		__sync_fetch_and_add(&piece_bad, 1);
+	piece_next = index + 1;
+	piece_from = piece->first + nr;
+	__sync_fetch_and_add(&piece_entered, 1);
+	__sync_fetch_and_add(&piece_pages, nr);
+	if (index >= cut_here) {
+		f = bpf_coro_frame_alloc_piece(24, piece);
+		if (f) {
+			f[0] = (__u64)piece_resume;
+			f[1] = (__u64)piece_destroy;
+			f[2] = (__u64)piece;
+			if (bpf_reclaim_piece_enqueue(f, piece, exec_key)) {
+				__sync_fetch_and_add(&piece_enqueued, 1);
+				if (piece_wake)
+					kt_wake(KT_PIECE);
+				piece_stall(last);
+				return;
+			}
+			__sync_fetch_and_add(&piece_declined, 1);
+		}
+	}
+	__sync_fetch_and_add(&piece_left, 1);
+	bpf_reclaim_piece_leave(piece);
+	piece_stall(last);
+}
+
+/* At "prepared": write in pieces and end. */
+static __always_inline void cut_prepared(struct folio *folio)
+{
+	__u32 out = bpf_reclaim_write_cut(folio, cut_nr);
+
+	__sync_fetch_and_add(&cut_calls, 1);
+	if (out < 4)
+		__sync_fetch_and_add(&cut_outcome[out], 1);
+	bpf_reclaim_finish(folio);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_cut, struct bpf_reclaim_list *list)
+{
+	__u32 reason = list->why;
+	struct folio *folio;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		folio = bpf_reclaim_next(list);
+		if (!folio)
+			break;
+		if (!counted(folio, reason)) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		if (!bpf_reclaim_prepare(folio)) {
+			__sync_fetch_and_add(&declined, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		__sync_fetch_and_add(&prepared, 1);
+		cut_prepared(folio);
+	}
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_cut = {
+	.list = (void *)list_cut,
+	.piece = (void *)piece,
+};
+
+/* An extension without piece() cuts nothing. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_cut_no_piece = {
+	.list = (void *)list_cut,
+};
+
+/* One record: one task cuts at a time, and another writes its folio whole meanwhile. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_cut_one = {
+	.list = (void *)list_cut,
+	.piece = (void *)piece,
+	.cuts = 1,
+};
+
+/* The same after the prepare of a batch of batch_k folios, in the continuation. */
+static __noinline __used void cut_resume(void *frame)
+{
+	__sync_fetch_and_add(&batch_resumed, 1);
+	cut_prepared((struct folio *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_batch_cut, struct bpf_reclaim_list *list)
+{
+	walk_batched(list, cut_resume, batch_destroy, true, batch_k);
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_batch_cut = {
+	.list = (void *)list_batch_cut,
+	.piece = (void *)piece,
+};
+
+/*
+ * One round of an executor of the pieces of exec_key, of exec_budget pieces at most.
+ * Returns the number of continuations that it took out, or -1 if it got no round.
+ */
+SEC("syscall")
+__coro_prog(piece)
+int piece_exec(void *ctx)
+{
+	struct bpf_reclaim_piece_cont *cont;
+	struct bpf_reclaim_round *round;
+	int i, n = 0;
+
+	if (piece_mode == PIECE_NO_ROUND) {
+		cont = bpf_reclaim_piece_dequeue(exec_key);
+		if (!cont)
+			return 0;
+		/* Not reached: nothing comes out of the queue outside a round. */
+		__sync_fetch_and_add(&piece_no_round, 1);
+		bpf_reclaim_piece_drop(cont);
+		return 1;
+	}
+	round = bpf_reclaim_round_begin();
+	if (!round)
+		return -1;
+	bpf_for(i, 0, exec_budget) {
+		cont = bpf_reclaim_piece_dequeue(exec_key);
+		if (!cont)
+			break;
+		n++;
+		__sync_fetch_and_add(&piece_dequeued, 1);
+		if (piece_mode == PIECE_DROP) {
+			__sync_fetch_and_add(&piece_dropped, 1);
+			bpf_reclaim_piece_drop(cont);
+			continue;
+		}
+		if (piece_mode == PIECE_DESTROY) {
+			/* The destroy function does not sleep, and is called under RCU. */
+			bpf_rcu_read_lock();
+			coro_destroy(cont);
+			bpf_rcu_read_unlock();
+			continue;
+		}
+		coro_resume(cont);
+	}
+	bpf_reclaim_round_end(round);
+	return n;
+}
+
+/*
+ * A BPF kthread as the executor of the pieces of exec_key. Its body is code of
+ * piece_kt_start(), which names piece() with __coro_prog(). It stores pieces in rounds while
+ * the queue has some, and parks between: piece() wakes it. The thread that found its key
+ * empty is the server of the key, see kt_serve_exec(). kt_stop() stops it.
+ */
+static int kt_serve_piece(__u64 arg)
+{
+	struct bpf_reclaim_piece_cont *cont;
+	struct bpf_reclaim_round *round;
+	int i, n;
+
+	kt_tids[KT_PIECE] = bpf_get_current_pid_tgid();
+	bpf_repeat(BPF_MAX_LOOPS) {
+		if (bpf_kthread_should_stop())
+			return 0;
+		round = bpf_reclaim_round_begin();
+		if (!round)
+			return -ENOMEM;
+		n = 0;
+		bpf_for(i, 0, 64) {
+			cont = bpf_reclaim_piece_dequeue(exec_key);
+			if (!cont)
+				break;
+			n++;
+			__sync_fetch_and_add(&piece_dequeued, 1);
+			coro_resume(cont);
+		}
+		bpf_reclaim_round_end(round);
+		if (!n) {
+			kt_parked[KT_PIECE]++;
+			bpf_task_park(KT_PARK_NS, 0);
+		}
+	}
+	return -ETIME;
+}
+
+SEC("syscall")
+__coro_prog(piece)
+int piece_kt_start(void *ctx)
+{
+	struct task_struct *task;
+	struct kt_slot *slot;
+	__u32 idx = KT_PIECE;
+	int ret;
+
+	slot = bpf_map_lookup_elem(&kt_threads, &idx);
+	if (!slot)
+		return -ENOENT;
+	task = bpf_kthread_create(kt_serve_piece, 0, 0);
+	if (!task)
+		return -EAGAIN;
+	ret = bpf_kthread_start(task, 0);
+	if (ret) {
+		bpf_kthread_stop(task, 0);
+		bpf_task_release(task);
+		return ret;
+	}
+	task = bpf_kptr_xchg(&slot->task, task);
+	if (task)
+		bpf_task_release(task);
+	return 0;
+}
+
+/*
+ * Set by the test: the store of the piece that starts at this page of its folio fails, as
+ * when zswap has no memory for it. -1 for none.
+ */
+long fail_first = -1;
+__u64 fail_pieces;
+
+SEC("kprobe/zswap_store_pages")
+int BPF_KPROBE(fail_piece, struct folio *folio, long first)
+{
+	if (fail_first < 0 || first != fail_first)
+		return 0;
+	__sync_fetch_and_add(&fail_pieces, 1);
+	bpf_override_return(ctx, 0);
+	return 0;
+}
+
+/*
+ * The cuts and the pieces of the extension that was attached last. The kernel counts four
+ * things, which no program sees: the folios whose write ended before any piece, the pieces
+ * that the join took back, the pieces that the keeper gave back when their server ended, and
+ * the pieces whose store failed. The rest is what the programs above counted. A folio was
+ * cut if piece() was entered for its first piece. A call that entered no piece() and is not
+ * among the whole ones did not cut.
+ */
+struct {
+	__u64 whole, taken_back, expired, failed;
+	__u64 cuts, uncut;
+	__u64 pieces, enqueued, run, dropped;
+} pst;
+
+SEC("syscall")
+int read_piece_stats(void *ctx)
+{
+	pst.whole = bpf_reclaim_piece_stat(BPF_RECLAIM_PIECE_STAT_WHOLE);
+	pst.taken_back = bpf_reclaim_piece_stat(BPF_RECLAIM_PIECE_STAT_TAKEN_BACK);
+	pst.expired = bpf_reclaim_piece_stat(BPF_RECLAIM_PIECE_STAT_EXPIRED);
+	pst.failed = bpf_reclaim_piece_stat(BPF_RECLAIM_PIECE_STAT_FAILED);
+	pst.cuts = piece_cuts;
+	pst.uncut = cut_calls - piece_cuts - pst.whole;
+	pst.pieces = piece_entered;
+	pst.enqueued = piece_enqueued;
+	pst.run = piece_ran;
+	/* By the executor, and by the continuation or the destroy function that it called. */
+	pst.dropped = piece_dropped + piece_gave_back + piece_destroyed;
 	return 0;
 }

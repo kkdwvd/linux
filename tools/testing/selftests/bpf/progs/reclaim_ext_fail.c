@@ -813,6 +813,8 @@ void BPF_PROG(native, struct bpf_reclaim_list *list)
 }
 /* A staged batch above BPF_RECLAIM_LIST_MAX. */
 CASE(case_batch, native, .batch = 1025);
+/* More records of cuts than BPF_RECLAIM_CUTS_MAX. */
+CASE(case_cuts, native, .cuts = 1025);
 
 /*
  * The path "reclaim_scan": programs that are no member of a struct_ops. A program makes a
@@ -939,8 +941,8 @@ int ok_executor(void *ctx)
 /*
  * A program that takes continuations out is bound to the program whose continuations they
  * are, or the queue has nothing for it and it is not loaded. A case is loaded alone, with no
- * list() or scan() beside it. So such a case is bound to this program, which stands for
- * them and is loaded with every case.
+ * list(), scan() or piece() beside it. So such a case is bound to this program, which stands
+ * for them and is loaded with every case.
  */
 SEC("syscall")
 int owner(void *ctx)
@@ -1256,4 +1258,482 @@ int ok_post(void *ctx)
 		return 0;
 	bpf_reclaim_scan_done(scan);
 	return 2;
+}
+
+/*
+ * The write in pieces, and the path "reclaim_piece". bpf_reclaim_write_cut() is the write of
+ * a folio at "prepared", in the scanning task. piece() gets each piece: it gives the piece to
+ * an executor, or leaves it to the scanning task.
+ */
+extern __u32 bpf_reclaim_write_cut(struct folio *folio, __u32 nr) __ksym;
+extern void *bpf_coro_frame_alloc_piece(__u64 size, struct bpf_reclaim_piece *piece) __ksym;
+extern bool bpf_reclaim_piece_enqueue(void *frame, struct bpf_reclaim_piece *piece,
+				      __u32 key) __ksym;
+extern struct bpf_reclaim_piece_cont *bpf_reclaim_piece_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_piece_drop(struct bpf_reclaim_piece_cont *cont) __ksym;
+extern void bpf_reclaim_piece_run(struct bpf_reclaim_piece *piece) __ksym;
+extern void bpf_reclaim_piece_leave(struct bpf_reclaim_piece *piece) __ksym;
+
+#define PIECE_CASE(name, fn, piece_fn)					\
+	SEC(".struct_ops.link")						\
+	struct bpf_reclaim_ops name = {					\
+		.list = (void *)fn, .piece = (void *)piece_fn,		\
+	}
+
+/* A piece() that leaves every piece to the scanning task. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_leave, struct bpf_reclaim_piece *piece)
+{
+	bpf_reclaim_piece_leave(piece);
+}
+
+/* The folio is written in pieces after its prepare, and is at "written" then. */
+SEC("struct_ops.s/list")
+void BPF_PROG(ok_cut, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio))
+		sum += bpf_reclaim_write_cut(folio, 4);
+	bpf_reclaim_finish(folio);
+}
+PIECE_CASE(case_ok_cut, ok_cut, piece_leave);
+
+/* An extension without piece() may call it: the kernel writes every folio whole. */
+SEC("struct_ops.s/list")
+void BPF_PROG(ok_cut_no_piece, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio))
+		sum += bpf_reclaim_write_cut(folio, 4);
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_cut_no_piece, ok_cut_no_piece);
+
+/* A continuation writes in pieces. In "prepare" it runs in the scanning task, at "prepared". */
+static __noinline __used void resume_cut(void *frame)
+{
+	__u64 *f = frame;
+	struct folio *folio = (struct folio *)f[2];
+
+	sum += bpf_reclaim_write_cut(folio, 4);
+	bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(ok_batch_cut, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_cut);
+	if (!f) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_prepare_enqueue(f);
+	bpf_reclaim_prepare_all(list);
+}
+PIECE_CASE(case_ok_batch_cut, ok_batch_cut, piece_leave);
+
+/* It is an edge from "prepared": the folio is prepared first. */
+SEC("struct_ops.s/list")
+void BPF_PROG(cut_isolated, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	bpf_reclaim_write_cut(folio, 4);
+	bpf_reclaim_finish(folio);
+}
+PIECE_CASE(case_cut_isolated, cut_isolated, piece_leave);
+
+/* A folio is written once. */
+SEC("struct_ops.s/list")
+void BPF_PROG(cut_twice, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio)) {
+		bpf_reclaim_write_cut(folio, 4);
+		bpf_reclaim_write_cut(folio, 2);
+	}
+	bpf_reclaim_finish(folio);
+}
+PIECE_CASE(case_cut_twice, cut_twice, piece_leave);
+
+/* An executor does not cut: the join is the scanning task's. */
+SEC("struct_ops.s/list")
+void BPF_PROG(cut_in_exec, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_cut);
+	if (bpf_reclaim_prepare(folio) && f && bpf_reclaim_enqueue(f, 0))
+		return;
+	bpf_reclaim_finish(folio);
+}
+PIECE_CASE(case_cut_in_exec, cut_in_exec, piece_leave);
+
+/* The write sleeps, and this member may not. */
+SEC("struct_ops/list")
+void BPF_PROG(cut_no_sleep, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (bpf_reclaim_prepare(folio))
+		bpf_reclaim_write_cut(folio, 4);
+	bpf_reclaim_finish(folio);
+}
+PIECE_CASE(case_cut_no_sleep, cut_no_sleep, piece_leave);
+
+/* The code returns with the folio at "written". */
+SEC("struct_ops.s/list")
+void BPF_PROG(cut_leak, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+
+	if (!folio)
+		return;
+	if (!bpf_reclaim_prepare(folio)) {
+		bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_reclaim_write_cut(folio, 4);
+}
+PIECE_CASE(case_cut_leak, cut_leak, piece_leave);
+
+/* The continuation of a piece, in an executor: it stores the range. */
+static __noinline __used void piece_resume(void *frame)
+{
+	bpf_reclaim_piece_run((struct bpf_reclaim_piece *)((__u64 *)frame)[2]);
+}
+
+/*
+ * The destroy function of every frame of a piece. An executor calls it in place of the
+ * continuation, at "handed": the kernel runs no code for a piece that it takes back.
+ */
+static __noinline __used void piece_destroy(void *frame)
+{
+	bpf_reclaim_piece_leave((struct bpf_reclaim_piece *)((__u64 *)frame)[2]);
+}
+
+/* A frame of the piece with the functions @resume and piece_destroy(), or NULL. */
+#define PIECE_FRAME(piece, size, resume)				\
+	({								\
+		__u64 *__f = bpf_coro_frame_alloc_piece(size, piece);	\
+									\
+		if (__f) {						\
+			__f[0] = (__u64)(resume);			\
+			__f[1] = (__u64)piece_destroy;			\
+			__f[2] = (__u64)(piece);			\
+		}							\
+		__f;							\
+	})
+
+/* piece() gives the piece to an executor, or leaves it to the scanning task. */
+SEC("struct_ops/piece")
+void BPF_PROG(ok_piece, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 24, piece_resume);
+
+	sum += piece->first + piece->nr + piece->index + piece->of;
+	if (f && bpf_reclaim_piece_enqueue(f, piece, 0))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_ok_piece, ok_cut, ok_piece);
+
+/* The largest frame that a piece hosts. */
+SEC("struct_ops/piece")
+void BPF_PROG(ok_piece_room, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 56, piece_resume);
+
+	if (f && bpf_reclaim_piece_enqueue(f, piece, 0))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_ok_piece_room, ok_cut, ok_piece_room);
+
+/* And one that is larger. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_frame_fat, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 64, piece_resume);
+
+	if (f && bpf_reclaim_piece_enqueue(f, piece, 0))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_frame_fat, ok_cut, piece_frame_fat);
+
+/* The continuation in the executor gives the piece back to the scanning task. */
+static __noinline __used void piece_resume_leave(void *frame)
+{
+	bpf_reclaim_piece_leave((struct bpf_reclaim_piece *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops/piece")
+void BPF_PROG(ok_piece_back, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 24, piece_resume_leave);
+
+	if (f && bpf_reclaim_piece_enqueue(f, piece, 0))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_ok_piece_back, ok_cut, ok_piece_back);
+
+/* Programs call the continuations of the queue, so the frame has a destroy function. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_no_destroy, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = bpf_coro_frame_alloc_piece(24, piece);
+
+	if (f) {
+		f[0] = (__u64)piece_resume;
+		f[1] = 0;
+		f[2] = (__u64)piece;
+		if (bpf_reclaim_piece_enqueue(f, piece, 0))
+			return;
+	}
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_no_destroy, ok_cut, piece_no_destroy);
+
+/* The destroy function ends the piece, like the continuation. */
+static __noinline __used void piece_destroy_leak(void *frame)
+{
+	sum += ((struct bpf_reclaim_piece *)((__u64 *)frame)[2])->nr;
+}
+
+SEC("struct_ops/piece")
+void BPF_PROG(piece_destroy_leaks, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = bpf_coro_frame_alloc_piece(24, piece);
+
+	if (f) {
+		f[0] = (__u64)piece_resume;
+		f[1] = (__u64)piece_destroy_leak;
+		f[2] = (__u64)piece;
+		if (bpf_reclaim_piece_enqueue(f, piece, 0))
+			return;
+	}
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_destroy_leaks, ok_cut, piece_destroy_leaks);
+
+/* The destroy function does not sleep, so it does not store the piece. */
+static __noinline __used void piece_destroy_run(void *frame)
+{
+	bpf_reclaim_piece_run((struct bpf_reclaim_piece *)((__u64 *)frame)[2]);
+}
+
+SEC("struct_ops.s/piece")
+void BPF_PROG(piece_destroy_stores, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = bpf_coro_frame_alloc_piece(24, piece);
+
+	if (f) {
+		f[0] = (__u64)piece_resume;
+		f[1] = (__u64)piece_destroy_run;
+		f[2] = (__u64)piece;
+		if (bpf_reclaim_piece_enqueue(f, piece, 0))
+			return;
+	}
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_destroy_stores, ok_cut, piece_destroy_stores);
+
+/* The frame of a piece holds the piece and nothing else: the kernel ends it without code. */
+SEC("struct_ops.s/piece")
+void BPF_PROG(piece_frame_holds, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 32, piece_resume);
+	struct task_struct *task;
+
+	if (f) {
+		task = bpf_task_acquire(bpf_get_current_task_btf());
+		if (task) {
+			f[3] = (__u64)task;
+			if (bpf_reclaim_piece_enqueue(f, piece, 0))
+				return;
+			bpf_task_release(task);
+		}
+	}
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_frame_holds, ok_cut, piece_frame_holds);
+
+/* piece() returns with the piece: it neither gave it away nor left it. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_leak, struct bpf_reclaim_piece *piece)
+{
+	sum += piece->nr;
+}
+PIECE_CASE(case_piece_leak, ok_cut, piece_leak);
+
+/* A piece ends once. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_twice, struct bpf_reclaim_piece *piece)
+{
+	bpf_reclaim_piece_leave(piece);
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_twice, ok_cut, piece_twice);
+
+/* It reads the piece after the end. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_read_after, struct bpf_reclaim_piece *piece)
+{
+	bpf_reclaim_piece_leave(piece);
+	sum += piece->nr;
+}
+PIECE_CASE(case_piece_read_after, ok_cut, piece_read_after);
+
+/* The kernel writes the piece. A program does not. */
+SEC("struct_ops/piece")
+void BPF_PROG(piece_stores, struct bpf_reclaim_piece *piece)
+{
+	piece->nr = 512;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_stores, ok_cut, piece_stores);
+
+/* An executor stores a piece, at "handed". piece() has it at "cut". */
+SEC("struct_ops.s/piece")
+void BPF_PROG(piece_run_cut, struct bpf_reclaim_piece *piece)
+{
+	bpf_reclaim_piece_run(piece);
+}
+PIECE_CASE(case_piece_run_cut, ok_cut, piece_run_cut);
+
+/* An executor does not give the piece to another one. */
+static __noinline __used void piece_resume_enqueue(void *frame)
+{
+	struct bpf_reclaim_piece *piece = (struct bpf_reclaim_piece *)((__u64 *)frame)[2];
+
+	if (bpf_reclaim_piece_enqueue(frame, piece, 1))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+
+SEC("struct_ops/piece")
+void BPF_PROG(piece_enqueue_handed, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 24, piece_resume_enqueue);
+
+	if (f && bpf_reclaim_piece_enqueue(f, piece, 0))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_enqueue_handed, ok_cut, piece_enqueue_handed);
+
+/* The continuation in the executor returns with the piece. */
+static __noinline __used void piece_resume_leak(void *frame)
+{
+	sum += ((struct bpf_reclaim_piece *)((__u64 *)frame)[2])->nr;
+}
+
+SEC("struct_ops/piece")
+void BPF_PROG(piece_cont_leak, struct bpf_reclaim_piece *piece)
+{
+	__u64 *f = PIECE_FRAME(piece, 24, piece_resume_leak);
+
+	if (f && bpf_reclaim_piece_enqueue(f, piece, 0))
+		return;
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_cont_leak, ok_cut, piece_cont_leak);
+
+/* The scanning task does not serve the queue. */
+SEC("struct_ops.s/piece")
+void BPF_PROG(piece_dequeue_in_piece, struct bpf_reclaim_piece *piece)
+{
+	struct bpf_reclaim_piece_cont *cont = bpf_reclaim_piece_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_piece_drop(cont);
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_dequeue_in_piece, ok_cut, piece_dequeue_in_piece);
+
+/* The code of a piece has the piece, not its folio: the folio is with the code that cut. */
+SEC("struct_ops.s/piece")
+void BPF_PROG(piece_writes_folio, struct bpf_reclaim_piece *piece)
+{
+	sum += bpf_reclaim_write(piece->folio);
+	bpf_reclaim_piece_leave(piece);
+}
+PIECE_CASE(case_piece_writes_folio, ok_cut, piece_writes_folio);
+
+/*
+ * An executor of pieces: a round, in which it takes a continuation out and gives it back. It
+ * is bound to owner(), which stands for the program of piece() here.
+ */
+SEC("?syscall")
+__coro_prog(owner)
+int ok_piece_executor(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+	struct bpf_reclaim_piece_cont *cont;
+
+	if (!round)
+		return 1;
+	cont = bpf_reclaim_piece_dequeue(0);
+	if (cont)
+		bpf_reclaim_piece_drop(cont);
+	bpf_reclaim_round_end(round);
+	return 0;
+}
+
+/* The program returns with a continuation that it neither called nor gave back. */
+SEC("?syscall")
+int piece_exec_leak(void *ctx)
+{
+	bpf_reclaim_piece_dequeue(0);
+	return 0;
+}
+
+/* The end of a round may sleep, and a program does not sleep with a continuation. */
+SEC("?syscall")
+int piece_exec_sleeps(void *ctx)
+{
+	struct bpf_reclaim_round *round = bpf_reclaim_round_begin();
+	struct bpf_reclaim_piece_cont *cont;
+
+	if (!round)
+		return 1;
+	cont = bpf_reclaim_piece_dequeue(0);
+	bpf_reclaim_round_end(round);
+	if (cont)
+		bpf_reclaim_piece_drop(cont);
+	return 0;
+}
+
+/* The continuation of a piece is not the continuation of a folio. */
+SEC("?syscall")
+int piece_drop_as_folio(void *ctx)
+{
+	struct bpf_reclaim_piece_cont *cont = bpf_reclaim_piece_dequeue(0);
+
+	if (cont)
+		bpf_reclaim_drop((struct bpf_reclaim_cont *)cont);
+	return 0;
 }
