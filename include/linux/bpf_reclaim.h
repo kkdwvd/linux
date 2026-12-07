@@ -86,6 +86,14 @@ struct bpf_reclaim_list {
  *	demote some of the folios: they are the list then, and the call joins again. The
  *	member runs in the scanning task, with PF_MEMALLOC set and with page faults disabled.
  *	It may be sleepable, and must be to prepare or to write a folio.
+ * @scan: the kernel has made a request to reclaim from a memcg that is over memory.high,
+ *	because a policy of the memcg answered BPF_MEMCG_HIGH_ASYNC. The request is at the
+ *	node "requested" of the path "reclaim_scan". The code gives it to a worker with
+ *	bpf_reclaim_scan_enqueue(), runs it with bpf_reclaim_scan_run(), or ends it with
+ *	bpf_reclaim_scan_done(), which hands it back: the task reclaims as without a
+ *	policy. It runs in the task that charged, on its way back to user space. The member
+ *	may be sleepable, and must be to run the scan. Optional: without it every such
+ *	request is handed back.
  * @batch: the size of the staged batch of the kernel's own loop, up to
  *	BPF_RECLAIM_LIST_MAX: the number of folios that it unmaps before it flushes the TLB
  *	once for them. 0 is the kernel's default, which is one folio. This is the batch of
@@ -95,6 +103,7 @@ struct bpf_reclaim_list {
  */
 struct bpf_reclaim_ops {
 	void (*list)(struct bpf_reclaim_list *list);
+	void (*scan)(struct bpf_reclaim_scan *scan);
 	u32 batch;
 };
 
@@ -197,11 +206,13 @@ enum bpf_reclaim_stat {
 	 * an executor asks it again.
 	 */
 	BPF_RECLAIM_STAT_EXPIRED,
+	/* Requests that the kernel made at memory.high and that scan() took. */
+	BPF_RECLAIM_STAT_REQUESTS,
 	/* Requests that became part of one that waited for their memcg. */
 	BPF_RECLAIM_STAT_REQUESTS_FOLDED,
 	/*
-	 * Requests that were handed back: by a worker, by the keeper while they waited, at the
-	 * detach.
+	 * Requests that were handed back: by scan(), by a worker, by the keeper while they
+	 * waited, at the detach.
 	 */
 	BPF_RECLAIM_STAT_REQUESTS_HANDED_BACK,
 	/*
@@ -479,5 +490,6 @@ void reclaim_ext_call_end(struct reclaim_ext_call *call, struct bpf_reclaim_scan
 			  unsigned long nr_scanned);
 void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
 void reclaim_ext_scan_isolated(struct bpf_reclaim_scan *scan, bool contended);
+bool reclaim_ext_request(struct mem_cgroup *memcg, unsigned long nr_pages);
 
 #endif /* _LINUX_BPF_RECLAIM_H */
