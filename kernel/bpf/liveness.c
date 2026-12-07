@@ -381,7 +381,7 @@ bpf_insn_successors(struct bpf_verifier_env *env, u32 idx)
 
 	opcode_info = &opcode_info_tbl[BPF_CLASS(insn->code) | BPF_OP(insn->code)];
 	insn_sz = bpf_is_ldimm64(insn) ? 2 : 1;
-	if (opcode_info->can_fallthrough)
+	if (opcode_info->can_fallthrough && !bpf_call_ends_subprog(env, idx))
 		succ->items[succ->cnt++] = idx + insn_sz;
 
 	if (opcode_info->can_jump)
@@ -566,9 +566,13 @@ static bool stack_slot_alive(struct bpf_verifier_env *env, u32 frameno, u32 half
 		/* Get callsite from verifier state, not from instance callchain */
 		callsite = q->callsites[i];
 
-		alive = callee_stack_access_at_callsite(env, callsite)
-			? is_live_before(instance, callsite, rel, half_spi, kind)
-			: is_live_before(instance, callsite + 1, rel, half_spi, kind);
+		if (callee_stack_access_at_callsite(env, callsite))
+			alive = is_live_before(instance, callsite, rel, half_spi, kind);
+		else if (callsite + 1 < instance->subprog_start + instance->insn_cnt)
+			alive = is_live_before(instance, callsite + 1, rel, half_spi, kind);
+		else
+			/* the call ends the subprog: its landing pad is planned at it */
+			alive = is_live_before(instance, callsite, rel, half_spi, kind);
 		if (alive)
 			return true;
 	}
@@ -1868,8 +1872,21 @@ static int record_arg_access(struct bpf_verifier_env *env,
  */
 static bool behind_call_without_return(struct bpf_verifier_env *env, int idx)
 {
-	return idx && bpf_call_only_unwinds(env, idx - 1) &&
+	/* after a call that ends its subprog comes the next subprog, see reads_like_pad() */
+	return idx && bpf_call_only_unwinds(env, idx - 1) && !bpf_call_ends_subprog(env, idx - 1) &&
 	       !bpf_is_unwind_goto(&env->prog->insnsi[idx]) && !bpf_is_jump_target(env, idx);
+}
+
+/*
+ * Does the insn at @idx read what a generated pad may read, R6-R9 and the stack of the frame? The
+ * insn after a call that never returns does, see behind_call_without_return(). So does a call that
+ * ends its subprog, see check_final_calls(): what comes back to it leaves the frame at the call
+ * itself, see bpf_unwound_at_final_call(), and the locations of its pad are judged there.
+ */
+static bool reads_like_pad(struct bpf_verifier_env *env, int idx)
+{
+	return behind_call_without_return(env, idx) ||
+	       (bpf_call_only_unwinds(env, idx) && bpf_call_ends_subprog(env, idx));
 }
 
 /* Record stack access for a given 'at' state of helper/kfunc/global subprog 'insn' */
@@ -2226,7 +2243,7 @@ redo:
 			goto err_free;
 
 		/* the generated pad of the call may read any stack slot of the frame */
-		if (behind_call_without_return(env, idx)) {
+		if (reads_like_pad(env, idx)) {
 			err = mark_stack_read_all(env, instance, instance->depth, idx, true);
 			if (err)
 				goto err_free;
@@ -2862,7 +2879,7 @@ static void compute_insn_live_regs(struct bpf_verifier_env *env,
 	}
 
 	/* the generated pad of the call may take a pointer from R6-R9 */
-	if (behind_call_without_return(env, insn - env->prog->insnsi))
+	if (reads_like_pad(env, insn - env->prog->insnsi))
 		use |= mask_widen(GENMASK(BPF_REG_9, BPF_REG_6));
 
 	info->def = def;
