@@ -86,9 +86,16 @@ struct bpf_reclaim_list {
  *	demote some of the folios: they are the list then, and the call joins again. The
  *	member runs in the scanning task, with PF_MEMALLOC set and with page faults disabled.
  *	It may be sleepable, and must be to prepare or to write a folio.
+ * @batch: the size of the staged batch of the kernel's own loop, up to
+ *	BPF_RECLAIM_LIST_MAX: the number of folios that it unmaps before it flushes the TLB
+ *	once for them. 0 is the kernel's default, which is one folio. This is the batch of
+ *	the folios that the code leaves to the kernel, and of every list while list() takes
+ *	none. The folios that the code prepares have the batch that the code gives them, see
+ *	bpf_reclaim_prepare_all().
  */
 struct bpf_reclaim_ops {
 	void (*list)(struct bpf_reclaim_list *list);
+	u32 batch;
 };
 
 /* The largest coroutine frame that a folio hosts, see bpf_coro_frame_alloc_folio(). */
@@ -440,6 +447,9 @@ static inline bool reclaim_scan_on(void)
 {
 	return RECLAIM_EXT && bpf_compute_path_active(reclaim_scan);
 }
+
+/* @batch of the extension that is attached, or 0. */
+extern unsigned int reclaim_ext_batch;
 
 void reclaim_ext_list(struct reclaim_ext_call *call);
 void reclaim_ext_join(struct reclaim_ext_call *call);

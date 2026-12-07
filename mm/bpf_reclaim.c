@@ -146,6 +146,8 @@
 DEFINE_STATIC_KEY_FALSE(reclaim_ext_key);
 /* The key of the path "reclaim_scan": what mm/vmscan.c does for the scan of a request. */
 DEFINE_BPF_COMPUTE_KEY(reclaim_scan);
+/* Read by every shrink_folio_list() call while an extension is attached. */
+unsigned int reclaim_ext_batch __read_mostly;
 
 static const struct bpf_reclaim_ops __rcu *reclaim_ext_ops;
 static DEFINE_MUTEX(reclaim_ext_mutex);
@@ -2121,6 +2123,16 @@ static int bpf_reclaim_ops_init_member(const struct btf_type *t,
 				       const struct btf_member *member,
 				       void *kdata, const void *udata)
 {
+	const struct bpf_reclaim_ops *uops = udata;
+	struct bpf_reclaim_ops *ops = kdata;
+
+	switch (__btf_member_bit_offset(t, member) / 8) {
+	case offsetof(struct bpf_reclaim_ops, batch):
+		if (uops->batch > BPF_RECLAIM_LIST_MAX)
+			return -EINVAL;
+		ops->batch = uops->batch;
+		return 1;
+	}
 	return 0;
 }
 
@@ -2183,6 +2195,7 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 	/* All of this before a list can enter. */
 	for (key = 0; key < BPF_RECLAIM_KEYS; key++)
 		bpf_coro_instance_open(&reclaim_ext_execs[key]);
+	WRITE_ONCE(reclaim_ext_batch, ops->batch);
 	rcu_assign_pointer(reclaim_ext_ops, ops);
 	static_branch_inc(&reclaim_ext_key);
 out:
@@ -2220,6 +2233,7 @@ static void reclaim_ext_detach(void)
 	if (wait)
 		bpf_coro_queue_synchronize(&reclaim_ext_exec);
 	static_branch_dec(&reclaim_ext_key);
+	WRITE_ONCE(reclaim_ext_batch, 0);
 	/* Every folio has ended, so every slot is back. */
 	if (reclaim_ext_slots) {
 		bpf_coro_reserve_free(reclaim_ext_slots);
