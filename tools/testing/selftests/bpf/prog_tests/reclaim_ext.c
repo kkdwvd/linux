@@ -51,6 +51,8 @@ enum { EXEC_RUN, EXEC_DROP, EXEC_NO_ROUND };
 /* What scan_req() does with a request, and what scan_work() does with a continuation. */
 enum { SCAN_QUEUE, SCAN_INLINE, SCAN_BACK };
 enum { WORK_RUN, WORK_DROP };
+/* What high_policy() answers. */
+enum { HIGH_NOW, HIGH_ASYNC };
 
 static char log_buf[1 << 20];
 static struct reclaim_ext *skel;
@@ -2101,6 +2103,232 @@ out:
 	child_stop(&c);
 }
 
+#define HIGH (24 * MB)
+
+static long long cg_read(const char *file)
+{
+	char buf[64];
+	int fd = openat(cg_fd, file, O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	return atoll(buf);
+}
+
+/* What a run of high_one() left: the charge of the cgroup, and the counters of the kernel. */
+struct high_run {
+	long long current;
+	typeof(((struct reclaim_ext__bss *)0)->st) st;
+};
+
+/*
+ * A child takes 64 MB in the cgroup, whose memory.high is 24 MB and whose policy answers
+ * @high_mode. @map is the extension that is attached, or NULL for none, and its scan() does
+ * @scan_mode with the requests of the kernel. With @worker a worker serves the queue.
+ */
+static bool high_one(struct bpf_map *map, int scan_mode, int high_mode, bool worker,
+		     struct high_run *r)
+{
+	struct bpf_link *link = NULL, *policy = NULL;
+	struct child c = { .pid = -1 };
+	bool ok = false;
+	char buf[32];
+	int i;
+
+	scan_reset(scan_mode, 11);
+	skel->bss->high_mode = high_mode;
+	skel->bss->high_asked = skel->bss->high_async = 0;
+	snprintf(buf, sizeof(buf), "%lu", HIGH);
+	if (!ASSERT_OK(cg_write("memory.high", buf), "memory.high"))
+		return false;
+	policy = bpf_map__attach_cgroup_opts(skel->maps.memcg_policy, cg_fd, NULL);
+	if (!ASSERT_OK_PTR(policy, "attach the policy"))
+		goto out;
+	if (map) {
+		link = bpf_map__attach_struct_ops(map);
+		if (!ASSERT_OK_PTR(link, "attach"))
+			goto out;
+	}
+	if (worker && !scan_worker_start(WORK_RUN))
+		goto out;
+	if (!child_start(&c, CHILD_SIZE, false))
+		goto out;
+	/* A worker reclaims beside the child, and may have requests left when the child is done. */
+	for (i = 0; worker && i < 10000 && cg_read("memory.current") > (long long)(HIGH + 8 * MB); i++)
+		usleep(1000);
+	scan_worker_stop();
+	r->current = cg_read("memory.current");
+	/*
+	 * A request of the child may still be on its way, and the kernel counts it only once
+	 * scan() has returned. The counters are read when the child is gone.
+	 */
+	child_stop(&c);
+	if (map)
+		r->st = *ext_stats();
+	ok = true;
+out:
+	scan_worker_stop();
+	bpf_link__destroy(link);
+	bpf_link__destroy(policy);
+	child_stop(&c);
+	cg_write("memory.high", "max");
+	return ok;
+}
+
+static void high_say(const char *name, const struct high_run *r)
+{
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %lld MB charged; the policy asked %llu times, ASYNC %llu; "
+			"requests %llu taken %llu folded %llu handed back; scan() %llu entered "
+			"%llu queued %llu in line; the worker ran %llu scans for %llu pages and "
+			"reclaimed %llu; folios: %llu memcg, %llu proactive\n", name,
+			r->current / (long long)MB, skel->bss->high_asked, skel->bss->high_async,
+			r->st.requests, r->st.requests_folded, r->st.requests_handed_back,
+			skel->bss->scan_entered, skel->bss->scan_queued, skel->bss->scan_inline,
+			skel->bss->scan_ran, skel->bss->scan_asked, skel->bss->scan_freed,
+			skel->bss->why[BPF_RECLAIM_MEMCG], skel->bss->why[BPF_RECLAIM_PROACTIVE]);
+}
+
+/*
+ * The policy of the cgroup answers BPF_MEMCG_HIGH_ASYNC, and scan() gives the requests of
+ * the kernel to a worker. The worker reclaims for the cgroup, beside the task that charges,
+ * and that task reclaims nothing.
+ */
+static void test_high_async(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_QUEUE, HIGH_ASYNC, true, &r))
+		return;
+	high_say("high_async", &r);
+	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
+	ASSERT_GT(r.st.requests, 0, "requests");
+	/* One task charges, so a request folds before scan() or goes into the queue. */
+	ASSERT_EQ(skel->bss->scan_entered, r.st.requests, "entered");
+	ASSERT_EQ(skel->bss->scan_queued, r.st.requests, "queued");
+	ASSERT_EQ(r.st.requests_handed_back, 0, "handed back");
+	ASSERT_GT(skel->bss->scan_ran, 0, "the worker ran scans");
+	ASSERT_LE(skel->bss->scan_ran, skel->bss->scan_queued, "one scan for a request at most");
+	ASSERT_GT(skel->bss->scan_freed, 0, "the worker reclaimed");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "folios of the worker's scans");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "the task did not reclaim");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is back at its limit");
+}
+
+/*
+ * The policy answers BPF_MEMCG_HIGH_ASYNC and nobody takes the request: no extension is
+ * attached, the extension has no scan(), or scan() ends the request. The task reclaims as
+ * it does without a policy, and the cgroup stays at its limit.
+ */
+static void test_high_no_ext(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!high_one(NULL, SCAN_QUEUE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_no_ext, no extension", &r);
+	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "no extension");
+
+	if (!high_one(skel->maps.reclaim_ext, SCAN_QUEUE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_no_ext, no scan()", &r);
+	ASSERT_EQ(r.st.requests, 0, "no scan(): taken");
+	ASSERT_GT(r.st.requests_handed_back, 0, "no scan(): handed back");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "no scan(): the task reclaimed");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "no scan()");
+
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_BACK, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_no_ext, scan() ends the request", &r);
+	ASSERT_EQ(r.st.requests, 0, "ended: taken");
+	ASSERT_GT(r.st.requests_handed_back, 0, "ended: handed back");
+	ASSERT_EQ(skel->bss->scan_entered, r.st.requests_handed_back, "ended: entered");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "ended: the task reclaimed");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "ended: no scan of a request");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "ended");
+
+	/* A policy that answers nothing makes no request. */
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_QUEUE, HIGH_NOW, false, &r))
+		return;
+	high_say("high_no_ext, no answer", &r);
+	ASSERT_GT(skel->bss->high_asked, 0, "no answer: asked");
+	ASSERT_EQ(skel->bss->scan_entered, 0, "no answer: entered");
+	ASSERT_EQ(r.st.requests + r.st.requests_folded + r.st.requests_handed_back, 0,
+		  "no answer: requests");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "no answer");
+}
+
+/*
+ * scan() runs the scan of the request itself, in the task that charged: the task reclaims
+ * for its cgroup with the scan of a request, and the kernel does not have it reclaim again.
+ */
+static void test_scan_inline(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_INLINE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("scan_inline", &r);
+	ASSERT_GT(skel->bss->scan_inline, 0, "ran in line");
+	ASSERT_EQ(skel->bss->scan_inline, skel->bss->scan_entered, "every request ran");
+	ASSERT_EQ(r.st.requests, skel->bss->scan_inline, "taken");
+	ASSERT_EQ(r.st.requests_handed_back, 0, "handed back");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "folios of the scans of requests");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "no reclaim of the kernel's own");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is at its limit");
+}
+
+/*
+ * scan() gives the requests of the kernel to a key that no worker serves. The first one
+ * waits for 100 ms and takes the pages of the next ones. Then the keeper hands it back and
+ * the kernel's own work reclaims for the cgroup. The key is stalled from then on, so the
+ * queue declines, scan() ends the request, and the task reclaims in line as it does without
+ * a policy: the cgroup is back at its limit.
+ */
+static void test_high_lease(void)
+{
+	struct high_run r = {};
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!high_one(skel->maps.reclaim_ext_scan, SCAN_QUEUE, HIGH_ASYNC, false, &r))
+		return;
+	high_say("high_lease", &r);
+	ASSERT_GT(skel->bss->high_async, 0, "the policy answered");
+	ASSERT_GT(skel->bss->scan_queued, 0, "a request waited");
+	ASSERT_GT(r.st.requests_expired, 0, "expired");
+	/* The frames of these requests are scan()'s. The detach has waited for the keeper. */
+	ASSERT_GE(skel->bss->scan_destroyed, r.st.requests_expired,
+		  "a destroy function for each that expired");
+	ASSERT_EQ(skel->bss->scan_destroyed_kthread, skel->bss->scan_destroyed, "in a kernel thread");
+	ASSERT_GT(skel->bss->scan_declined, 0, "declined while stalled");
+	ASSERT_GT(skel->bss->why[BPF_RECLAIM_MEMCG], 0, "the kernel reclaimed");
+	ASSERT_EQ(skel->bss->why[BPF_RECLAIM_PROACTIVE], 0, "no scan of a request");
+	ASSERT_EQ(skel->bss->scan_ran, 0, "no worker");
+	ASSERT_LE(r.current, (long long)(HIGH + 8 * MB), "the cgroup is back at its limit");
+}
+
 /*
  * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
  * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
@@ -3483,6 +3711,12 @@ void serial_test_reclaim_ext(void)
 		test_request_drop();
 	if (test__start_subtest("detach_requests"))
 		test_detach_requests();
+	if (test__start_subtest("high_async"))
+		test_high_async();
+	if (test__start_subtest("high_no_ext"))
+		test_high_no_ext();
+	if (test__start_subtest("scan_inline"))
+		test_scan_inline();
 	if (test__start_subtest("detach"))
 		test_detach();
 	if (test__start_subtest("busy"))
@@ -3499,6 +3733,8 @@ void serial_test_reclaim_ext(void)
 		test_scan_exact();
 	if (test__start_subtest("request_lease"))
 		test_request_lease();
+	if (test__start_subtest("high_lease"))
+		test_high_lease();
 	if (test__start_subtest("exec_detach"))
 		test_exec_detach();
 	if (test__start_subtest("scan_lists"))
