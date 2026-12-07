@@ -1322,10 +1322,15 @@ static bool reclaim_folio_activate(struct folio *folio, unsigned int nr_pages)
 }
 
 /*
- * Maximum number of staged folios that shrink_folio_list() collects before
- * it flushes the TLB.
+ * Number of staged folios that shrink_folio_list() collects before it flushes
+ * the TLB.
+ *
+ * The default is 1 in this tree: one flush for each folio, as the kernel did
+ * before it staged folios. The series that brought the staged loop collects
+ * 64. Here that is a policy among others, so that it can be compared with the
+ * kernel that does not batch, and with other sizes, on one kernel.
  */
-#define MAX_STAGED_FOLIOS	64
+#define DEFAULT_STAGED_FOLIOS	1
 
 struct staged_folios {
 	/* Locked folios, waiting for the TLB flush. */
@@ -1374,7 +1379,7 @@ static struct folio *staged_folios_next(struct staged_folios *staged,
 	if (staged_folios_empty(staged))
 		return NULL;
 	/* Collect more folios until we have enough or there are no more. */
-	if (staged->nr_folios < MAX_STAGED_FOLIOS && !list_empty(folio_list))
+	if (staged->nr_folios < DEFAULT_STAGED_FOLIOS && !list_empty(folio_list))
 		return NULL;
 
 	/* Flush the TLB and unlock the folios that waited for the flush. */
