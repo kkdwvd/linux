@@ -1439,13 +1439,16 @@ static __always_inline void reclaim_list_unlock(struct reclaim_list *l)
 
 /*
  * Allocate swap space for a folio in stage (a). The stage of the kernel waits
- * for a discard if it has to, with no other folio of the call locked.
+ * for a discard if it has to, with no other folio of the call locked. For an
+ * extension, @ext, -EBUSY says that the allocation would wait.
  */
 static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
-		struct folio *folio)
+		struct folio *folio, bool ext)
 {
 	int ret;
 
+	if (ext)
+		return folio_alloc_swap(folio, false);
 	ret = folio_alloc_swap(folio, !reclaim_list_holds(l));
 	if (ret != -EBUSY)
 		return ret;
@@ -1467,10 +1470,22 @@ static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
  * flush may be pending. Any other step says how the folio ends, see
  * reclaim_folio_settle(). *@nr_pagesp is the number of pages that the scan
  * counts for the folio.
+ *
+ * Without @ext the stage waits where it has to, for writeback and for a
+ * discard, after it has flushed and unlocked the staged batch. It drops a
+ * poisoned folio, and puts one that it waited for back on the list.
+ *
+ * With @ext an extension has the folio, and holds other folios locked that
+ * are not in the staged batch. The stage neither waits nor takes the folio
+ * from its caller: where it would do either, it leaves the folio unlocked,
+ * RECLAIM_STEP_LEAVE, for the loop of shrink_folio_list(). The caller takes
+ * back what the stage counted for the folio, see reclaim_list_prepare(): up
+ * to there that is the folio as scanned, dirty, dirty and not queued, and
+ * congested, and nothing else.
  */
 static __always_inline enum reclaim_step
 reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
-		      unsigned int *nr_pagesp, bool *unmappedp)
+		      unsigned int *nr_pagesp, bool *unmappedp, bool ext)
 {
 	struct list_head *folio_list = l->folio_list;
 	bool ignore_references = l->ignore_references;
@@ -1495,6 +1510,8 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 		 */
 		if (folio_test_large(folio))
 			goto keep_locked;
+		if (ext)
+			goto leave_locked;
 
 		unmap_poisoned_folio(folio, folio_pfn(folio), false);
 		folio_unlock(folio);
@@ -1619,6 +1636,8 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 
 		/* Case 3 above */
 		} else {
+			if (ext)
+				goto leave_locked;
 			folio_unlock(folio);
 			/*
 			 * Don't wait for writeback while keeping
@@ -1683,10 +1702,12 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 			    split_folio_to_list(folio, folio_list))
 				goto activate_locked;
 		}
-		ret = reclaim_folio_alloc_swap(l, folio);
+		ret = reclaim_folio_alloc_swap(l, folio, ext);
 		if (ret) {
 			int __maybe_unused order = folio_order(folio);
 
+			if (ext && ret == -EBUSY)
+				goto leave_locked;
 			if (!folio_test_large(folio))
 				goto activate_locked_split;
 			if (ret != -E2BIG)
@@ -1702,7 +1723,9 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 			}
 #endif
 			count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-			ret = reclaim_folio_alloc_swap(l, folio);
+			ret = reclaim_folio_alloc_swap(l, folio, ext);
+			if (ext && ret == -EBUSY)
+				goto leave_locked;
 			if (ret)
 				goto activate_locked_split;
 		}
@@ -1769,6 +1792,10 @@ reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
 	step = RECLAIM_STEP_STAGE;
 	goto out;
 
+leave_locked:
+	folio_unlock(folio);
+	step = RECLAIM_STEP_LEAVE;
+	goto out;
 activate_locked_split:
 	/*
 	 * The tail pages that are failed to add into swap cache
@@ -1794,12 +1821,13 @@ out:
 
 /*
  * Stage (c) for a folio whose TLB flush is done: check it again, write it out
- * if it is dirty, and say how it ends, see reclaim_folio_settle(). *@nr_pagesp
- * is the number of pages that the scan counts for the folio.
+ * if it is dirty, and say how it ends, see reclaim_folio_settle(). @locked
+ * says that the folio stayed locked since stage (a). *@nr_pagesp is the number
+ * of pages that the scan counts for the folio.
  */
 static __always_inline enum reclaim_step
 reclaim_folio_reclaim(struct reclaim_list *l, struct folio *folio,
-		      unsigned int *nr_pagesp)
+		      unsigned int *nr_pagesp, bool locked)
 {
 	struct list_head *folio_list = l->folio_list;
 	unsigned int nr_pages = *nr_pagesp;
@@ -1807,7 +1835,7 @@ reclaim_folio_reclaim(struct reclaim_list *l, struct folio *folio,
 	enum reclaim_step step;
 	enum folio_write written;
 
-	if (!folio_trylock(folio))
+	if (!locked && !folio_trylock(folio))
 		goto keep;
 
 	/*
@@ -2022,6 +2050,54 @@ struct folio *reclaim_list_next(struct reclaim_list *l)
 }
 
 /*
+ * Does an extension get this folio after stage (a)? It gets what stage (c)
+ * would write: an anonymous folio in the swap cache that is dirty and not
+ * mapped any more, in a scan that may write. The folio is locked since stage
+ * (a) checked it for writeback, and the extension keeps it locked across the
+ * flush, so it stays as it is now.
+ */
+static bool reclaim_ext_takes(struct folio *folio, struct scan_control *sc)
+{
+	return folio_test_anon(folio) && folio_test_swapcache(folio) &&
+	       !folio_mapped(folio) && folio_test_dirty(folio) &&
+	       !folio_maybe_dma_pinned(folio) &&
+	       may_enter_fs(folio, sc->gfp_mask) && sc->may_writepage;
+}
+
+/*
+ * Stage (a) for a folio that the extension has, without the flush. The caller
+ * flushes once for all the folios that it prepares, with try_to_unmap_flush().
+ *
+ * Returns true if the extension takes the folio from here, see
+ * reclaim_ext_takes(): it is locked, and it has a write to do. Otherwise *@step
+ * says what the kernel does with it: how it ends, see reclaim_folio_finish(),
+ * that it goes on to stage (c) or to its demotion, see reclaim_list_pass(), or
+ * that the stage left it for the loop of the kernel, see reclaim_list_leave().
+ */
+bool reclaim_list_prepare(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_step *step)
+{
+	struct reclaim_stat *stat = l->stat;
+	unsigned long nr_scanned = l->sc->nr_scanned;
+	/* What the stage counts before it can leave a folio, and no more. */
+	unsigned int nr_dirty = stat->nr_dirty;
+	unsigned int nr_unqueued_dirty = stat->nr_unqueued_dirty;
+	unsigned int nr_congested = stat->nr_congested;
+	unsigned int nr_pages;
+	bool unmapped;
+
+	*step = reclaim_folio_prepare(l, folio, &nr_pages, &unmapped, true);
+	if (*step == RECLAIM_STEP_LEAVE) {
+		/* The loop of the kernel counts the folio when it takes it. */
+		l->sc->nr_scanned = nr_scanned;
+		stat->nr_dirty = nr_dirty;
+		stat->nr_unqueued_dirty = nr_unqueued_dirty;
+		stat->nr_congested = nr_congested;
+	}
+	return *step == RECLAIM_STEP_STAGE && reclaim_ext_takes(folio, l->sc);
+}
+
+/*
  * The extension puts a folio back that no stage has seen. The scan has looked
  * at the folio all the same, and counts it as scanned, as stage (a) does for
  * a folio that it locks and keeps.
@@ -2029,6 +2105,38 @@ struct folio *reclaim_list_next(struct reclaim_list *l)
 void reclaim_list_scanned(struct reclaim_list *l, struct folio *folio)
 {
 	l->sc->nr_scanned += folio_nr_pages(folio);
+}
+
+/*
+ * A folio that stage (a) did not give to the extension goes on in the kernel:
+ * @step is what reclaim_list_prepare() said, RECLAIM_STEP_STAGE or
+ * RECLAIM_STEP_DEMOTE. The extension has flushed the TLB and unlocked the
+ * folio. A folio for stage (c) joins the staged batch as one that is flushed,
+ * and the loop of the kernel takes it from there. A folio that is to be
+ * demoted waits with the others for the end of the loop.
+ */
+void reclaim_list_pass(struct reclaim_list *l, struct folio *folio,
+		       enum reclaim_step step)
+{
+	if (step == RECLAIM_STEP_DEMOTE) {
+		list_add(&folio->lru, &l->demote_folios);
+		return;
+	}
+	list_add_tail(&folio->lru, &l->staged.flushed);
+	l->staged.nr_folios++;
+}
+
+/*
+ * Stage (c) for a folio that the extension kept locked since stage (a) and
+ * did not write: the checks of the stage, the write, and the end.
+ */
+void reclaim_list_reclaim(struct reclaim_list *l, struct folio *folio)
+{
+	unsigned int nr_pages = folio_nr_pages(folio);
+	enum reclaim_step step;
+
+	step = reclaim_folio_reclaim(l, folio, &nr_pages, true);
+	reclaim_folio_settle(l, folio, step, nr_pages);
 }
 
 /*
@@ -2195,13 +2303,13 @@ retry:
 		folio = staged_folios_next(&l.staged, folio_list);
 		if (folio) {
 			nr_pages = folio_nr_pages(folio);
-			step = reclaim_folio_reclaim(&l, folio, &nr_pages);
+			step = reclaim_folio_reclaim(&l, folio, &nr_pages, false);
 		} else {
 			folio = lru_to_folio(folio_list);
 			list_del(&folio->lru);
 
 			step = reclaim_folio_prepare(&l, folio, &nr_pages,
-						     &unmapped);
+						     &unmapped, false);
 			if (step == RECLAIM_STEP_STAGE) {
 				staged_folios_add(&l.staged, folio, unmapped);
 				continue;

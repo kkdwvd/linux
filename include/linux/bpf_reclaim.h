@@ -51,7 +51,8 @@ struct bpf_reclaim_list {
  *	the loop of the kernel takes every folio that is still on the list and every folio
  *	that the code left to it. The kernel enters the member a second time for the same
  *	scan if it could not demote some of the folios: they are the list then. The member
- *	runs in the scanning task, with PF_MEMALLOC set. It may be sleepable.
+ *	runs in the scanning task, with PF_MEMALLOC set and with page faults disabled. It may
+ *	be sleepable, and must be to prepare a folio.
  */
 struct bpf_reclaim_ops {
 	void (*list)(struct bpf_reclaim_list *list);
@@ -67,7 +68,20 @@ enum bpf_reclaim_stat {
 	BPF_RECLAIM_STAT_ENTRIES,	/* folios that bpf_reclaim_next() gave out */
 	/* Folios that the code left to the kernel, with bpf_reclaim_finish(). */
 	BPF_RECLAIM_STAT_STAGED,
-	BPF_RECLAIM_STAT_KEPT,		/* ended with bpf_reclaim_keep() */
+	/*
+	 * Ended with bpf_reclaim_keep(), at any node. A folio that the kernel had completed
+	 * before, which UNPREPARED counts, is not counted again by its end.
+	 */
+	BPF_RECLAIM_STAT_KEPT,
+	/* TLB flushes of bpf_reclaim_prepare() that had entries to flush. */
+	BPF_RECLAIM_STAT_FLUSHES,
+	/* Folios that it prepared and that had a write to do. */
+	BPF_RECLAIM_STAT_PREPARED,
+	/*
+	 * Folios that it was asked for and that had no write to do. The kernel's path took
+	 * them.
+	 */
+	BPF_RECLAIM_STAT_UNPREPARED,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -75,6 +89,14 @@ enum bpf_reclaim_stat {
  * struct reclaim_ext_state - what the kernel knows about a folio that the extension has
  * @folio: the folio
  * @call: the shrink_folio_list() call that took it off its list
+ * @node: the node of the path that the folio is at, see mm/bpf_reclaim_graph.h
+ * @step: what stage (a) of the kernel made of the folio, an enum reclaim_step.
+ *	RECLAIM_STEP_NONE before the stage. For a folio that the stage found no write to
+ *	do for, the kernel has completed the folio, see reclaim_ext_decline() in
+ *	mm/bpf_reclaim.c, and this is what is left to the end of its code: the list of the
+ *	scan that the folio goes on. The folio is at "isolated" for its code.
+ * @done: how the kernel ended a folio that it has completed, an enum reclaim_done. Valid
+ *	with @step RECLAIM_STEP_DONE.
  *
  * folio->lru.next names the state while code of the extension has the folio. The state is
  * in the call.
@@ -82,13 +104,19 @@ enum bpf_reclaim_stat {
 struct reclaim_ext_state {
 	struct folio *folio;
 	struct reclaim_ext_call *call;
+	u8 node;
+	u8 step;
+	u8 done;
 };
 
 /*
  * What an end leaves to the scanning task, because the task cannot do it where its code
- * calls the end, see reclaim_ext_later() in mm/bpf_reclaim.c.
+ * calls the end, see reclaim_ext_later() in mm/bpf_reclaim.c. Only a folio that waits for
+ * its write is locked meanwhile.
  */
 enum reclaim_ext_later {
+	/* Stage (c) of the kernel, which sleeps. The folio is locked, at "prepared". */
+	RECLAIM_EXT_LATER_WRITE,
 	/* Activate a folio. */
 	RECLAIM_EXT_LATER_ACTIVATE,
 	RECLAIM_EXT_LATER_NR,

@@ -1263,8 +1263,10 @@ enum reclaim_step {
 	RECLAIM_STEP_KEEP,
 	/* Locked. It is demoted with the others, before the scan reclaims here. */
 	RECLAIM_STEP_DEMOTE,
-	/* Nothing: the folio is gone, or back on the list of its call. */
+	/* Nothing: the folio is gone, back on the list of its call, or ended already. */
 	RECLAIM_STEP_DONE,
+	/* Unlocked, as the stage found it. The loop of shrink_folio_list() takes it. */
+	RECLAIM_STEP_LEAVE,
 	/*
 	 * Unlocked. Activate it. Only an extension ends a folio so, see
 	 * reclaim_folio_finish(): the loop of shrink_folio_list() has no such step.
@@ -1292,7 +1294,12 @@ enum reclaim_done {
 struct reclaim_list;
 
 struct folio *reclaim_list_next(struct reclaim_list *l);
+bool reclaim_list_prepare(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_step *step);
 void reclaim_list_scanned(struct reclaim_list *l, struct folio *folio);
+void reclaim_list_pass(struct reclaim_list *l, struct folio *folio,
+		       enum reclaim_step step);
+void reclaim_list_reclaim(struct reclaim_list *l, struct folio *folio);
 void reclaim_list_leave(struct reclaim_list *l, struct list_head *folios);
 void reclaim_list_account(struct reclaim_list *l, struct folio *folio,
 			  enum reclaim_done done, unsigned int nr_pages);
