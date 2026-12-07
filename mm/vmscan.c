@@ -1431,6 +1431,111 @@ static int staged_folios_alloc_swap(struct staged_folios *staged,
 }
 
 /*
+ * End a folio as @step says, without the lists and the counts of its scan:
+ * take a clean folio off its mapping, activate, unlock. Any task that has the
+ * folio can do this. Returns what the scan of the folio has to account, see
+ * reclaim_folio_account().
+ */
+static __always_inline enum reclaim_done
+reclaim_folio_end(struct folio *folio, enum reclaim_step step, gfp_t gfp_mask,
+		  struct mem_cgroup *target_memcg, unsigned int nr_pages)
+{
+	enum reclaim_done done;
+
+	switch (step) {
+	case RECLAIM_STEP_FREE:
+		switch (reclaim_folio_free(folio, gfp_mask, target_memcg,
+					   nr_pages)) {
+		case FOLIO_FREE_DONE:
+			return RECLAIM_DONE_FREED;
+		case FOLIO_FREE_RACED:
+			return RECLAIM_DONE_RACED;
+		case FOLIO_FREE_ACTIVATE:
+			goto activate_locked;
+		case FOLIO_FREE_KEEP:
+			goto keep_locked;
+		}
+		fallthrough;
+	case RECLAIM_STEP_ACTIVATE:
+activate_locked:
+		if (reclaim_folio_activate(folio, nr_pages)) {
+			/* The LRU of the folio, read before the unlock. */
+			done = RECLAIM_DONE_ACTIVATED_ANON;
+			if (folio_is_file_lru(folio))
+				done = RECLAIM_DONE_ACTIVATED_FILE;
+			folio_unlock(folio);
+			return done;
+		}
+		fallthrough;
+	case RECLAIM_STEP_KEEP_LOCKED:
+keep_locked:
+		folio_unlock(folio);
+		fallthrough;
+	default:
+		return RECLAIM_DONE_KEPT;
+	}
+}
+
+/*
+ * Account a folio that reclaim_folio_end() ended to its scan: count it, and
+ * put it where the scan frees it or gives it back to its caller.
+ */
+static __always_inline void
+reclaim_folio_account(struct reclaim_list *l, struct folio *folio,
+		      enum reclaim_done done, unsigned int nr_pages)
+{
+	bool file;
+
+	switch (done) {
+	case RECLAIM_DONE_FREED:
+		/*
+		 * Folio may get swapped out as a whole, need to account
+		 * all pages in it.
+		 */
+		l->nr_reclaimed += nr_pages;
+		reclaim_folio_batch_add(&l->free_folios, folio);
+		return;
+	case RECLAIM_DONE_RACED:
+		l->nr_reclaimed += nr_pages;
+		return;
+	case RECLAIM_DONE_ACTIVATED_ANON:
+	case RECLAIM_DONE_ACTIVATED_FILE:
+		file = done == RECLAIM_DONE_ACTIVATED_FILE;
+		l->stat->nr_activate[file] += nr_pages;
+		fallthrough;
+	case RECLAIM_DONE_KEPT:
+		list_add(&folio->lru, &l->ret_folios);
+		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
+				folio_test_unevictable(folio), folio);
+	}
+}
+
+/*
+ * A stage is done with a folio and does not pass it on: do what @step says.
+ * This is the end of the folio in this call, but for a folio that is to be
+ * demoted.
+ */
+static __always_inline void
+reclaim_folio_settle(struct reclaim_list *l, struct folio *folio,
+		     enum reclaim_step step, unsigned int nr_pages)
+{
+	struct scan_control *sc = l->sc;
+
+	switch (step) {
+	case RECLAIM_STEP_DEMOTE:
+		list_add(&folio->lru, &l->demote_folios);
+		folio_unlock(folio);
+		return;
+	default:
+		reclaim_folio_account(l, folio,
+				      reclaim_folio_end(folio, step, sc->gfp_mask,
+							sc->target_mem_cgroup,
+							nr_pages),
+				      nr_pages);
+	}
+}
+
+/*
  * shrink_folio_list() returns the number of reclaimed pages
  */
 static unsigned int shrink_folio_list(struct list_head *folio_list,
@@ -1481,13 +1586,14 @@ retry:
 	 * TODO: the stages of this algorithm should be cleanly separated.
 	 */
 	while (!list_empty(folio_list) || !staged_folios_empty(&l.staged)) {
+		enum reclaim_step step;
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
 		enum folio_write written;
 		bool dirty, writeback;
 		bool unmapped = false;
-		unsigned int nr_pages;
+		unsigned int nr_pages = 0;
 
 		cond_resched();
 
@@ -1666,9 +1772,8 @@ retry:
 		 */
 		if (l.do_demote_pass &&
 		    (thp_migration_supported() || !folio_test_large(folio))) {
-			list_add(&folio->lru, &l.demote_folios);
-			folio_unlock(folio);
-			continue;
+			step = RECLAIM_STEP_DEMOTE;
+			goto out;
 		}
 
 		/*
@@ -1855,26 +1960,8 @@ reclaim_staged:
 			}
 		}
 
-		switch (reclaim_folio_free(folio, sc->gfp_mask,
-					   sc->target_mem_cgroup, nr_pages)) {
-		case FOLIO_FREE_DONE:
-			break;
-		case FOLIO_FREE_RACED:
-			l.nr_reclaimed += nr_pages;
-			continue;
-		case FOLIO_FREE_ACTIVATE:
-			goto activate_locked;
-		case FOLIO_FREE_KEEP:
-			goto keep_locked;
-		}
-
-		/*
-		 * Folio may get swapped out as a whole, need to account
-		 * all pages in it.
-		 */
-		l.nr_reclaimed += nr_pages;
-		reclaim_folio_batch_add(&l.free_folios, folio);
-		continue;
+		step = RECLAIM_STEP_FREE;
+		goto out;
 
 activate_locked_split:
 		/*
@@ -1886,14 +1973,15 @@ activate_locked_split:
 			nr_pages = 1;
 		}
 activate_locked:
-		if (reclaim_folio_activate(folio, nr_pages))
-			stat->nr_activate[folio_is_file_lru(folio)] += nr_pages;
+		step = RECLAIM_STEP_ACTIVATE;
+		goto out;
 keep_locked:
-		folio_unlock(folio);
+		step = RECLAIM_STEP_KEEP_LOCKED;
+		goto out;
 keep:
-		list_add(&folio->lru, &l.ret_folios);
-		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
-				folio_test_unevictable(folio), folio);
+		step = RECLAIM_STEP_KEEP;
+out:
+		reclaim_folio_settle(&l, folio, step, nr_pages);
 	}
 	/* 'folio_list' is always empty here */
 

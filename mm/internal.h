@@ -1247,6 +1247,36 @@ enum folio_write {
 	FOLIO_WRITE_CLEAN,
 };
 
+/* What shrink_folio_list() does with a folio that a stage is done with. */
+enum reclaim_step {
+	/* Locked and clean. Take it off its mapping and free it. */
+	RECLAIM_STEP_FREE,
+	/* Locked. Activate it. */
+	RECLAIM_STEP_ACTIVATE,
+	/* Locked. Keep it. */
+	RECLAIM_STEP_KEEP_LOCKED,
+	/* Unlocked. Keep it. */
+	RECLAIM_STEP_KEEP,
+	/* Locked. It is demoted with the others, before the scan reclaims here. */
+	RECLAIM_STEP_DEMOTE,
+};
+
+/* What became of a folio that reclaim has ended, for the lists and the counts of its scan. */
+enum reclaim_done {
+	/* Unlocked. It goes back on the LRU. */
+	RECLAIM_DONE_KEPT,
+	/*
+	 * Unlocked and activated. It goes back on the LRU. The two say which LRU the folio
+	 * was of while it was locked: its scan counts the activations of each.
+	 */
+	RECLAIM_DONE_ACTIVATED_ANON,
+	RECLAIM_DONE_ACTIVATED_FILE,
+	/* Off its mapping and unlocked, with no reference left. Free it. */
+	RECLAIM_DONE_FREED,
+	/* Reclaimed. A speculative reference frees it shortly. */
+	RECLAIM_DONE_RACED,
+};
+
 enum ttu_flags;
 struct tlbflush_unmap_batch;
 
