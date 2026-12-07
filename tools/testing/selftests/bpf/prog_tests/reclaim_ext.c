@@ -38,7 +38,8 @@ enum { BPF_RECLAIM_NOT_WRITTEN, BPF_RECLAIM_STORED, BPF_RECLAIM_WRITTEN, BPF_REC
 enum {
 	MODE_NATIVE, MODE_KEEP, MODE_ACTIVATE, MODE_THROW, MODE_DIVES, MODE_PREPARE,
 	MODE_PREPARE_KEEP, MODE_WRITE, MODE_WRITE_KEEP, MODE_WRITE_ACTIVATE, MODE_SLOW,
-	MODE_BATCH, MODE_BATCH_WRITE, MODE_BATCH_KEEP, MODE_BATCH_LEFT,
+	MODE_HOLD, MODE_HOLD_WRITE, MODE_WRITE_HOLD, MODE_BATCH, MODE_BATCH_WRITE,
+	MODE_BATCH_KEEP, MODE_BATCH_LEFT,
 };
 /* What list_declined() does with a folio that bpf_reclaim_prepare() declined for. */
 enum { DECLINE_FINISH, DECLINE_KEEP, DECLINE_ENQUEUE };
@@ -247,7 +248,8 @@ static int reclaim(const char *what)
 /*
  * The child maps @size in the cgroup, in small folios or in THPs, and fills it the same way
  * every time. It says when it is ready, and then does what it is told: page its memory out,
- * write to every page of it, do both until it is killed, or keep a thread running.
+ * write to every page of it, do both until it is killed, keep a thread running, mark its
+ * memory cold, or fault on what reclaim took until it is told to stop.
  */
 struct child {
 	pid_t pid;
@@ -257,6 +259,7 @@ struct child {
 enum {
 	CHILD_PAGEOUT = 'p', CHILD_TOUCH = 't', CHILD_LOOP = 'l', CHILD_STRESS = 's',
 	CHILD_SPIN = 'r', CHILD_WORK = 'w', CHILD_CHECK = 'c', CHILD_COLD = 'k',
+	CHILD_FAULT = 'f', CHILD_QUIET = 'q',
 };
 
 static void fill(__u64 *w, size_t size)
@@ -273,6 +276,25 @@ static void fill(__u64 *w, size_t size)
 	/* A value for each 64 words: it does not fill a page, and it compresses. */
 	for (; i < n; i++)
 		w[i] = i >> 6;
+}
+
+/* Is the memory what fill() wrote? */
+static bool filled(const __u64 *w, size_t size)
+{
+	__u64 x = 0x9e3779b97f4a7c15ULL;
+	size_t i, n = size / sizeof(*w);
+
+	for (i = 0; i < n / 2; i++) {
+		x ^= x << 13;
+		x ^= x >> 7;
+		x ^= x << 17;
+		if (w[i] != x)
+			return false;
+	}
+	for (; i < n; i++)
+		if (w[i] != i >> 6)
+			return false;
+	return true;
 }
 
 /*
@@ -310,6 +332,41 @@ static void *toucher(void *arg)
 	return NULL;
 }
 
+/* An entry of /proc/PID/pagemap: the page is mapped. */
+#define PAGEMAP_PRESENT (1ULL << 63)
+
+/*
+ * A faulter writes to each page of the child that is not mapped: one that reclaim has
+ * unmapped and holds, or that went to the swap. /proc/self/pagemap says which, and its read
+ * touches no page, so a page that stays mapped is not referenced, and reclaim takes it. A
+ * fault on a folio that reclaim holds locked waits for the folio. The faulter writes what it
+ * read, so the memory keeps its data.
+ */
+static void *faulter(void *arg)
+{
+	struct toucher_arg *a = arg;
+	size_t nr = a->size / page_size, len = nr * sizeof(__u64), i;
+	off_t off = (unsigned long)a->p / page_size * sizeof(__u64);
+	volatile char *p = a->p;
+	__u64 *map;
+	int fd;
+
+	map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	fd = open("/proc/self/pagemap", O_RDONLY);
+	if (map == MAP_FAILED || fd < 0)
+		_exit(1);
+	while (!a->stop) {
+		if (pread(fd, map, len, off) != (ssize_t)len)
+			_exit(1);
+		for (i = 0; i < nr; i++)
+			if (!(map[i] & PAGEMAP_PRESENT))
+				p[i * page_size] = p[i * page_size];
+	}
+	close(fd);
+	munmap(map, len);
+	return NULL;
+}
+
 /*
  * It runs and touches no memory, so the address space of the child stays on its CPU. Its
  * stack is memory of the cgroup too: a counter there faults on the page when reclaim has
@@ -335,8 +392,9 @@ static int child_cpu = 1;
 
 static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, bool huge)
 {
+	struct toucher_arg fault = {};
+	pthread_t t, fault_thread = 0;
 	char *p, c = 'r';
-	pthread_t t;
 
 	if (join_parent_cgroup(CG))
 		_exit(1);
@@ -363,12 +421,30 @@ static void __attribute__((noreturn)) child_main(int cmd, int ack, size_t size, 
 		case CHILD_PAGEOUT:
 			madvise(p, size, MADV_PAGEOUT);
 			break;
+		case CHILD_COLD:
+			/* The pages are not referenced any more, so reclaim takes them at once. */
+			madvise(p, size, MADV_COLD);
+			break;
 		case CHILD_TOUCH:
 			touch(p, size);
+			break;
+		case CHILD_CHECK:
+			/* Any other answer than the command says that the memory changed. */
+			if (!filled((__u64 *)p, size))
+				c = 'x';
 			break;
 		case CHILD_SPIN:
 			if (pthread_create(&t, NULL, spinner, NULL))
 				_exit(1);
+			break;
+		case CHILD_FAULT:
+			fault = (struct toucher_arg){ p, size };
+			if (pthread_create(&fault_thread, NULL, faulter, &fault))
+				_exit(1);
+			break;
+		case CHILD_QUIET:
+			fault.stop = true;
+			pthread_join(fault_thread, NULL);
 			break;
 		case CHILD_LOOP:
 			for (;;) {
@@ -453,12 +529,17 @@ static void counts_reset(int mode)
 	memset(skel->bss->why, 0, sizeof(skel->bss->why));
 	memset(skel->bss->outcome, 0, sizeof(skel->bss->outcome));
 	skel->bss->prepared = skel->bss->declined = 0;
+	skel->bss->slowed = 0;
 	skel->bss->batch_took = skel->bss->batch_destroyed = skel->bss->batch_calls = 0;
 	skel->bss->batch_resumed = skel->bss->batch_no_frame = 0;
 	skel->bss->exec_enqueued = skel->bss->exec_declined = skel->bss->exec_destroyed = 0;
 	skel->bss->exec_ran = skel->bss->exec_dropped = skel->bss->exec_no_round = 0;
 	skel->bss->exec_finished = skel->bss->exec_joined = 0;
 	memset(skel->bss->exec_outcome, 0, sizeof(skel->bss->exec_outcome));
+	skel->bss->exec_waited = skel->bss->exec_waited_written = 0;
+	skel->bss->exec_waited_still = skel->bss->exec_waited_mapped = 0;
+	skel->bss->exec_stored_mapped = 0;
+	skel->bss->held_stored = skel->bss->held_mapped = 0;
 }
 
 static int run_prog(struct bpf_program *prog, void *args, size_t size)
@@ -506,6 +587,9 @@ static int reclaim_child_of(struct bpf_map *map, int mode, struct stats *d, size
 	snprintf(what, sizeof(what), "%zuM", size / MB);
 	err = reclaim(what);
 	stats_delta(d, &before);
+	/* The child touches no memory, so no task waits for a folio, see test_yield(). */
+	if (map)
+		ASSERT_EQ(ext_stats()->yielded, 0, "nothing yielded");
 out:
 	bpf_link__destroy(link);
 	child_stop(&c);
@@ -604,6 +688,7 @@ static void kept(struct bpf_map *map, int mode, const char *name)
 	ASSERT_GT(skel->bss->entries, CHILD_SIZE / page_size / 2, name);
 	ASSERT_GT(nr, CHILD_SIZE / page_size / 2, name);
 	ASSERT_EQ(ext_stats()->kept, nr, name);
+	ASSERT_EQ(ext_stats()->yielded, 0, name);
 	if (activate)
 		ASSERT_GE(d.v[S_PGACTIVATE], ext_stats()->kept, name);
 	if (written) {
@@ -1888,6 +1973,353 @@ out:
 }
 
 /*
+ * A folio that a task waits for is not written. The child marks its memory cold, so that
+ * reclaim takes each page at once, and then faults on each of its pages that reclaim has
+ * unmapped, see faulter(). The extension holds YIELD_HOLDS folios at "prepared" for YIELD_NS
+ * each. A fault in that time finds the folio in the swap cache, locked, and waits for it. The
+ * faulter reads the page tables in a millisecond or less, so it comes to most of the folios
+ * that are held. The test reclaims YIELD_PAGES pages, and skips if fewer than YIELD_SWAPINS
+ * came back, which is too few faults to tell.
+ */
+#define YIELD_NS	(2 * 1000 * 1000)
+#define YIELD_HOLDS	500
+#define YIELD_PAGES	1024
+#define YIELD_SWAPINS	64
+
+/* The change of the counters, and what the requests counted for themselves. */
+struct yield_run {
+	struct stats d;
+	__u64 req_yielded, req_entries, req_lists;
+};
+
+/*
+ * Reclaim from a child that faults, with @map attached in @mode: with memory.reclaim, or with
+ * requests of the program if @request. The faulter stops before the test checks the memory
+ * of the child. Returns false if the subtest failed or skipped.
+ */
+static bool yield_run(struct bpf_map *map, int mode, bool request, struct yield_run *r,
+		      const char *name)
+{
+	struct scan_args args = { .nr_pages = YIELD_PAGES, .swappiness = -1 };
+	struct bpf_link *link = NULL;
+	struct stats before;
+	bool ret = false;
+	struct child c;
+	char what[32];
+	int err, i;
+
+	memset(r, 0, sizeof(*r));
+	counts_reset(mode);
+	skel->bss->slow_ns = YIELD_NS;
+	skel->bss->slow_max = YIELD_HOLDS;
+	if (!child_start(&c, CHILD_SIZE, false) || !ASSERT_TRUE(child_do(&c, CHILD_COLD), "cold"))
+		goto out;
+	link = bpf_map__attach_struct_ops(map);
+	if (!ASSERT_OK_PTR(link, "attach") || !ASSERT_TRUE(child_do(&c, CHILD_FAULT), "faulter"))
+		goto out;
+	stats_read(&before);
+	if (request) {
+		/* A request is one pass, which may stop short. */
+		for (i = 0; i < 4 && args.nr_pages; i++) {
+			if (!ASSERT_EQ(run_prog(skel->progs.scan, &args, sizeof(args)), 0, name))
+				goto out;
+			r->req_yielded += skel->bss->req.yielded;
+			r->req_entries += skel->bss->req.entries;
+			r->req_lists += skel->bss->req.lists;
+			args.nr_pages -= args.nr_pages < skel->bss->scan_reclaimed ?
+					 args.nr_pages : skel->bss->scan_reclaimed;
+		}
+	} else {
+		snprintf(what, sizeof(what), "%ld", YIELD_PAGES * page_size);
+		err = reclaim(what);
+		ASSERT_TRUE(!err || err == -EAGAIN, name);
+	}
+	stats_delta(&r->d, &before);
+	/* The detach waits for the scans, so the counters of the extension are final. */
+	bpf_link__destroy(link);
+	link = NULL;
+	if (!ASSERT_TRUE(child_do(&c, CHILD_QUIET) && child_do(&c, CHILD_CHECK), "child data"))
+		goto out;
+	if (env.verbosity > VERBOSE_NONE || r->d.v[S_PSWPIN] < YIELD_SWAPINS)
+		fprintf(stderr, "%s: %llu entries, %llu prepared, %llu yielded, %llu written, "
+			"%llu taken back, %llu held, %lld swapped in, %lld activated\n", name,
+			ext_stats()->entries, ext_stats()->prepared, ext_stats()->yielded,
+			ext_stats()->written, ext_stats()->taken_back, skel->bss->slowed,
+			r->d.v[S_PSWPIN], r->d.v[S_PGACTIVATE]);
+	if (r->d.v[S_PSWPIN] < YIELD_SWAPINS) {
+		fprintf(stderr, "%s: too few pages swapped in to tell\n", name);
+		test__skip();
+		goto out;
+	}
+	ret = true;
+out:
+	bpf_link__destroy(link);
+	child_stop(&c);
+	skel->bss->slow_ns = skel->bss->slow_max = 0;
+	return ret;
+}
+
+/*
+ * The folios that list_sleeps() prepared went to the write kfunc, which wrote each one or
+ * gave way. The kernel completed a folio that gave way inside the kfunc: it activated the
+ * folio, and the end of the folio at "written" counted nothing. The end of every other folio
+ * freed it or put it back.
+ */
+static void yield_written(const struct yield_run *r, const char *name)
+{
+	__u64 *out = skel->bss->outcome;
+	typeof(*ext_stats()) *st = ext_stats();
+
+	ASSERT_GT(st->yielded, 0, name);
+	ASSERT_EQ(st->prepared, skel->bss->prepared, name);
+	ASSERT_EQ(st->written + st->yielded, st->prepared, name);
+	ASSERT_EQ(out[0] + out[1] + out[2] + out[3], st->prepared, name);
+	ASSERT_GE(out[BPF_RECLAIM_NOT_WRITTEN], st->yielded, name);
+	ASSERT_EQ(st->freed + st->put_back + st->yielded, st->prepared, name);
+	ASSERT_LE(st->freed, out[BPF_RECLAIM_STORED], name);
+	ASSERT_EQ(st->kept, 0, name);
+	ASSERT_GE(r->d.v[S_PGACTIVATE], st->yielded, name);
+}
+
+/*
+ * Both places where a write gives way: the write kfunc, and stage (c) of the kernel for a
+ * folio that MODE_HOLD ended at "prepared". A request counts what gave way in its scan, and
+ * nothing else scans.
+ */
+static void test_yield(void)
+{
+	typeof(*ext_stats()) *st;
+	struct yield_run r;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (yield_run(skel->maps.reclaim_ext_sleeps, MODE_HOLD_WRITE, false, &r, "yield, write"))
+		yield_written(&r, "yield, write");
+
+	if (yield_run(skel->maps.reclaim_ext_sleeps, MODE_HOLD, false, &r, "yield, stage (c)")) {
+		st = ext_stats();
+		ASSERT_GT(st->yielded, 0, "stage (c), yielded");
+		ASSERT_LE(st->yielded, st->prepared, "stage (c), prepared");
+		ASSERT_EQ(st->written + st->freed + st->put_back, 0, "stage (c), no write kfunc");
+		ASSERT_GE(r.d.v[S_PGACTIVATE], st->yielded, "stage (c), activated");
+	}
+
+	if (yield_run(skel->maps.reclaim_ext_sleeps, MODE_HOLD_WRITE, true, &r, "yield, request")) {
+		yield_written(&r, "yield, request");
+		st = ext_stats();
+		ASSERT_GT(r.req_yielded, 0, "request, yielded");
+		ASSERT_LE(r.req_yielded, st->yielded, "request, no more than all");
+		if (r.req_entries == st->entries)
+			ASSERT_EQ(r.req_yielded, st->yielded, "request, all");
+	}
+}
+
+/*
+ * The same with an executor that writes, from requests. Each folio waits at "prepared" in
+ * the batch of its scan for YIELD_NS times the folios before it, and then goes to the
+ * executor, which writes it at once. A folio that the scan takes back is written by stage
+ * (c), which may give way too. The executor's folios that gave way are counted for the request
+ * at its join: the request counts them all, as nothing else scans, and they are more than the
+ * scan itself could have.
+ *
+ * The task that waits has the folio before the write kfunc returns, whatever the executor does
+ * with the folio next: it ends each folio that it wrote, lets its frame wait in "finish" with
+ * @join, or ends it with interrupts off with @irqs_off. exec_write() looks at each folio that
+ * a task waited for when it came to write it: the kfunc did not write it, and the wait was
+ * over when the kfunc returned. Returns false if the subtest failed or skipped.
+ */
+static bool exec_yield_run(bool join, bool irqs_off, struct yield_run *r, const char *name)
+{
+	__u64 *out = skel->bss->exec_outcome, code, back, ended, waited;
+	typeof(*ext_stats()) *st;
+	bool ok;
+
+	skel->bss->batch_k = 64;
+	skel->bss->exec_key = 13;
+	skel->bss->exec_pace_ns = YIELD_NS;
+	skel->bss->walk_max = YIELD_HOLDS;
+	skel->bss->exec_join = join;
+	skel->bss->irqs_off = irqs_off;
+	/* The executor is on CPU 1, and the child on a CPU of its own. */
+	child_cpu = 2;
+	ok = executors_start(1, EXEC_RUN) &&
+	     yield_run(skel->maps.reclaim_ext_exec, MODE_NATIVE, true, r, name);
+	executors_stop();
+	child_cpu = 1;
+	skel->bss->exec_pace_ns = 0;
+	skel->bss->walk_max = 0;
+	skel->bss->exec_join = false;
+	skel->bss->irqs_off = false;
+	if (!ok)
+		return false;
+	st = ext_stats();
+	/* The folios that the code wrote, and those that came back to the scan at "prepared". */
+	code = skel->bss->exec_ran + skel->bss->exec_declined;
+	back = st->taken_back + st->expired + st->dropped;
+	ASSERT_EQ(exec_failed, 0, "executor");
+	ASSERT_GT(skel->bss->exec_ran, 0, "an executor wrote");
+	ASSERT_EQ(st->resumed, st->prepared, "resumed");
+	ASSERT_EQ(code + back, st->prepared, "written or back");
+	ASSERT_GE(st->written + st->yielded, code, "the write kfunc wrote or gave way");
+	ASSERT_LE(st->written + st->yielded, code + back, "and stage (c)");
+	ASSERT_GE(out[BPF_RECLAIM_NOT_WRITTEN] + back, st->yielded, "not written");
+	ASSERT_GT(st->yielded, back + skel->bss->exec_declined, "yielded in the executor");
+	ASSERT_GT(r->req_yielded, 0, "request, yielded");
+	ASSERT_LE(r->req_yielded, st->yielded, "request, no more than all");
+	if (r->req_entries == st->entries)
+		ASSERT_EQ(r->req_yielded, st->yielded, "request, counted at the join");
+	/*
+	 * The code ended every folio at "written" that it had the write of. The end of a
+	 * folio that gave way there counts nothing: the kernel had completed the folio. Stage
+	 * (c) counts no end, and up to @back of the folios that gave way did so there.
+	 */
+	ended = st->freed + st->put_back + st->yielded;
+	ASSERT_GE(ended, code, "ended at written, or gave way");
+	ASSERT_LE(ended, code + back, "and gave way in stage (c)");
+	ASSERT_EQ(st->kept, 0, "no end kept a folio");
+	ASSERT_GE(r->d.v[S_PGACTIVATE], st->yielded, "activated");
+	/*
+	 * A flag that is still set says that the folio stayed locked behind the kfunc, or that
+	 * another task waits in the same queue of the kernel for another folio, which is rare.
+	 */
+	waited = skel->bss->exec_waited;
+	ASSERT_GT(waited, 0, "an executor came to a folio that a task waited for");
+	ASSERT_LE(waited, st->yielded, "each such folio gave way");
+	ASSERT_EQ(skel->bss->exec_waited_written, 0, "none of them was written");
+	ASSERT_LE(skel->bss->exec_waited_still * 8, waited, "the wait ended inside the kfunc");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "%s: %llu ran, %llu waited for, %llu still after the kfunc, "
+			"%llu mapped at the join, %llu stored (%llu mapped at the join), "
+			"%llu freed, %llu put back, %llu joined, %llu finished, %llu lists\n", name,
+			skel->bss->exec_ran, waited, skel->bss->exec_waited_still,
+			skel->bss->exec_waited_mapped, out[BPF_RECLAIM_STORED],
+			skel->bss->exec_stored_mapped, st->freed, st->put_back,
+			skel->bss->exec_joined, skel->bss->exec_finished, r->req_lists);
+	return true;
+}
+
+static void test_exec_yield(void)
+{
+	struct yield_run r;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_yield_run(false, false, &r, "exec_yield");
+}
+
+/*
+ * The task does not wait for the join of the scan. The child has one thread that faults. If
+ * a folio stayed locked until the join, that thread would wait there for the first such folio
+ * of a list, and no other folio of the list would give way. So more folios than lists gave
+ * way only if the thread went on before the join.
+ */
+static void exec_yield_before_join(const struct yield_run *r)
+{
+	if (r->req_entries == ext_stats()->entries)
+		ASSERT_GT(r->req_yielded, r->req_lists, "the task went on before the join");
+}
+
+/*
+ * The executor lets the frame of every folio wait in "finish" after its write, and the scan
+ * resumes each at its join, where the continuation ends the folio. No folio is locked while
+ * it waits there. The kernel completed a folio that gave way inside the write kfunc, and the
+ * write left every other folio unlocked. So the one thread of the child that faults does not
+ * wait for a join: it maps the folios that it comes to and goes on to the next, which gives
+ * way in turn. A fault has mapped the folio again when the join comes to it, which is the rest
+ * of the pace of the scan later, or more.
+ *
+ * A folio that was stored and that the thread mapped again before the join is in use when
+ * the continuation ends it. The end puts it back, and does not free it.
+ */
+static void test_exec_yield_join(void)
+{
+	__u64 *out = skel->bss->exec_outcome;
+	typeof(*ext_stats()) *st;
+	struct yield_run r;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (!exec_yield_run(true, false, &r, "exec_yield_join"))
+		return;
+	st = ext_stats();
+	ASSERT_EQ(skel->bss->exec_joined, skel->bss->exec_ran, "every folio waited in finish");
+	ASSERT_EQ(st->joined, skel->bss->exec_joined, "and the join resumed it");
+	ASSERT_EQ(skel->bss->exec_finished, 0, "the executor ended none");
+	ASSERT_GE(skel->bss->exec_waited_mapped * 2, skel->bss->exec_waited,
+		  "the task had the folio before the join");
+	ASSERT_GE(st->put_back, skel->bss->exec_stored_mapped, "a mapped folio was put back");
+	ASSERT_LE(st->freed + skel->bss->exec_stored_mapped, out[BPF_RECLAIM_STORED],
+		  "and not freed");
+	exec_yield_before_join(&r);
+}
+
+/*
+ * The executor ends every folio with interrupts off. Such an end leaves the free and the
+ * activation of a folio to the scan, which does them at its join. The folio is not locked
+ * until then, so the thread of the child that faults does not wait for the join here either.
+ * A folio that gave way has neither left: the kernel activated and unlocked it inside the
+ * write kfunc, which runs with interrupts on, and the end only gives the folio back to its
+ * scan. The scan counts the end of every other folio by what became of it.
+ */
+static void test_exec_yield_irqs_off(void)
+{
+	struct yield_run r;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	if (!exec_yield_run(false, true, &r, "exec_yield_irqs_off"))
+		return;
+	ASSERT_EQ(skel->bss->exec_finished, skel->bss->exec_ran, "the executor ended each folio");
+	ASSERT_EQ(skel->bss->exec_joined, 0, "none joined");
+	exec_yield_before_join(&r);
+}
+
+/*
+ * A folio at "written" is not locked. list_sleeps() holds YIELD_HOLDS folios there for
+ * YIELD_NS each, after a write that stored them, and the child faults on its pages meanwhile.
+ * A fault finds such a folio in the swap cache and maps it again, without a wait for the code.
+ * So the code finds most of the folios that it held mapped when it comes to end them. The end
+ * looks at the folio again, as the kernel does after its own write: the folio is in use, and
+ * the end puts it back on the LRU and counts BPF_RECLAIM_STAT_PUT_BACK, where the outcome of
+ * the write said that the folio was stored. The child has its data.
+ */
+static void test_written_mapped(void)
+{
+	__u64 *out = skel->bss->outcome, held, mapped;
+	typeof(*ext_stats()) *st;
+	struct yield_run r;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	if (!yield_run(skel->maps.reclaim_ext_sleeps, MODE_WRITE_HOLD, false, &r, "written_mapped"))
+		return;
+	st = ext_stats();
+	held = skel->bss->held_stored;
+	mapped = skel->bss->held_mapped;
+	ASSERT_GT(held, 0, "held at written");
+	ASSERT_GE(mapped * 2, held, "a task mapped the folios that were held");
+	ASSERT_GE(st->put_back, mapped, "the end put a mapped folio back");
+	ASSERT_LE(st->freed + mapped, out[BPF_RECLAIM_STORED], "and did not free it");
+	ASSERT_EQ(st->freed + st->put_back + st->yielded, st->prepared, "each end counted once");
+	ASSERT_EQ(st->written + st->yielded, st->prepared, "written or gave way");
+	ASSERT_EQ(st->kept, 0, "no end kept a folio");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "written_mapped: %llu prepared, %llu stored, %llu held, %llu mapped, "
+			"%llu freed, %llu put back, %llu yielded\n", st->prepared,
+			out[BPF_RECLAIM_STORED], held, mapped, st->freed, st->put_back, st->yielded);
+}
+
+/*
  * A case is one struct_ops map of progs/reclaim_ext_fail.c. The load fails with @msg in the
  * log, or succeeds if @msg is NULL.
  */
@@ -2102,6 +2534,16 @@ void serial_test_reclaim_ext(void)
 		test_irqs_off();
 	if (test__start_subtest("exec_irqs_off"))
 		test_exec_irqs_off();
+	if (test__start_subtest("yield"))
+		test_yield();
+	if (test__start_subtest("exec_yield"))
+		test_exec_yield();
+	if (test__start_subtest("exec_yield_join"))
+		test_exec_yield_join();
+	if (test__start_subtest("exec_yield_irqs_off"))
+		test_exec_yield_irqs_off();
+	if (test__start_subtest("written_mapped"))
+		test_written_mapped();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;

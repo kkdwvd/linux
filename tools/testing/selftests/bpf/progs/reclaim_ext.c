@@ -58,6 +58,9 @@ enum {
 	MODE_WRITE_KEEP,	/* prepares, writes, and keeps it at "written" */
 	MODE_WRITE_ACTIVATE,	/* prepares, writes, and activates it at "written" */
 	MODE_SLOW,	/* waits for slow_ns at "isolated" and at "prepared", then ends it */
+	MODE_HOLD,	/* prepares, holds it, and ends it at "prepared": the kernel writes */
+	MODE_HOLD_WRITE,	/* prepares, holds it, writes, and ends it at "written" */
+	MODE_WRITE_HOLD,	/* prepares, writes, holds it at "written", and ends it there */
 	/* and list_batch(), whose frame waits in "prepare" for bpf_reclaim_prepare_all(): */
 	MODE_BATCH,	/* the continuation ends it at "prepared": the kernel writes */
 	MODE_BATCH_WRITE,	/* the continuation writes, and ends it at "written" */
@@ -69,9 +72,19 @@ enum {
 int mode;
 __u64 cgid;
 /*
- * Set by the test: how long MODE_SLOW waits.
+ * Set by the test: how long MODE_SLOW waits, how long MODE_HOLD and MODE_HOLD_WRITE hold a
+ * folio at "prepared", and how long MODE_WRITE_HOLD holds one at "written". Those hold
+ * slow_max folios at most, or every one if slow_max is 0. slowed counts the folios that they
+ * held.
  */
-__u64 slow_ns;
+__u64 slow_ns, slow_max, slowed;
+/*
+ * The folios that MODE_WRITE_HOLD held at "written" after a write that stored them, and
+ * those of them that a task had mapped again when the code came to end them. A folio at
+ * "written" is not locked, so a fault maps it from the swap cache without a wait. The end
+ * puts such a folio back.
+ */
+__u64 held_stored, held_mapped;
 /*
  * Set by the test: the code ends each folio at "written" with interrupts off. The kernel leaves
  * the free and the activation to the scanning task then, see bpf_reclaim_finish().
@@ -142,6 +155,26 @@ static __always_inline void stall(__u64 ns)
 				return;
 		}
 	}
+}
+
+/*
+ * Hold a folio for slow_ns, unless slow_max folios were held. A task that faults on the
+ * folio meanwhile waits for it at "prepared", where the folio is locked, and maps it at
+ * "written", where it is not. Returns true if it held the folio.
+ */
+static __always_inline bool hold(void)
+{
+	if (slow_max && slowed >= slow_max)
+		return false;
+	__sync_fetch_and_add(&slowed, 1);
+	stall(slow_ns);
+	return true;
+}
+
+/* Is a small folio mapped? */
+static __always_inline bool mapped(struct folio *folio)
+{
+	return folio->_mapcount.counter >= 0;
 }
 
 /* End a folio at "written": activate it if @activate, and give it to the kernel if not. */
@@ -262,6 +295,13 @@ static __always_inline void sleeps_one(struct folio *folio)
 		stall(slow_ns);
 		bpf_reclaim_finish(folio);
 		return;
+	case MODE_HOLD:
+		hold();
+		bpf_reclaim_finish(folio);
+		return;
+	case MODE_HOLD_WRITE:
+		hold();
+		break;
 	}
 	out = bpf_reclaim_write(folio);
 	if (out < 4)
@@ -273,6 +313,13 @@ static __always_inline void sleeps_one(struct folio *folio)
 	case MODE_WRITE_ACTIVATE:
 		end_written(folio, true);
 		return;
+	case MODE_WRITE_HOLD:
+		if (out != BPF_RECLAIM_STORED || !hold())
+			break;
+		__sync_fetch_and_add(&held_stored, 1);
+		if (mapped(folio))
+			__sync_fetch_and_add(&held_mapped, 1);
+		break;
 	}
 	end_written(folio, false);
 }
@@ -310,6 +357,8 @@ struct bpf_reclaim_ops reclaim_ext_sleeps = {
  */
 __u32 batch_k;
 __u64 batch_took, batch_resumed, batch_destroyed, batch_no_frame, batch_calls;
+/* Set by the test: the folios of the cgroup that get a frame at most, 0 for all. */
+__u64 walk_max;
 
 static __always_inline void prepare_all(struct bpf_reclaim_list *list, bool counting)
 {
@@ -321,7 +370,7 @@ static __always_inline void prepare_all(struct bpf_reclaim_list *list, bool coun
 /*
  * The walk of the extensions whose frames wait in "prepare": a frame for each folio, with
  * the continuation @resume and the destroy function @destroy, and a batch of @k folios. With
- * @counting only the folios of the cgroup get a frame, and the walk
+ * @counting only the folios of the cgroup get a frame, walk_max of them at most, and the walk
  * counts them. A folio that gets no frame goes the kernel's way.
  */
 static __always_inline void walk_batched(struct bpf_reclaim_list *list, void *resume,
@@ -337,7 +386,7 @@ static __always_inline void walk_batched(struct bpf_reclaim_list *list, void *re
 		folio = bpf_reclaim_next(list);
 		if (!folio)
 			break;
-		if (counting && !counted(folio, reason)) {
+		if (counting && (!counted(folio, reason) || (walk_max && batch_took >= walk_max))) {
 			bpf_reclaim_finish(folio);
 			continue;
 		}
@@ -429,12 +478,29 @@ __u32 exec_mode, exec_budget = 64;
 bool exec_join;
 /* Set by the test: the scanning task waits this long once, after it gave a folio away. */
 __u64 exec_stall_ns;
+/* Set by the test: the scanning task waits this long after each folio that it gave away. */
+__u64 exec_pace_ns;
 /* Set by the test: the executor and the join activate each folio that they wrote. */
 bool exec_activate;
 __u64 exec_enqueued, exec_declined, exec_ran, exec_dropped, exec_no_round, exec_destroyed;
 /* The folios that an executor wrote and ended itself, and those that the scan ended. */
 __u64 exec_finished, exec_joined;
 __u64 exec_outcome[4];
+/*
+ * The folios that a task waited for when exec_write() came to write them, by PG_waiters.
+ * The write kfunc gives way to that task: it does not write the folio, and it unlocks the
+ * folio before it returns, which wakes the task and clears the flag. So the task has the
+ * folio whatever the code does with it next. These count such folios, those that were
+ * written all the same, those whose flag was still set after the kfunc, and those that were
+ * mapped again when the join resumed them.
+ */
+__u64 exec_waited, exec_waited_written, exec_waited_still, exec_waited_mapped;
+/*
+ * The folios that an executor stored and that a task had mapped again when the join resumed
+ * them. A folio is not locked while its frame waits in "finish", so a fault maps it from the
+ * swap cache without a wait for the join. The end puts such a folio back.
+ */
+__u64 exec_stored_mapped;
 
 static __noinline __used void exec_destroy(void *frame)
 {
@@ -449,18 +515,57 @@ static __noinline __used void exec_join_end(void *frame)
 	end_written((struct folio *)((__u64 *)frame)[2], exec_activate);
 }
 
+/* The same for a folio that its write stored. The folio is a small one. */
+static __noinline __used void exec_join_end_stored(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	if (mapped(folio))
+		__sync_fetch_and_add(&exec_stored_mapped, 1);
+	__sync_fetch_and_add(&exec_joined, 1);
+	end_written(folio, exec_activate);
+}
+
+/*
+ * The same for a folio that gave way to a task at its write. The kernel completed the folio
+ * there, so the task did not wait for this join: a fault has mapped the folio by now. The
+ * folio is a small one.
+ */
+static __noinline __used void exec_join_end_waited(void *frame)
+{
+	struct folio *folio = (struct folio *)((__u64 *)frame)[2];
+
+	if (mapped(folio))
+		__sync_fetch_and_add(&exec_waited_mapped, 1);
+	__sync_fetch_and_add(&exec_joined, 1);
+	end_written(folio, exec_activate);
+}
+
 static __noinline __used void exec_write(void *frame)
 {
 	__u64 *f = frame;
 	struct folio *folio = (struct folio *)f[2];
+	bool waited = folio->flags.f & (1UL << PG_waiters);
 	__u32 out;
 
 	__sync_fetch_and_add(&exec_ran, 1);
 	out = bpf_reclaim_write(folio);
 	if (out < 4)
 		__sync_fetch_and_add(&exec_outcome[out], 1);
+	if (waited) {
+		__sync_fetch_and_add(&exec_waited, 1);
+		if (out != BPF_RECLAIM_NOT_WRITTEN)
+			__sync_fetch_and_add(&exec_waited_written, 1);
+		if (folio->flags.f & (1UL << PG_waiters))
+			__sync_fetch_and_add(&exec_waited_still, 1);
+	}
 	if (exec_join) {
-		f[0] = (__u64)exec_join_end;
+		if (waited)
+			f[0] = (__u64)exec_join_end_waited;
+		else if (out == BPF_RECLAIM_STORED)
+			f[0] = (__u64)exec_join_end_stored;
+		else
+			f[0] = (__u64)exec_join_end;
 		bpf_reclaim_join_enqueue(frame);
 		return;
 	}
@@ -481,7 +586,7 @@ static __noinline __used void exec_ready(void *frame)
 
 		__sync_fetch_and_add(&exec_enqueued, 1);
 		exec_stall_ns = 0;
-		stall(ns);
+		stall(ns + exec_pace_ns);
 		return;
 	}
 	__sync_fetch_and_add(&exec_declined, 1);
@@ -673,7 +778,7 @@ struct scan_args {
 /* What the request reclaimed, and its own counters. */
 __u64 scan_reclaimed;
 struct {
-	__u64 scanned, entries, prepared, flushes, resumed;
+	__u64 scanned, entries, prepared, flushes, resumed, yielded;
 	__u64 lists, lists_contended;
 } req;
 
@@ -703,6 +808,7 @@ int scan(struct scan_args *ctx)
 	req.prepared = scan->stat[BPF_RECLAIM_STAT_PREPARED];
 	req.flushes = scan->stat[BPF_RECLAIM_STAT_FLUSHES];
 	req.resumed = scan->stat[BPF_RECLAIM_STAT_RESUMED];
+	req.yielded = scan->stat[BPF_RECLAIM_STAT_YIELDED];
 	req.lists = scan->stat[BPF_RECLAIM_STAT_LISTS];
 	req.lists_contended = scan->stat[BPF_RECLAIM_STAT_LISTS_CONTENDED];
 	bpf_reclaim_scan_done(scan);
