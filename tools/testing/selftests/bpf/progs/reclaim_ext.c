@@ -27,6 +27,8 @@ extern struct bpf_reclaim_round *bpf_reclaim_round_begin(void) __ksym;
 extern void bpf_reclaim_round_end(struct bpf_reclaim_round *round) __ksym;
 extern struct bpf_reclaim_cont *bpf_reclaim_dequeue(__u32 key) __ksym;
 extern void bpf_reclaim_drop(struct bpf_reclaim_cont *cont) __ksym;
+extern void bpf_local_irq_save(unsigned long *flags) __weak __ksym;
+extern void bpf_local_irq_restore(unsigned long *flags) __weak __ksym;
 
 char _license[] SEC("license") = "GPL";
 
@@ -61,6 +63,11 @@ __u64 cgid;
  * Set by the test: how long MODE_SLOW waits.
  */
 __u64 slow_ns;
+/*
+ * Set by the test: the code ends each folio at "written" with interrupts off. The kernel leaves
+ * the free and the activation to the scanning task then, see bpf_reclaim_finish().
+ */
+bool irqs_off;
 
 /* The folios of @cgid, their pages, why they came, and the large ones. */
 __u64 entries, pages, large;
@@ -126,6 +133,26 @@ static __always_inline void stall(__u64 ns)
 				return;
 		}
 	}
+}
+
+/* End a folio at "written": activate it if @activate, and give it to the kernel if not. */
+static __always_inline void end_written(struct folio *folio, bool activate)
+{
+	unsigned long flags;
+
+	if (!irqs_off) {
+		if (activate)
+			bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		else
+			bpf_reclaim_finish(folio);
+		return;
+	}
+	bpf_local_irq_save(&flags);
+	if (activate)
+		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+	else
+		bpf_reclaim_finish(folio);
+	bpf_local_irq_restore(&flags);
 }
 
 /* Count a folio. Returns false for a folio of another cgroup. */
@@ -235,10 +262,10 @@ static __always_inline void sleeps_one(struct folio *folio)
 		bpf_reclaim_keep(folio, BPF_RECLAIM_KEEP);
 		return;
 	case MODE_WRITE_ACTIVATE:
-		bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE);
+		end_written(folio, true);
 		return;
 	}
-	bpf_reclaim_finish(folio);
+	end_written(folio, false);
 }
 
 SEC("struct_ops.s/list")
@@ -393,6 +420,8 @@ __u32 exec_mode, exec_budget = 64;
 bool exec_join;
 /* Set by the test: the scanning task waits this long once, after it gave a folio away. */
 __u64 exec_stall_ns;
+/* Set by the test: the executor and the join activate each folio that they wrote. */
+bool exec_activate;
 __u64 exec_enqueued, exec_declined, exec_ran, exec_dropped, exec_no_round, exec_destroyed;
 /* The folios that an executor wrote and ended itself, and those that the scan ended. */
 __u64 exec_finished, exec_joined;
@@ -408,7 +437,7 @@ static __noinline __used void exec_destroy(void *frame)
 static __noinline __used void exec_join_end(void *frame)
 {
 	__sync_fetch_and_add(&exec_joined, 1);
-	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+	end_written((struct folio *)((__u64 *)frame)[2], exec_activate);
 }
 
 static __noinline __used void exec_write(void *frame)
@@ -427,7 +456,7 @@ static __noinline __used void exec_write(void *frame)
 		return;
 	}
 	__sync_fetch_and_add(&exec_finished, 1);
-	bpf_reclaim_finish(folio);
+	end_written(folio, exec_activate);
 }
 
 /* In the scanning task, inside bpf_reclaim_prepare_all(), at "prepared". */
@@ -450,7 +479,7 @@ static __noinline __used void exec_ready(void *frame)
 	out = bpf_reclaim_write(folio);
 	if (out < 4)
 		__sync_fetch_and_add(&exec_outcome[out], 1);
-	bpf_reclaim_finish(folio);
+	end_written(folio, false);
 }
 
 SEC("struct_ops.s/list")
@@ -730,4 +759,74 @@ void BPF_PROG(list_declined, struct bpf_reclaim_list *list)
 SEC(".struct_ops.link")
 struct bpf_reclaim_ops reclaim_ext_declined = {
 	.list = (void *)list_declined,
+};
+
+/*
+ * A frame that no folio hosts cannot wait in "finish". list_refused() writes each folio of the
+ * cgroup and suspends it into "finish" in such a frame. The kernel destroys the frame inside
+ * the next bpf_reclaim_next(), which list_refused() calls with interrupts off: the destroy
+ * function ends the folio at "written" there, and frees the frame.
+ */
+__u64 refused_took, refused_resumed, refused_destroyed, refused_no_frame;
+
+/* Not reached: the join does not resume a frame that could not wait for it. */
+static __noinline __used void refused_resume(void *frame)
+{
+	__sync_fetch_and_add(&refused_resumed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+	bpf_coro_frame_free(frame);
+}
+
+static __noinline __used void refused_destroy(void *frame)
+{
+	__sync_fetch_and_add(&refused_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+	bpf_coro_frame_free(frame);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(list_refused, struct bpf_reclaim_list *list)
+{
+	__u32 reason = list->why, out;
+	unsigned long flags;
+	struct folio *folio;
+	__u64 *f;
+	int i;
+
+	bpf_for(i, 0, BPF_RECLAIM_LIST_MAX) {
+		bpf_local_irq_save(&flags);
+		folio = bpf_reclaim_next(list);
+		bpf_local_irq_restore(&flags);
+		if (!folio)
+			break;
+		if (!counted(folio, reason)) {
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		if (!bpf_reclaim_prepare(folio)) {
+			__sync_fetch_and_add(&declined, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		__sync_fetch_and_add(&prepared, 1);
+		out = bpf_reclaim_write(folio);
+		if (out < 4)
+			__sync_fetch_and_add(&outcome[out], 1);
+		f = bpf_coro_frame_alloc(24, NULL);
+		if (!f) {
+			__sync_fetch_and_add(&refused_no_frame, 1);
+			bpf_reclaim_finish(folio);
+			continue;
+		}
+		f[0] = (__u64)refused_resume;
+		f[1] = (__u64)refused_destroy;
+		f[2] = (__u64)folio;
+		__sync_fetch_and_add(&refused_took, 1);
+		bpf_reclaim_join_enqueue(f);
+	}
+}
+
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_refused = {
+	.list = (void *)list_refused,
 };

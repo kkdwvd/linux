@@ -1180,10 +1180,16 @@ static void exec_one(int nr, int mode, __u32 key, const char *name)
 	ASSERT_EQ(skel->bss->exec_joined, skel->bss->exec_join ? skel->bss->exec_ran : 0, name);
 	ASSERT_EQ(skel->bss->exec_finished + skel->bss->exec_joined, skel->bss->exec_ran, name);
 	/*
-	 * Whoever wrote the folio ends it at "written", and frees it there.
+	 * Whoever wrote the folio ends it at "written", and frees it there. With exec_activate
+	 * the executor or the join activates each folio that an executor wrote.
 	 */
 	ASSERT_EQ(st->written, skel->bss->exec_ran + skel->bss->exec_declined, name);
-	ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	if (skel->bss->exec_activate) {
+		ASSERT_EQ(st->kept, skel->bss->exec_ran, name);
+		ASSERT_LE(st->freed, out[BPF_RECLAIM_STORED], name);
+	} else {
+		ASSERT_EQ(st->freed, out[BPF_RECLAIM_STORED], name);
+	}
 	/* The kernel wrote the folios that the code of the extension did not get to write. */
 	ASSERT_GE(swapped(&d), out[BPF_RECLAIM_STORED] + out[BPF_RECLAIM_WRITTEN], name);
 	ASSERT_LE(swapped(&d), seen(), name);
@@ -1391,6 +1397,34 @@ static void test_exec_detach(void)
 }
 
 /*
+ * Ends with interrupts off in an executor: exec_write() ends each folio that it wrote with
+ * interrupts off, and the scan of the folio frees or activates it at its join. With exec_join
+ * the scan resumes each such folio at its join, and the continuation ends it there with
+ * interrupts off. The counters are those of the same ends with interrupts on.
+ */
+static void test_exec_irqs_off(void)
+{
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	skel->bss->irqs_off = true;
+	exec_one(1, EXEC_RUN, 8, "finish in an executor, interrupts off");
+	ASSERT_GT(skel->bss->exec_finished, 0, "finished in an executor");
+	skel->bss->exec_activate = true;
+	exec_one(1, EXEC_RUN, 9, "activate in an executor, interrupts off");
+	ASSERT_GT(skel->bss->exec_finished, 0, "activated in an executor");
+	skel->bss->exec_join = true;
+	exec_one(1, EXEC_RUN, 10, "activate at the join, interrupts off");
+	ASSERT_GT(skel->bss->exec_joined, 0, "activated at the join");
+	skel->bss->exec_activate = false;
+	exec_one(1, EXEC_RUN, 11, "finish at the join, interrupts off");
+	ASSERT_GT(skel->bss->exec_joined, 0, "finished at the join");
+	skel->bss->exec_join = false;
+	skel->bss->irqs_off = false;
+}
+
+/*
  * A list() that may sleep takes the whole path in the scanning task: it prepares each folio
  * with a flush of its own, writes it, and ends it at "written", which frees it. Each folio
  * that was prepared went to the swap, and the counters are those of a run without the
@@ -1436,6 +1470,59 @@ static void test_write(void)
 		return;
 	written(skel->maps.reclaim_ext_sleeps, "write, zswap");
 	write_file(ZSWAP_ENABLED, "N");
+}
+
+/*
+ * A frame that no folio hosts cannot wait in "finish". list_refused() writes each folio and
+ * suspends it into "finish" in such a frame, and calls bpf_reclaim_next() with interrupts off.
+ * The kernel destroys the frame inside that call, and the destroy function ends the folio at
+ * "written" there: the scanning task frees the folio later. The kernel completes a folio
+ * that it takes back, so no end is counted, and the memory is reclaimed all the same.
+ */
+static void refused_irqs_off(void)
+{
+	__u64 *out = skel->bss->outcome, prepared;
+	typeof(*ext_stats()) *st;
+	struct stats d;
+	int err;
+
+	skel->bss->refused_took = skel->bss->refused_resumed = 0;
+	skel->bss->refused_destroyed = skel->bss->refused_no_frame = 0;
+	err = reclaim_child(skel->maps.reclaim_ext_refused, MODE_NATIVE, &d);
+	ASSERT_TRUE(!err || err == -EAGAIN, "refused, reclaim");
+	st = ext_stats();
+	prepared = skel->bss->prepared;
+	ASSERT_GT(prepared, CHILD_SIZE / page_size / 2, "refused, prepared");
+	ASSERT_EQ(skel->bss->refused_no_frame, 0, "refused, a frame for each");
+	ASSERT_EQ(skel->bss->refused_took, prepared, "refused, suspended");
+	ASSERT_EQ(st->destroyed, prepared, "refused, counted");
+	ASSERT_EQ(skel->bss->refused_destroyed, prepared, "refused, destroyed");
+	ASSERT_EQ(skel->bss->refused_resumed + st->joined, 0, "refused, none joined");
+	ASSERT_EQ(st->written, prepared, "refused, written");
+	ASSERT_EQ(out[0] + out[1] + out[2] + out[3], prepared, "refused, outcomes");
+	ASSERT_EQ(st->freed + st->put_back, 0, "refused, no end counted");
+	ASSERT_GE(d.v[S_PGSTEAL], out[BPF_RECLAIM_STORED], "refused, freed");
+	ASSERT_GE(swapped(&d), out[BPF_RECLAIM_STORED], "refused, swapped");
+	if (env.verbosity > VERBOSE_NONE)
+		fprintf(stderr, "refused: %llu entries, %llu prepared, %llu destroyed, stored %llu, "
+			"pgsteal %lld\n", skel->bss->entries, prepared, st->destroyed,
+			out[BPF_RECLAIM_STORED], d.v[S_PGSTEAL]);
+}
+
+/*
+ * Ends with interrupts off. list_sleeps() ends each folio at "written" inside
+ * bpf_local_irq_save() and bpf_local_irq_restore(): with bpf_reclaim_finish(), which frees a
+ * clean folio, and with bpf_reclaim_keep(folio, BPF_RECLAIM_ACTIVATE). The kernel leaves the
+ * free and the activation to the scanning task, which does them at its next prepare or when
+ * list() returns. The counters and the memory are those of the same ends with interrupts on.
+ */
+static void test_irqs_off(void)
+{
+	skel->bss->irqs_off = true;
+	written(skel->maps.reclaim_ext_sleeps, "finish, interrupts off");
+	kept(skel->maps.reclaim_ext_sleeps, MODE_WRITE_ACTIVATE, "activate, interrupts off");
+	skel->bss->irqs_off = false;
+	refused_irqs_off();
 }
 
 /*
@@ -1776,6 +1863,10 @@ void serial_test_reclaim_ext(void)
 		test_exec_detach();
 	if (test__start_subtest("declined"))
 		test_declined();
+	if (test__start_subtest("irqs_off"))
+		test_irqs_off();
+	if (test__start_subtest("exec_irqs_off"))
+		test_exec_irqs_off();
 out:
 	reclaim_ext__destroy(skel);
 	skel = NULL;
