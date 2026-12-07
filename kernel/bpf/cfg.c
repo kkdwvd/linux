@@ -678,6 +678,14 @@ static int visit_insn(int t, struct bpf_verifier_env *env)
 			 */
 			if (ret == 0 && fp->might_sleep)
 				sub->might_sleep = true;
+			/*
+			 * The program array of a sleepable program holds sleepable programs,
+			 * see __bpf_prog_map_compatible(). The target of a tail call returns
+			 * to the caller of this function, so it sleeps where this function
+			 * is called.
+			 */
+			if (insn->imm == BPF_FUNC_tail_call && env->prog->sleepable)
+				sub->might_sleep = true;
 			/* nobody knows yet whether the dynptr is that of an skb */
 			if (bpf_helper_changes_pkt_data(insn->imm) ||
 			    insn->imm == BPF_FUNC_dynptr_write)

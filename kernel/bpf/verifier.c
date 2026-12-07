@@ -4971,6 +4971,31 @@ static bool in_rcu_cs(struct bpf_verifier_env *env)
 	       !in_sleepable(env);
 }
 
+/* How deep the state is in RCU and preempt sections */
+static u32 section_depth(const struct bpf_verifier_state *state)
+{
+	return state->active_rcu_locks + state->active_preempt_locks;
+}
+
+/*
+ * The current state opened an RCU or preempt section. Each one counts in the preempt count, or
+ * is a held lock of lockdep, so the program has a bound, see BPF_MAX_SECTION_DEPTH.
+ */
+static int check_section_opened(struct bpf_verifier_env *env, const char *func_name)
+{
+	struct bpf_subprog_info *sub = &env->subprog_info[cur_func(env)->subprogno];
+	u32 depth = section_depth(env->cur_state);
+
+	if (depth > BPF_MAX_SECTION_DEPTH) {
+		verbose(env, "too many nested RCU and preempt sections (kernel function %s): at most %d are open at a time\n",
+			func_name, BPF_MAX_SECTION_DEPTH);
+		return -E2BIG;
+	}
+	/* the callers of a global function add to it, see check_section_depth() */
+	sub->section_depth = max(sub->section_depth, depth);
+	return 0;
+}
+
 /* Once GCC supports btf_type_tag the following mechanism will be replaced with tag check */
 BTF_SET_START(rcu_protected_types)
 #ifdef CONFIG_NET
@@ -5904,6 +5929,71 @@ static int check_callbacks(struct bpf_verifier_env *env, struct bpf_call_graph *
 	return 0;
 }
 
+static u32 ext_section_entry(const struct bpf_prog *prog);
+
+/*
+ * The RCU and preempt sections of the functions that are on the stack add up, and at most
+ * BPF_MAX_SECTION_DEPTH are open at a time. A state counts the sections of a function and of the
+ * static functions that it calls, see check_section_opened(). A global function is verified
+ * from a count of zero, so add what its callers hold where they call it. A function that holds a
+ * section across a call that gets back to it has no bound.
+ *
+ * The target of a tail call opens sections of its own, up to the limit. It returns to the
+ * caller of the function that made the tail call, so that function is called in no section.
+ * An extension starts where the callers of the function that it replaces are.
+ */
+static int check_section_depth(struct bpf_verifier_env *env, struct bpf_call_graph *cg)
+{
+	struct bpf_subprog_info *si = env->subprog_info, *sub;
+	u32 start, end, i, s, j, depth, max_depth;
+	bool again;
+
+	for (s = 0; s < cg->cnt; s++)
+		si[s].section_entry = 0;
+	max_depth = si[0].section_entry = ext_section_entry(env->prog);
+	/* a landing pad of the main program calls it, after the releases */
+	if (env->exception_callback_subprog)
+		si[env->exception_callback_subprog].section_entry = si[0].section_entry;
+
+	/* callers first, and the functions of a cycle until nothing changes */
+	for (end = cg->cnt; end; end = start) {
+		start = cg->cycle[cg->order[end - 1]];
+		do {
+			again = false;
+			for (i = start; i < end; i++) {
+				s = cg->order[i];
+				sub = &si[s];
+				if (sub->has_tail_call && sub->section_entry) {
+					verbose(env, "tail call in %s(), which is called in an RCU or preempt section\n",
+						bpf_subprog_name(env, s));
+					return -EINVAL;
+				}
+				depth = sub->section_entry + sub->section_depth;
+				if (depth > BPF_MAX_SECTION_DEPTH) {
+					verbose(env, "%s() nests RCU and preempt sections %u deep with those of its callers, the limit is %d\n",
+						bpf_subprog_name(env, s), depth, BPF_MAX_SECTION_DEPTH);
+					return -E2BIG;
+				}
+				if (sub->has_tail_call)
+					depth = BPF_MAX_SECTION_DEPTH;
+				max_depth = max(max_depth, depth);
+				bpf_for_each_callee(cg, s, j) {
+					depth = sub->section_entry;
+					if (bpf_subprog_is_global(env, j))
+						depth += si[j].caller_section_depth;
+					if (depth <= si[j].section_entry)
+						continue;
+					si[j].section_entry = depth;
+					again |= cg->cycle[j] == start;
+				}
+			}
+		} while (again);
+	}
+	/* what an extension needs of the function that it replaces, see bpf_check_attach_target() */
+	env->prog->aux->section_depth = max_depth - si[0].section_entry;
+	return 0;
+}
+
 /*
  * Mark the subprogs that get to a tail call as tail call reachable subprogs;
  * this info will be utilized by JIT so that we will be preserving the
@@ -6400,6 +6490,7 @@ static int check_max_stack_depth(struct bpf_verifier_env *env)
 	ret = build_call_graph(env, &cg);
 	ret = ret ?: check_exception_cb(env, &cg);
 	ret = ret ?: check_recursion(env, &cg);
+	ret = ret ?: check_section_depth(env, &cg);
 	ret = ret ?: check_callbacks(env, &cg);
 	ret = ret ?: check_tail_calls(env, &cg);
 	if (ret)
@@ -12540,6 +12631,9 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		if (!env->subprog_info[subprog].changes_pkt_data &&
 		    (state->frame[0]->subprogno || holds_pkt_pointers(env)))
 			sub_aux->called_with_pkt_ptrs = true;
+		/* Its RCU and preempt sections nest in those of the caller, see check_section_depth(). */
+		env->subprog_info[subprog].caller_section_depth =
+			max(env->subprog_info[subprog].caller_section_depth, section_depth(state));
 
 		/*
 		 * A non-void global function returns a 64-bit SCALAR_VALUE in
@@ -16735,6 +16829,12 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	if (in_rbtree_lock_required_cb(env) && (rcu_lock || rcu_unlock)) {
 		verbose(env, "Calling bpf_rcu_read_{lock,unlock} in unnecessary rbtree callback\n");
 		return -EACCES;
+	}
+
+	if (rcu_lock || preempt_disable) {
+		err = check_section_opened(env, func_name);
+		if (err)
+			return err;
 	}
 
 	if (is_kfunc_rcu_protected(&meta) && !in_rcu_cs(env)) {
@@ -24708,6 +24808,7 @@ static void copy_snapshot(struct bpf_verifier_env *env, struct bpf_snapshot *sna
 	COPY_AUX(tail_call_reachable);
 	COPY_AUX(jits_use_priv_stack);
 	COPY_AUX(kprobe_write_ctx);
+	COPY_AUX(section_depth);
 	for (i = 0; i < env->prog->len; i++)
 		COPY(snapshot->insns[i], env->insn_aux_data[i].fixups);
 	bpf_pads_move(env, snapshot->pads, save);
@@ -25805,6 +25906,27 @@ int bpf_check_ext_prologue(struct bpf_verifier_log *log,
 }
 
 /*
+ * How deep in RCU and preempt sections the callers of a function are, see
+ * check_section_depth(). The main program starts in none.
+ */
+static u32 func_section_entry(const struct bpf_prog *prog, int subprog)
+{
+	return prog->aux->func ? prog->aux->func[subprog]->aux->section_entry : 0;
+}
+
+/* An extension is in the sections of the callers of the function that it replaces */
+static u32 ext_section_entry(const struct bpf_prog *prog)
+{
+	const struct bpf_prog *tgt_prog = prog->aux->dst_prog;
+	int subprog;
+
+	if (prog->type != BPF_PROG_TYPE_EXT || !tgt_prog)
+		return 0;
+	subprog = find_tgt_subprog(tgt_prog, prog->aux->attach_btf_id);
+	return subprog > 0 ? func_section_entry(tgt_prog, subprog) : 0;
+}
+
+/*
  * An extension is verified as a program that runs under the RCU read lock. Does
  * the function that it is to replace?
  */
@@ -25981,6 +26103,13 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 				bpf_log(log,
 					"Cannot extend a function that runs without RCU read lock\n");
 				return -EINVAL;
+			}
+			/* at the load check_section_depth() asks, when the program is verified */
+			if (func_section_entry(tgt_prog, subprog) + prog->aux->section_depth >
+			    BPF_MAX_SECTION_DEPTH) {
+				bpf_log(log,
+					"Extension program nests RCU and preempt sections deeper than the callers of original allow\n");
+				return -E2BIG;
 			}
 			tgt_changes_pkt_data = aux->func
 					       ? aux->func[subprog]->aux->changes_pkt_data

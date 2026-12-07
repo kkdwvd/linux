@@ -968,7 +968,22 @@ __success
 __naked void callx_rodata_one_of_two_holds_more(void)
 {
 	asm volatile (
-		"r1 = 800;"
+		"r1 = 16;"
+		"r3 = 0;"
+		"call holds_more;"
+		"exit;"
+		::: __clobber_all);
+}
+
+/* One level more than BPF_MAX_SECTION_DEPTH */
+SEC("socket")
+__arch_x86_64
+__arch_arm64
+__failure __msg("too many nested RCU and preempt sections")
+__naked void callx_rodata_one_of_two_holds_too_much(void)
+{
+	asm volatile (
+		"r1 = 17;"
 		"r3 = 0;"
 		"call holds_more;"
 		"exit;"

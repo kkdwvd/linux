@@ -969,6 +969,52 @@ void submit_bio(struct bio *bio)
 }
 EXPORT_SYMBOL(submit_bio);
 
+/*
+ * Enter the queue that @bio is on to poll it. The caller ensures that @bio is
+ * not freed, as for bio_poll(). Returns the queue with a reference on its
+ * q_usage_counter, or NULL when there is nothing to poll.
+ */
+static struct request_queue *bio_poll_enter(struct bio *bio, blk_qc_t *cookie)
+{
+	struct block_device *bdev;
+	struct request_queue *q;
+
+	*cookie = READ_ONCE(bio->bi_cookie);
+	bdev = READ_ONCE(bio->bi_bdev);
+	if (!bdev)
+		return NULL;
+
+	q = bdev_get_queue(bdev);
+	if (*cookie == BLK_QC_T_NONE)
+		return NULL;
+
+	blk_flush_plug(current->plug, false);
+
+	/*
+	 * We need to be able to enter a frozen queue, similar to how
+	 * timeouts also need to do that. If that is blocked, then we can
+	 * have pending IO when a queue freeze is started, and then the
+	 * wait for the freeze to finish will wait for polled requests to
+	 * timeout as the poller is preventer from entering the queue and
+	 * completing them. As long as we prevent new IO from being queued,
+	 * that should be all that matters.
+	 */
+	if (!percpu_ref_tryget(&q->q_usage_counter))
+		return NULL;
+	return q;
+}
+
+/* Poll a bio based driver. Its ->poll_bio() looks at @bio. */
+static int bio_poll_bio(struct request_queue *q, struct bio *bio,
+			struct io_comp_batch *iob, unsigned int flags)
+{
+	struct gendisk *disk = q->disk;
+
+	if ((q->limits.features & BLK_FEAT_POLL) && disk && disk->fops->poll_bio)
+		return disk->fops->poll_bio(bio, iob, flags);
+	return 0;
+}
+
 /**
  * bio_poll - poll for BIO completions
  * @bio: bio to poll for
@@ -983,41 +1029,17 @@ EXPORT_SYMBOL(submit_bio);
  */
 int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 {
-	blk_qc_t cookie = READ_ONCE(bio->bi_cookie);
-	struct block_device *bdev;
 	struct request_queue *q;
-	int ret = 0;
+	blk_qc_t cookie;
+	int ret;
 
-	bdev = READ_ONCE(bio->bi_bdev);
-	if (!bdev)
+	q = bio_poll_enter(bio, &cookie);
+	if (!q)
 		return 0;
-
-	q = bdev_get_queue(bdev);
-	if (cookie == BLK_QC_T_NONE)
-		return 0;
-
-	blk_flush_plug(current->plug, false);
-
-	/*
-	 * We need to be able to enter a frozen queue, similar to how
-	 * timeouts also need to do that. If that is blocked, then we can
-	 * have pending IO when a queue freeze is started, and then the
-	 * wait for the freeze to finish will wait for polled requests to
-	 * timeout as the poller is preventer from entering the queue and
-	 * completing them. As long as we prevent new IO from being queued,
-	 * that should be all that matters.
-	 */
-	if (!percpu_ref_tryget(&q->q_usage_counter))
-		return 0;
-	if (queue_is_mq(q)) {
+	if (queue_is_mq(q))
 		ret = blk_mq_poll(q, cookie, iob, flags);
-	} else {
-		struct gendisk *disk = q->disk;
-
-		if ((q->limits.features & BLK_FEAT_POLL) && disk &&
-		    disk->fops->poll_bio)
-			ret = disk->fops->poll_bio(bio, iob, flags);
-	}
+	else
+		ret = bio_poll_bio(q, bio, iob, flags);
 	blk_queue_exit(q);
 	return ret;
 }
@@ -1030,6 +1052,8 @@ EXPORT_SYMBOL_GPL(bio_poll);
 int iocb_bio_iopoll(struct kiocb *kiocb, struct io_comp_batch *iob,
 		    unsigned int flags)
 {
+	struct request_queue *q = NULL;
+	blk_qc_t cookie = BLK_QC_T_NONE;
 	struct bio *bio;
 	int ret = 0;
 
@@ -1050,15 +1074,27 @@ int iocb_bio_iopoll(struct kiocb *kiocb, struct io_comp_batch *iob,
 	 * For cases 2) and 3) above the RCU grace period ensures that bi_bdev
 	 * is still allocated. Because partitions hold a reference to the whole
 	 * device bdev and thus disk, the disk is also still valid.  Grabbing
-	 * a reference to the queue in bio_poll() ensures the hctxs and requests
-	 * are still valid as well.
+	 * a reference to the queue in bio_poll_enter() ensures the hctxs and
+	 * requests are still valid as well.
+	 *
+	 * That reference is all that a blk-mq driver's ->poll() needs: it gets
+	 * the hctx and not the bio. It may sleep, as nvme-tcp does for the
+	 * lock of its socket, so it is called after the RCU critical section.
+	 * A bio based driver's ->poll_bio() looks at the bio and stays inside.
 	 */
 	rcu_read_lock();
 	bio = READ_ONCE(kiocb->private);
 	if (bio)
-		ret = bio_poll(bio, iob, flags);
+		q = bio_poll_enter(bio, &cookie);
+	if (q && !queue_is_mq(q))
+		ret = bio_poll_bio(q, bio, iob, flags);
 	rcu_read_unlock();
 
+	if (!q)
+		return 0;
+	if (queue_is_mq(q))
+		ret = blk_mq_poll(q, cookie, iob, flags);
+	blk_queue_exit(q);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(iocb_bio_iopoll);

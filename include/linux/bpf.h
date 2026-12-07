@@ -1956,6 +1956,12 @@ struct bpf_prog_aux {
 	bool can_unwind;
 	/* frames of recursive subprogs can be on the stack when it is called */
 	bool in_recursion;
+	/*
+	 * RCU and preempt sections: how deep they nest in the program, and for a function of
+	 * it how deep its callers are in them, see check_section_depth()
+	 */
+	u8 section_depth;
+	u8 section_entry;
 	bool kprobe_write_ctx;
 	/* has insns that work with the arena base, see bpf_prog_has_arena_insns() */
 	bool uses_arena_insns;

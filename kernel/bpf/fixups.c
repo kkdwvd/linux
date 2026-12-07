@@ -2317,6 +2317,7 @@ static int jit_subprogs(struct bpf_verifier_env *env)
 		func[i]->aux->can_unwind = env->subprog_info[i].can_unwind ||
 					   env->subprog_info[i].can_cancel;
 		func[i]->aux->in_recursion = env->subprog_info[i].in_recursion;
+		func[i]->aux->section_entry = env->subprog_info[i].section_entry;
 		func[i]->aux->token = prog->aux->token;
 		func[i] = bpf_int_jit_compile(env, func[i]);
 		if (!func[i]->jited) {
