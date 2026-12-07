@@ -14,6 +14,7 @@ extern struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list) __ksym;
 extern bool bpf_reclaim_prepare(struct folio *folio) __ksym;
 extern void bpf_reclaim_prepare_enqueue(void *frame) __ksym;
 extern __u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list) __ksym;
+extern void bpf_reclaim_join_enqueue(void *frame) __ksym;
 extern void bpf_reclaim_finish(struct folio *folio) __ksym;
 extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
 extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
@@ -373,9 +374,10 @@ struct bpf_reclaim_ops reclaim_ext_batch = {
  * and then gives it to the executors of exec_key. An executor is a thread that runs
  * exec_run(), which names list_exec() with __coro_prog(): it takes continuations out in a
  * round and calls them. exec_write() is the continuation, in the executor: it writes the
- * folio and ends it there, which frees it. A folio that the queue "exec" declines is written
- * in line. The kernel runs exec_destroy() for a folio that it takes back, from "prepare" or
- * from "exec".
+ * folio and ends it there, which frees it. With exec_join it suspends the folio into the
+ * queue "finish" instead, and the scan ends it at its join. The folio is not locked while
+ * it waits there. A folio that the queue "exec" declines is written in line. The kernel
+ * runs exec_destroy() for a folio that it takes back, from "prepare" or from "exec".
  */
 #define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
 
@@ -387,14 +389,25 @@ enum {
 	EXEC_NO_ROUND,	/* ask for it outside a round */
 };
 __u32 exec_mode, exec_budget = 64;
+/* Set by the test: the executor leaves the end of a folio that it wrote to the scan. */
+bool exec_join;
 /* Set by the test: the scanning task waits this long once, after it gave a folio away. */
 __u64 exec_stall_ns;
 __u64 exec_enqueued, exec_declined, exec_ran, exec_dropped, exec_no_round, exec_destroyed;
+/* The folios that an executor wrote and ended itself, and those that the scan ended. */
+__u64 exec_finished, exec_joined;
 __u64 exec_outcome[4];
 
 static __noinline __used void exec_destroy(void *frame)
 {
 	__sync_fetch_and_add(&exec_destroyed, 1);
+	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
+}
+
+/* In the scanning task, at its join, at "written". */
+static __noinline __used void exec_join_end(void *frame)
+{
+	__sync_fetch_and_add(&exec_joined, 1);
 	bpf_reclaim_finish((struct folio *)((__u64 *)frame)[2]);
 }
 
@@ -408,6 +421,12 @@ static __noinline __used void exec_write(void *frame)
 	out = bpf_reclaim_write(folio);
 	if (out < 4)
 		__sync_fetch_and_add(&exec_outcome[out], 1);
+	if (exec_join) {
+		f[0] = (__u64)exec_join_end;
+		bpf_reclaim_join_enqueue(frame);
+		return;
+	}
+	__sync_fetch_and_add(&exec_finished, 1);
 	bpf_reclaim_finish(folio);
 }
 

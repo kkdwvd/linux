@@ -19,6 +19,7 @@ extern struct folio *bpf_reclaim_next(struct bpf_reclaim_list *list) __ksym;
 extern bool bpf_reclaim_prepare(struct folio *folio) __ksym;
 extern void bpf_reclaim_prepare_enqueue(void *frame) __ksym;
 extern __u32 bpf_reclaim_prepare_all(struct bpf_reclaim_list *list) __ksym;
+extern void bpf_reclaim_join_enqueue(void *frame) __ksym;
 extern void bpf_reclaim_finish(struct folio *folio) __ksym;
 extern void bpf_reclaim_keep(struct folio *folio, __u32 how) __ksym;
 extern __u32 bpf_reclaim_write(struct folio *folio) __ksym;
@@ -743,6 +744,52 @@ void BPF_PROG(dequeue_in_list, struct bpf_reclaim_list *list)
 		bpf_reclaim_drop(cont);
 }
 CASE(case_dequeue_in_list, dequeue_in_list);
+
+/*
+ * The queue "finish". The executor writes the folio, and the scan ends it at its join, in the
+ * scanning task.
+ */
+static __noinline __used void resume_write_join(void *frame)
+{
+	__u64 *f = frame;
+
+	sum += bpf_reclaim_write((struct folio *)f[2]);
+	f[0] = (__u64)resume_finish;
+	bpf_reclaim_join_enqueue(frame);
+}
+
+SEC("struct_ops.s/list")
+void BPF_PROG(ok_join, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_write_join);
+	if (bpf_reclaim_prepare(folio) && f && bpf_reclaim_enqueue(f, 0))
+		return;
+	bpf_reclaim_finish(folio);
+}
+CASE(case_ok_join, ok_join);
+
+/* bpf_reclaim_join_enqueue() is an edge from "written", and the folio is at "prepared". */
+SEC("struct_ops.s/list")
+void BPF_PROG(join_prepared, struct bpf_reclaim_list *list)
+{
+	struct folio *folio = bpf_reclaim_next(list);
+	__u64 *f;
+
+	if (!folio)
+		return;
+	f = FRAME(folio, 24, resume_finish);
+	if (bpf_reclaim_prepare(folio) && f) {
+		bpf_reclaim_join_enqueue(f);
+		return;
+	}
+	bpf_reclaim_finish(folio);
+}
+CASE(case_join_prepared, join_prepared);
 
 /* Only list() walks a list: a program that is no member has none. */
 SEC("?syscall")

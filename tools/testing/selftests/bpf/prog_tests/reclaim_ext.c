@@ -449,6 +449,7 @@ static void counts_reset(int mode)
 	skel->bss->batch_resumed = skel->bss->batch_no_frame = 0;
 	skel->bss->exec_enqueued = skel->bss->exec_declined = skel->bss->exec_destroyed = 0;
 	skel->bss->exec_ran = skel->bss->exec_dropped = skel->bss->exec_no_round = 0;
+	skel->bss->exec_finished = skel->bss->exec_joined = 0;
 	memset(skel->bss->exec_outcome, 0, sizeof(skel->bss->exec_outcome));
 }
 
@@ -1134,7 +1135,8 @@ static void executors_stop(void)
  * Reclaim a child through list_exec() with @nr executors that do @mode, and with the key
  * @key. Each folio that was prepared has gone to the swap, whoever wrote it: an executor, or
  * the scan for a folio that it took back at its join, that came back from the queue after
- * 10 s, that an executor dropped, or that the queue declined.
+ * 10 s, that an executor dropped, or that the queue declined. With exec_join the scan ends
+ * at its join each folio that an executor wrote.
  */
 static void exec_one(int nr, int mode, __u32 key, const char *name)
 {
@@ -1173,6 +1175,10 @@ static void exec_one(int nr, int mode, __u32 key, const char *name)
 	ASSERT_EQ(skel->bss->exec_destroyed,
 		  st->unprepared + st->taken_back + st->expired + st->dropped, name);
 	ASSERT_EQ(st->destroyed, skel->bss->exec_destroyed, name);
+	/* The executor ends a folio that it wrote, or leaves it to the join of the scan. */
+	ASSERT_EQ(st->joined, skel->bss->exec_joined, name);
+	ASSERT_EQ(skel->bss->exec_joined, skel->bss->exec_join ? skel->bss->exec_ran : 0, name);
+	ASSERT_EQ(skel->bss->exec_finished + skel->bss->exec_joined, skel->bss->exec_ran, name);
 	/*
 	 * Whoever wrote the folio ends it at "written", and frees it there.
 	 */
@@ -1201,10 +1207,10 @@ static void exec_one(int nr, int mode, __u32 key, const char *name)
 	if (env.verbosity > VERBOSE_NONE)
 		fprintf(stderr, "%s: %llu entries, %llu enqueued %llu declined, %llu dequeued "
 			"(%llu ran %llu dropped), %llu taken back, %llu expired, %llu destroyed, "
-			"%llu rounds, %lld swapped\n", name, skel->bss->entries,
+			"%llu joined, %llu rounds, %lld swapped\n", name, skel->bss->entries,
 			enqueued, skel->bss->exec_declined, st->dequeued, skel->bss->exec_ran,
 			skel->bss->exec_dropped, st->taken_back, st->expired,
-			skel->bss->exec_destroyed, exec_rounds,
+			skel->bss->exec_destroyed, skel->bss->exec_joined, exec_rounds,
 			swapped(&d));
 out:
 	executors_stop();
@@ -1219,6 +1225,48 @@ static void test_exec(void)
 	}
 	exec_one(1, EXEC_RUN, 0, "one executor");
 	exec_one(2, EXEC_RUN, 63, "two executors");
+}
+
+/*
+ * finish in an executor: the executor writes the folio and ends it at "written", which frees
+ * it there. The scan neither writes nor joins it.
+ */
+static void test_exec_finish(void)
+{
+	typeof(*ext_stats()) *st;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_one(1, EXEC_RUN, 4, "finish in an executor");
+	st = ext_stats();
+	ASSERT_GT(skel->bss->exec_ran, 0, "ran");
+	ASSERT_EQ(skel->bss->exec_finished, skel->bss->exec_ran, "finished in the executor");
+	ASSERT_EQ(st->joined, 0, "none joined");
+	ASSERT_GT(st->freed, 0, "freed");
+}
+
+/*
+ * The executor writes the folio and suspends it into "finish". The scan resumes each one at
+ * its join, at "written", where the continuation ends it.
+ */
+static void test_exec_join(void)
+{
+	typeof(*ext_stats()) *st;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	skel->bss->exec_join = true;
+	exec_one(1, EXEC_RUN, 6, "the scan ends at its join");
+	skel->bss->exec_join = false;
+	st = ext_stats();
+	ASSERT_GT(skel->bss->exec_ran, 0, "ran");
+	ASSERT_EQ(skel->bss->exec_joined, skel->bss->exec_ran, "joined");
+	ASSERT_EQ(st->joined, skel->bss->exec_joined, "counted");
+	ASSERT_EQ(skel->bss->exec_finished, 0, "none ended in the executor");
 }
 
 /* No executor serves the key: the scan gets every folio back and writes it. */
@@ -1590,6 +1638,9 @@ static const struct {
 	{ "case_exec_destroy_writes",
 	  "program must be sleepable to call sleepable kfunc bpf_reclaim_write" },
 	{ "case_dequeue_in_list", "calling kernel function bpf_reclaim_dequeue is not allowed" },
+	{ "case_ok_join" },
+	{ "case_join_prepared",
+	  "kfunc bpf_reclaim_join_enqueue cannot suspend the invocation at node prepared of path reclaim_folio" },
 	{ "next_in_syscall", "calling kernel function bpf_reclaim_next is not allowed" },
 	{ "prepare_all_in_exec", "calling kernel function bpf_reclaim_prepare_all is not allowed" },
 	{ "ok_executor" },
@@ -1703,6 +1754,10 @@ void serial_test_reclaim_ext(void)
 		test_unwound();
 	if (test__start_subtest("exec"))
 		test_exec();
+	if (test__start_subtest("exec_finish"))
+		test_exec_finish();
+	if (test__start_subtest("exec_join"))
+		test_exec_join();
 	if (test__start_subtest("exec_none"))
 		test_exec_none();
 	if (test__start_subtest("exec_drop"))
