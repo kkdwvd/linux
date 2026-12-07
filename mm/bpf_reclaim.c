@@ -232,6 +232,27 @@ static void reclaim_ext_count(enum bpf_reclaim_stat item, u64 n)
 		call->list.scan->stat[item] += n;
 }
 
+/**
+ * reclaim_ext_scan_isolated - the scan of a request has taken a list off an LRU
+ * @scan: the request
+ * @contended: another CPU waits for the lock of the LRU, which the scan still holds
+ *
+ * This is the sign of what a long list costs the others: a reclaimer of the same memcg, and
+ * every task that puts a folio on the LRU or takes one off, waits while a scan takes its
+ * list. An extension reads the two counts of a request after its scan, and makes its lists
+ * shorter where the share of contended lists grows. The caller holds the lock of the LRU,
+ * with interrupts off.
+ */
+void reclaim_ext_scan_isolated(struct bpf_reclaim_scan *scan, bool contended)
+{
+	scan->stat[BPF_RECLAIM_STAT_LISTS]++;
+	this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_LISTS]);
+	if (contended) {
+		scan->stat[BPF_RECLAIM_STAT_LISTS_CONTENDED]++;
+		this_cpu_inc(reclaim_ext_stats.v[BPF_RECLAIM_STAT_LISTS_CONTENDED]);
+	}
+}
+
 /* Count for the request of @call what another task did for a folio of the call. */
 static void reclaim_ext_count_for(struct reclaim_ext_call *call, enum bpf_reclaim_stat item)
 {

@@ -199,6 +199,13 @@ enum bpf_reclaim_stat {
 	 * TAKEN_BACK, EXPIRED and DROPPED count.
 	 */
 	BPF_RECLAIM_STAT_DESTROYED,
+	/*
+	 * The lists that the scans of requests took off an LRU, and those of them at whose
+	 * end another CPU waited for the lock of the LRU. A scan holds that lock while it takes
+	 * a list, for longer the longer the list is, see @list of struct bpf_reclaim_scan.
+	 */
+	BPF_RECLAIM_STAT_LISTS,
+	BPF_RECLAIM_STAT_LISTS_CONTENDED,
 	BPF_RECLAIM_STAT_NR,
 };
 
@@ -439,5 +446,6 @@ void reclaim_ext_join(struct reclaim_ext_call *call);
 void reclaim_ext_call_end(struct reclaim_ext_call *call, struct bpf_reclaim_scan *scan,
 			  unsigned long nr_scanned);
 void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan);
+void reclaim_ext_scan_isolated(struct bpf_reclaim_scan *scan, bool contended);
 
 #endif /* _LINUX_BPF_RECLAIM_H */
