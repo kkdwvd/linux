@@ -899,6 +899,171 @@ int scan(struct scan_args *ctx)
 }
 
 /*
+ * Requests in the queue "scan". The kernel enters scan_req() with a request that it made
+ * for a memcg over memory.high, in the task that charged. scan_req() gives the request to
+ * the workers of scan_key, runs its scan in line, or ends it, which hands it back. A worker
+ * is a thread that runs scan_work(), which names scan_req() and scan_post() with
+ * __coro_prog(): it takes a continuation out and calls it, or gives it back. scan_resume()
+ * is the continuation, in the worker: it runs the scan and ends the request. scan_post()
+ * gives a request of its own to the workers.
+ */
+extern void *bpf_coro_frame_alloc_scan(__u64 size, struct bpf_reclaim_scan *scan) __ksym;
+extern bool bpf_reclaim_scan_enqueue(void *frame, struct bpf_reclaim_scan *scan,
+				     __u32 key) __ksym;
+extern struct bpf_reclaim_scan_cont *bpf_reclaim_scan_dequeue(__u32 key) __ksym;
+extern void bpf_reclaim_scan_drop(struct bpf_reclaim_scan_cont *cont) __ksym;
+
+/* What scan_req() does with a request of the kernel. */
+enum {
+	SCAN_QUEUE,	/* gives it to the workers of scan_key */
+	SCAN_INLINE,	/* runs its scan in the task that charged */
+	SCAN_BACK,	/* ends it: the kernel has the task reclaim */
+};
+/* What scan_work() does with a continuation. */
+enum {
+	WORK_RUN,	/* calls it */
+	WORK_DROP,	/* gives it back */
+};
+__u32 scan_key, scan_mode, work_mode;
+/* By scan_req(): the requests that came, went to the queue, were declined, ran in line. */
+__u64 scan_entered, scan_queued, scan_declined, scan_inline;
+/* By the worker: the continuations that it called and dropped, and what their scans did. */
+__u64 scan_ran, scan_dropped, scan_asked, scan_freed;
+/* The requests that became part of one that waits, and those that the kernel took back. */
+__u64 scan_folded, scan_destroyed;
+/* By scan_destroy(): the pages that its requests asked for, and its runs in a kernel thread. */
+__u64 scan_destroyed_asked, scan_destroyed_kthread;
+
+static __noinline __used void scan_resume(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	__sync_fetch_and_add(&scan_asked, scan->nr_to_reclaim);
+	if (bpf_reclaim_scan_run(scan)) {
+		__sync_fetch_and_add(&scan_ran, 1);
+		__sync_fetch_and_add(&scan_freed, scan->nr_reclaimed);
+	}
+	bpf_reclaim_scan_done(scan);
+}
+
+/* A kernel thread, see <linux/sched.h>. */
+#define PF_KTHREAD	0x00200000
+
+/*
+ * The kernel took the request back: a worker dropped the handle, or the keeper took the
+ * request while it waited. The kernel runs this, and the end hands the request back.
+ */
+static __noinline __used void scan_destroy(void *frame)
+{
+	struct bpf_reclaim_scan *scan = (struct bpf_reclaim_scan *)((__u64 *)frame)[2];
+
+	__sync_fetch_and_add(&scan_destroyed, 1);
+	__sync_fetch_and_add(&scan_destroyed_asked, scan->nr_to_reclaim);
+	if (bpf_get_current_task_btf()->flags & PF_KTHREAD)
+		__sync_fetch_and_add(&scan_destroyed_kthread, 1);
+	bpf_reclaim_scan_done(scan);
+}
+
+SEC("struct_ops.s/scan")
+void BPF_PROG(scan_req, struct bpf_reclaim_scan *scan)
+{
+	__u64 *f;
+
+	__sync_fetch_and_add(&scan_entered, 1);
+	switch (scan_mode) {
+	case SCAN_QUEUE:
+		f = bpf_coro_frame_alloc_scan(24, scan);
+		if (!f)
+			break;
+		f[0] = (__u64)scan_resume;
+		f[1] = (__u64)scan_destroy;
+		f[2] = (__u64)scan;
+		if (bpf_reclaim_scan_enqueue(f, scan, scan_key)) {
+			__sync_fetch_and_add(&scan_queued, 1);
+			return;
+		}
+		/* A request that became part of one that waits asks for nothing any more. */
+		if (!scan->nr_to_reclaim)
+			__sync_fetch_and_add(&scan_folded, 1);
+		else
+			__sync_fetch_and_add(&scan_declined, 1);
+		break;
+	case SCAN_INLINE:
+		if (bpf_reclaim_scan_run(scan))
+			__sync_fetch_and_add(&scan_inline, 1);
+		break;
+	}
+	bpf_reclaim_scan_done(scan);
+}
+
+/* list() counts the folios of the cgroup and leaves them to the kernel. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_scan = {
+	.list = (void *)list_ext,
+	.scan = (void *)scan_req,
+};
+
+/*
+ * A request of the program for the cgroup, which goes to the workers of scan_key. Returns 0
+ * if it waits there or became part of one that does.
+ */
+SEC("syscall")
+int scan_post(struct scan_args *ctx)
+{
+	struct bpf_reclaim_scan *scan;
+	struct mem_cgroup *memcg;
+	struct cgroup *cgrp;
+	__u64 *f;
+
+	cgrp = bpf_cgroup_from_id(cgid);
+	if (!cgrp)
+		return 1;
+	memcg = bpf_get_mem_cgroup(&cgrp->self);
+	bpf_cgroup_release(cgrp);
+	if (!memcg)
+		return 2;
+	scan = bpf_reclaim_request(memcg, ctx->nr_pages, ctx->swappiness, ctx->list);
+	bpf_put_mem_cgroup(memcg);
+	if (!scan)
+		return 3;
+	f = bpf_coro_frame_alloc_scan(24, scan);
+	if (f) {
+		f[0] = (__u64)scan_resume;
+		f[1] = (__u64)scan_destroy;
+		f[2] = (__u64)scan;
+		if (bpf_reclaim_scan_enqueue(f, scan, scan_key))
+			return 0;
+		/* The request that waits has the pages of this one. */
+		if (!scan->nr_to_reclaim) {
+			__sync_fetch_and_add(&scan_folded, 1);
+			bpf_reclaim_scan_done(scan);
+			return 0;
+		}
+	}
+	bpf_reclaim_scan_done(scan);
+	return 4;
+}
+
+/* One request of scan_key, in the worker. Returns the number that it took out. */
+SEC("syscall")
+__coro_prog(scan_req)
+__coro_prog(scan_post)
+int scan_work(void *ctx)
+{
+	struct bpf_reclaim_scan_cont *cont = bpf_reclaim_scan_dequeue(scan_key);
+
+	if (!cont)
+		return 0;
+	if (work_mode == WORK_DROP) {
+		__sync_fetch_and_add(&scan_dropped, 1);
+		bpf_reclaim_scan_drop(cont);
+		return 1;
+	}
+	coro_resume(cont);
+	return 1;
+}
+
+/*
  * A frame that no folio hosts: it is memory of the program. The queue "prepare" has no place
  * for it and drops the folio. When list() has returned, the kernel runs plain_destroy(),
  * which frees the frame, and the kernel's path takes the folio.
