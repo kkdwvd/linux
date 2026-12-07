@@ -74,6 +74,12 @@ ifeq ($(CONFIG_BPF_JIT),y)
 obj-$(CONFIG_BPF_SYSCALL) += bpf_tcp_ca.o
 obj-$(CONFIG_BPF_SYSCALL) += tcp_xdp.o
 obj-$(CONFIG_CGROUP_BPF) += bpf_tcp_ops.o
+obj-$(CONFIG_BPF_SYSCALL) += tcp_bpf_tx_ext.o
+endif
+# The build checks the computation graph of the push of a socket on the host.
+ifdef CONFIG_BPF_SYSCALL
+computation-graphs := tcp_bpf_tx_graph.h
+include $(srctree)/scripts/Makefile.computation_graph
 endif
 
 ifdef CONFIG_GCOV_PROFILE_NETFILTER
