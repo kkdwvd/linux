@@ -2325,6 +2325,8 @@ static bool exec_stop;
 static __u64 exec_rounds, exec_failed;
 /* For a measurement: the executors are on the last CPUs, and ask again without a rest. */
 static bool exec_busy;
+/* The join of the scan waits for the executors, BPF_RECLAIM_OPS_F_WAIT. */
+static bool exec_wait;
 
 static void *executor(void *arg)
 {
@@ -2385,7 +2387,8 @@ static void exec_one(int nr, int mode, __u32 key, const char *name)
 	skel->bss->exec_key = key;
 	if (!executors_start(nr, mode))
 		goto out;
-	err = reclaim_child_of(skel->maps.reclaim_ext_exec, MODE_NATIVE, &d, CHILD_SIZE, true);
+	err = reclaim_child_of(exec_wait ? skel->maps.reclaim_ext_exec_wait : skel->maps.reclaim_ext_exec,
+			       MODE_NATIVE, &d, CHILD_SIZE, true);
 	ASSERT_TRUE(!err || err == -EAGAIN, name);
 	executors_stop();
 	st = ext_stats();
@@ -2541,6 +2544,54 @@ static void test_exec_lease(void)
 	ASSERT_GT(st->expired, 0, "expired");
 	ASSERT_GT(st->enqueue_declined, 0, "declined after");
 	ASSERT_EQ(skel->bss->exec_stall_ns, 0, "stalled");
+}
+
+/*
+ * The join waits for the executors, BPF_RECLAIM_OPS_F_WAIT: the scan takes back no folio
+ * while an executor runs, and the executor writes every folio that went into the queue.
+ */
+static void test_exec_wait(void)
+{
+	typeof(*ext_stats()) *st;
+
+	if (nr_cpus < 3) {
+		test__skip();
+		return;
+	}
+	exec_wait = true;
+	exec_one(1, EXEC_RUN, 8, "the join waits");
+	exec_wait = false;
+	st = ext_stats();
+	ASSERT_GT(st->enqueued, 0, "enqueued");
+	ASSERT_EQ(st->taken_back, 0, "none taken back");
+	ASSERT_EQ(st->expired, 0, "none expired");
+	ASSERT_EQ(skel->bss->exec_ran, st->enqueued, "the executor wrote each");
+}
+
+/*
+ * The join waits, and no executor serves the key: the folios come back after the lease of
+ * the queue, 10 s, and the scan writes them then. It takes none back, and the key declines
+ * the next ones.
+ */
+static void test_exec_wait_lease(void)
+{
+	typeof(*ext_stats()) *st;
+	__u64 start;
+
+	if (nr_cpus < 2) {
+		test__skip();
+		return;
+	}
+	exec_wait = true;
+	start = now_ns();
+	exec_one(0, EXEC_RUN, 9, "the join waits for no executor");
+	start = now_ns() - start;
+	exec_wait = false;
+	st = ext_stats();
+	ASSERT_GT(st->expired, 0, "expired");
+	ASSERT_EQ(st->taken_back, 0, "none taken back");
+	ASSERT_GT(st->enqueue_declined, 0, "declined after");
+	ASSERT_GE(start, 10000ULL * 1000 * 1000, "waited for the lease");
 }
 
 /* An executor gives every continuation back: the scan writes the folios. */
@@ -4565,6 +4616,7 @@ static void test_refused(void)
 		refused(cases[i].name, cases[i].msg);
 	refused_values("case_batch");
 	refused_values("case_cuts");
+	refused_values("case_flags");
 }
 
 /*
@@ -5194,6 +5246,10 @@ void serial_test_reclaim_ext(void)
 		test_exec_drop();
 	if (test__start_subtest("exec_lease"))
 		test_exec_lease();
+	if (test__start_subtest("exec_wait"))
+		test_exec_wait();
+	if (test__start_subtest("exec_wait_lease"))
+		test_exec_wait_lease();
 	if (test__start_subtest("round"))
 		test_round();
 	if (test__start_subtest("request"))

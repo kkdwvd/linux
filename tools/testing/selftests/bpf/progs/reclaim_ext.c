@@ -658,6 +658,13 @@ struct bpf_reclaim_ops reclaim_ext_exec = {
 	.list = (void *)list_exec,
 };
 
+/* The same with a join that takes no folio back: it waits for the executors. */
+SEC(".struct_ops.link")
+struct bpf_reclaim_ops reclaim_ext_exec_wait = {
+	.list = (void *)list_exec,
+	.flags = BPF_RECLAIM_OPS_F_WAIT,
+};
+
 /*
  * The same policy as list_policy() with the write in an executor, for the measurements:
  * after the prepare of its batch, a folio goes to the executors of exec_key, and

@@ -815,6 +815,8 @@ void BPF_PROG(native, struct bpf_reclaim_list *list)
 CASE(case_batch, native, .batch = 1025);
 /* More records of cuts than BPF_RECLAIM_CUTS_MAX. */
 CASE(case_cuts, native, .cuts = 1025);
+/* A flag that does not exist. */
+CASE(case_flags, native, .flags = 2);
 
 /*
  * The path "reclaim_scan": programs that are no member of a struct_ops. A program makes a
