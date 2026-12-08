@@ -25,6 +25,7 @@ that goes into great technical depth about the BPF Architecture.
    reclaim_graph
    receive_graphs
    tcp_push_graph
+   sock_copy_graphs
    cpumasks
    fs_kfuncs
    programs

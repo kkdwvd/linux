@@ -95,6 +95,9 @@ static const struct snmp_mib mptcp_snmp_list[] = {
 	SNMP_MIB_ITEM("BacklogDrop", MPTCP_MIB_BACKLOGDROP),
 	SNMP_MIB_ITEM("RcvPruned", MPTCP_MIB_RCVPRUNED),
 	SNMP_MIB_ITEM("OFOPruned", MPTCP_MIB_OFOPRUNED),
+	SNMP_MIB_ITEM("CopyRuns", MPTCP_MIB_COPYRUNS),
+	SNMP_MIB_ITEM("CopyWaitNs", MPTCP_MIB_COPYWAITNS),
+	SNMP_MIB_ITEM("CopyTaken", MPTCP_MIB_COPYTAKEN),
 };
 
 /* mptcp_mib_alloc - allocate percpu mib counters
