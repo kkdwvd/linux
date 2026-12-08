@@ -389,6 +389,17 @@ extern struct bpf_sock_copy_cont *bpf_sock_copy_dequeue(__u32 queue) __weak __ks
 extern void bpf_sock_copy_drop(struct bpf_sock_copy_cont *cont) __weak __ksym;
 extern void bpf_sock_copy_piece_run(struct sock_copy_piece *piece) __weak __ksym;
 
+/* The take of an MPTCP subflow, see net/mptcp/take_graph.h */
+struct mptcp_subflow_context;
+struct bpf_mptcp_take_cont;
+extern int bpf_mptcp_push_by_executor(struct bpf_sock_ops_kern *skops, __u32 flags) __weak __ksym;
+extern void *bpf_coro_frame_alloc_mptcp_subflow(__u64 size,
+						struct mptcp_subflow_context *subflow) __weak __ksym;
+extern void bpf_mptcp_take_enqueue(void *frame, __u32 queue) __weak __ksym;
+extern struct bpf_mptcp_take_cont *bpf_mptcp_take_dequeue(__u32 queue) __weak __ksym;
+extern void bpf_mptcp_take_drop(struct bpf_mptcp_take_cont *cont) __weak __ksym;
+extern void bpf_mptcp_take_push(struct mptcp_subflow_context *subflow) __weak __ksym;
+
 struct bpf_iter_kmem_cache;
 extern int bpf_iter_kmem_cache_new(struct bpf_iter_kmem_cache *it) __weak __ksym;
 extern struct kmem_cache *bpf_iter_kmem_cache_next(struct bpf_iter_kmem_cache *it) __weak __ksym;
