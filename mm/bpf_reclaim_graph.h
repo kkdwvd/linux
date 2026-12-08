@@ -371,8 +371,9 @@ static const struct bpf_compute_resource reclaim_folio_res[] = {
 	 * The folio lock. A fault on the folio sleeps on it, until the write of the folio
 	 * gives way to it. The keep time is the lease of the queue "exec". It bounds the wait
 	 * in the queue, and not how long the lock is held: the scan takes a folio that waits
-	 * back at its join, and nothing takes a folio from an executor that has it. The 10 s
-	 * are a start value and are not measured.
+	 * back at its join, and nothing takes a folio from an executor that has it. A scan
+	 * whose extension has BPF_RECLAIM_OPS_F_WAIT waits at its join instead, for as long as
+	 * this. The 10 s are a start value and are not measured.
 	 */
 	[F_LOCK] = BPF_COMPUTE_RESOURCE("lock", 10 * RECLAIM_S),
 };

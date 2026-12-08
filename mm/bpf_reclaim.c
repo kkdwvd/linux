@@ -168,6 +168,12 @@ DEFINE_STATIC_KEY_FALSE(reclaim_ext_key);
 DEFINE_BPF_COMPUTE_KEY(reclaim_scan);
 /* Read by every shrink_folio_list() call while an extension is attached. */
 unsigned int reclaim_ext_batch __read_mostly;
+/*
+ * The extension that is attached has BPF_RECLAIM_OPS_F_WAIT. Read at the joins of the open
+ * calls, so it changes only while no call is open: before the attach lets one open, and after
+ * the detach has waited for every one to close.
+ */
+static bool reclaim_ext_join_waits __read_mostly;
 
 static const struct bpf_reclaim_ops __rcu *reclaim_ext_ops;
 static DEFINE_MUTEX(reclaim_ext_mutex);
@@ -1305,6 +1311,12 @@ void reclaim_ext_list(struct reclaim_ext_call *call)
  * less time than a task takes to sleep and wake. A start value that is not measured.
  */
 #define RECLAIM_EXT_JOIN_SPIN_NS	(50 * NSEC_PER_USEC)
+/*
+ * How long the join of a folio's pieces waits for executors, with BPF_RECLAIM_OPS_F_WAIT,
+ * before it takes back what waits: the keep time of the lock that the pieces borrow, see
+ * mm/bpf_reclaim_graph.h.
+ */
+#define RECLAIM_EXT_PIECE_WAIT_NS	(10 * NSEC_PER_SEC)
 
 /*
  * Find a folio of @call that is back from the executors. With @take, take back the first
@@ -1326,12 +1338,42 @@ static struct reclaim_ext_slot **reclaim_ext_join_find(struct reclaim_ext_call *
 }
 
 /*
+ * Find a folio of @call that is back from the executors, for an extension whose join waits,
+ * BPF_RECLAIM_OPS_F_WAIT. The call takes no folio back. It sleeps until the folio that it
+ * gave out last is back, and does not spin: an executor takes the folios of its key first
+ * in, first out, so the others of that key are back by then, and those of other keys are in
+ * the hands of their executors or soon are. So the task is woken about once for each key,
+ * and not for each folio, and its CPU is not spent while the executors write.
+ *
+ * The wait is bounded by the lease of the queue: a folio that no executor takes out comes
+ * back from the keeper after 10 s, see reclaim_ext_exec_dropped(), and the join writes it as
+ * one that it took back. Its key declines from then on until an executor asks it again.
+ */
+static struct reclaim_ext_slot **reclaim_ext_join_wait(struct reclaim_ext_call *call)
+{
+	struct reclaim_ext_slot *last, **pp;
+
+	while (!(pp = reclaim_ext_join_find(call, false))) {
+		/* The call has a folio out, or the join would have ended. */
+		last = container_of(call->queued.tail, struct reclaim_ext_slot, next);
+		/* As in reclaim_ext_join_one(): the name before the look at @back. */
+		prepare_to_rcuwait(&last->wait);
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		if (!smp_load_acquire(&last->back))
+			schedule();
+		finish_rcuwait(&last->wait);
+	}
+	return pp;
+}
+
+/*
  * Get one folio back that the call gave to executors, and take it off the list of the call.
  * A folio that no executor has taken out is taken back here, one for each call, so that the
  * executors go on with the others while this task works on it. If neither is there,
  * executors have every folio that is left in their hands. The task waits for one of them,
  * for RECLAIM_EXT_JOIN_SPIN_NS without a sleep and then asleep. Only a task that sleeps is
- * woken, see reclaim_ext_give_back().
+ * woken, see reclaim_ext_give_back(). An extension whose join waits takes nothing back, see
+ * reclaim_ext_join_wait().
  *
  * The task walks the folios that are left before each sleep and after it. Those are one for
  * each continuation that an executor is running, and not what the call gave out: whatever
@@ -1342,7 +1384,8 @@ static struct reclaim_ext_slot *reclaim_ext_join_one(struct reclaim_ext_call *ca
 	struct reclaim_ext_slot *slot, **pp;
 	u64 until;
 
-	pp = reclaim_ext_join_find(call, true);
+	pp = READ_ONCE(reclaim_ext_join_waits) ? reclaim_ext_join_wait(call) :
+						  reclaim_ext_join_find(call, true);
 	/* A folio does not go back into the queue, so from here on only @back changes. */
 	until = pp ? 0 : local_clock() + RECLAIM_EXT_JOIN_SPIN_NS;
 	while (!pp) {
@@ -1553,12 +1596,12 @@ static void reclaim_ext_piece_dropped(struct bpf_coro_instance *inst, struct bpf
 
 /*
  * Store one piece of @cut in the scanning task: a piece that was left to the task or that
- * came back to it, or else one that still waits in a queue. The task takes such a piece
- * back, the last one cut first, because the executors take from the other end.
+ * came back to it, or else, with @take, one that still waits in a queue. The task takes such
+ * a piece back, the last one cut first, because the executors take from the other end.
  *
  * Returns false if there is none: executors have every piece that is not done.
  */
-static bool reclaim_ext_cut_store_one(struct reclaim_ext_cut *cut)
+static bool reclaim_ext_cut_store_one(struct reclaim_ext_cut *cut, bool take)
 {
 	struct reclaim_ext_piece *p;
 	u32 i;
@@ -1568,6 +1611,8 @@ static bool reclaim_ext_cut_store_one(struct reclaim_ext_cut *cut)
 		if (smp_load_acquire(&p->state) == RECLAIM_EXT_PIECE_HERE)
 			goto store;
 	}
+	if (!take)
+		return false;
 	for (i = cut->nr; i-- > 0;) {
 		p = &cut->pieces[i];
 		if (smp_load_acquire(&p->state) == RECLAIM_EXT_PIECE_OUT &&
@@ -1616,18 +1661,24 @@ static u32 reclaim_ext_cut_left(struct reclaim_ext_cut *cut, u32 *out)
  * with a piece that failed has no page in zswap, and goes to the swap device whole or is
  * activated, as when zswap_store() fails.
  *
+ * An extension whose join waits, BPF_RECLAIM_OPS_F_WAIT, takes no piece back for
+ * RECLAIM_EXT_PIECE_WAIT_NS from here, and waits for the executors to store every piece that
+ * they were given. The queue "pieces" has no lease of its own, so this is the bound: then
+ * the task takes back as by default.
+ *
  * It sleeps. Returns what the write left, as reclaim_folio_write_unlock() does: the folio
  * is not locked any more. Every piece has ended by then, so nothing is stored under a lock
  * that the folio has given up.
  */
 static enum folio_write reclaim_ext_cut_join(struct reclaim_ext_cut *cut, struct swap_io_ctx *ctx)
 {
+	u64 due = READ_ONCE(reclaim_ext_join_waits) ? local_clock() + RECLAIM_EXT_PIECE_WAIT_NS : 0;
 	u32 left, out, now;
 	u64 until = 0;
 	bool stored;
 
 	for (;;) {
-		if (reclaim_ext_cut_store_one(cut)) {
+		if (reclaim_ext_cut_store_one(cut, !due || local_clock() >= due)) {
 			until = 0;
 			continue;
 		}
@@ -1646,8 +1697,12 @@ static enum folio_write reclaim_ext_cut_join(struct reclaim_ext_cut *cut, struct
 		/* Before the look at the pieces, so that the wake-up of one that comes is not lost. */
 		prepare_to_rcuwait(&cut->wait);
 		set_current_state(TASK_UNINTERRUPTIBLE);
-		if (reclaim_ext_cut_left(cut, &now) == out && now == out)
-			schedule();
+		if (reclaim_ext_cut_left(cut, &now) == out && now == out) {
+			if (!due)
+				schedule();
+			else if (local_clock() < due)
+				schedule_timeout(nsecs_to_jiffies(due - local_clock()) + 1);
+		}
 		finish_rcuwait(&cut->wait);
 	}
 	stored = zswap_store_end(cut->folio, &cut->store, !cut->failed);
@@ -3078,6 +3133,8 @@ static const struct bpf_verifier_ops bpf_reclaim_verifier_ops = {
 
 static int bpf_reclaim_ops_init(struct btf *btf)
 {
+	/* The flags of struct bpf_reclaim_ops in the BTF of the kernel, for programs. */
+	BTF_TYPE_EMIT_ENUM(BPF_RECLAIM_OPS_F_WAIT);
 	return 0;
 }
 
@@ -3098,6 +3155,11 @@ static int bpf_reclaim_ops_init_member(const struct btf_type *t,
 		if (uops->cuts > BPF_RECLAIM_CUTS_MAX)
 			return -EINVAL;
 		ops->cuts = uops->cuts;
+		return 1;
+	case offsetof(struct bpf_reclaim_ops, flags):
+		if (uops->flags & ~BPF_RECLAIM_OPS_F_WAIT)
+			return -EINVAL;
+		ops->flags = uops->flags;
 		return 1;
 	}
 	return 0;
@@ -3200,6 +3262,7 @@ static int bpf_reclaim_ops_reg(void *kdata, struct bpf_link *link)
 		bpf_coro_instance_open(&reclaim_ext_pieces[key]);
 	}
 	WRITE_ONCE(reclaim_ext_batch, ops->batch);
+	WRITE_ONCE(reclaim_ext_join_waits, ops->flags & BPF_RECLAIM_OPS_F_WAIT);
 	rcu_assign_pointer(reclaim_ext_ops, ops);
 	static_branch_inc(&reclaim_ext_key);
 out:
@@ -3253,6 +3316,7 @@ static void reclaim_ext_detach(void)
 		bpf_coro_queue_synchronize(&reclaim_ext_scan);
 	static_branch_dec(&reclaim_ext_key);
 	WRITE_ONCE(reclaim_ext_batch, 0);
+	WRITE_ONCE(reclaim_ext_join_waits, false);
 	/* Every folio has ended, so every slot is back. */
 	if (reclaim_ext_slots) {
 		bpf_coro_reserve_free(reclaim_ext_slots);

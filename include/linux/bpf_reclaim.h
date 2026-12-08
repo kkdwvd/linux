@@ -111,6 +111,8 @@ struct bpf_reclaim_list {
  *	BPF_RECLAIM_CUTS_MAX. The attach allocates a record for each, for an extension that
  *	has piece(). 0 is the kernel's default, 16 and one for each CPU. A task that finds
  *	no record free writes its folio whole.
+ * @flags: what the extension asks of the kernel, enum bpf_reclaim_ops_flags. 0 is the
+ *	kernel's default. A flag that does not exist fails the attach.
  */
 struct bpf_reclaim_ops {
 	void (*list)(struct bpf_reclaim_list *list);
@@ -118,6 +120,20 @@ struct bpf_reclaim_ops {
 	void (*piece)(struct bpf_reclaim_piece *piece);
 	u32 batch;
 	u32 cuts;
+	u32 flags;
+};
+
+/* The flags of an extension, see @flags of struct bpf_reclaim_ops. */
+enum bpf_reclaim_ops_flags {
+	/*
+	 * The join of a scan takes back no folio and no piece that waits for an executor. It
+	 * waits until executors have taken each one out and ended it. By default the join
+	 * takes back what waits, and writes or stores it in the scanning task. A folio that no
+	 * executor takes out still comes back after the lease of the queue "exec", 10 s, and
+	 * a piece after the 10 s of the lock that it borrows: the join then takes it back as
+	 * by default. So a wait stays bounded.
+	 */
+	BPF_RECLAIM_OPS_F_WAIT		= BIT(0),
 };
 
 /* The largest coroutine frame that a folio hosts, see bpf_coro_frame_alloc_folio(). */
