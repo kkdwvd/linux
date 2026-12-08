@@ -371,7 +371,9 @@ the kernel keeps it, with one instance for each key from 0 to
   The folio stays locked until its scan has it back. The scan takes a folio
   that waits back at its join, so only a scanning task that is held up before
   its join leaves a folio in the queue for the 10 s. Nothing takes a folio
-  from an executor that has it.
+  from an executor that has it. An extension with ``BPF_RECLAIM_OPS_F_WAIT``
+  in ``flags`` has its scans wait at the join instead, see below, and the
+  lease bounds that wait.
 - The end of the server: the BPF kthread that last found a key empty is its
   server. When the body of that thread ends, the keeper gives back what waits
   in the key at once, and the key declines until an executor asks it again.
@@ -380,10 +382,15 @@ the kernel keeps it, with one instance for each key from 0 to
   after the lease or at the end of the server.
 - Full policy: decline. The code goes on with the folio at "prepared".
 - Drop: the scan takes back, one for each call of its join, a folio that no
-  executor has taken out. A folio also comes back after its lease, after the
-  end of its server, and when an executor drops its handle. In each case the
-  scanning task runs the destroy function of the frame at its join, with the
-  folio at "prepared", and the kernel's path takes the folio.
+  executor has taken out. With ``BPF_RECLAIM_OPS_F_WAIT`` it takes none back:
+  it sleeps until the folio that it gave out last is back, and is woken once
+  for the folios of a key, which an executor takes first in, first out. A
+  folio that no executor takes out comes back after its lease, and the scan
+  writes it as one that it took back. A folio also comes back after its
+  lease, after the end of its server, and when an executor drops its handle.
+  In each case the scanning task runs the destroy function of the frame at
+  its join, with the folio at "prepared", and the kernel's path takes the
+  folio.
 - A detach waits for the scans that have folios in the queue. Each takes its
   folios back at its join, so the close finds the queue empty.
 
@@ -702,7 +709,9 @@ of "exec".
 - Lease: none of its own. The lock is lent, so the lease of a piece runs from
   the join of its folio, and the keeper sets no timer. The join takes a piece
   that is pending back when the scanning task has stored its own share, long
-  before the 10 s of the lock are over.
+  before the 10 s of the lock are over. With ``BPF_RECLAIM_OPS_F_WAIT`` the
+  join takes no piece back for those 10 s: it waits for the executors, and
+  takes back what still waits only when they are over.
 - The end of the server: as for "exec". When the BPF kthread that last found
   the key empty ends, the keeper gives the pieces that wait there back to
   their scanning tasks at once, and the key declines until an executor asks it
