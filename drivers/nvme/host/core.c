@@ -734,6 +734,42 @@ void nvme_put_ns(struct nvme_ns *ns)
 }
 EXPORT_SYMBOL_NS_GPL(nvme_put_ns, "NVME_TARGET_PASSTHRU");
 
+/**
+ * nvme_bdev_get_ns - the namespace that a read of a whole NVMe disk goes to
+ * @bdev: the block device, not a partition
+ *
+ * The namespace of the disk, or for the disk of a multipath head the path that a read
+ * would take now, with a reference, for code that issues reads on the namespace's own
+ * queue: XRP's chains that a program starts. NULL for any other device. Put it with
+ * nvme_put_ns().
+ */
+struct nvme_ns *nvme_bdev_get_ns(struct block_device *bdev)
+{
+	struct gendisk *disk = bdev->bd_disk;
+	struct nvme_ns *ns = NULL;
+
+	if (bdev_is_partition(bdev))
+		return NULL;
+	if (disk->fops == &nvme_bdev_ops) {
+		ns = disk->private_data;
+		if (!nvme_get_ns(ns))
+			ns = NULL;
+	}
+#ifdef CONFIG_NVME_MULTIPATH
+	else if (nvme_disk_is_ns_head(disk)) {
+		struct nvme_ns_head *head = disk->private_data;
+		int srcu_idx = srcu_read_lock(&head->srcu);
+
+		ns = nvme_find_path(head);
+		if (ns && !nvme_get_ns(ns))
+			ns = NULL;
+		srcu_read_unlock(&head->srcu, srcu_idx);
+	}
+#endif
+	return ns;
+}
+EXPORT_SYMBOL_GPL(nvme_bdev_get_ns);
+
 static inline void nvme_clear_nvme_request(struct request *req)
 {
 	nvme_req(req)->status = 0;

@@ -16,6 +16,9 @@
 #include <linux/falloc.h>
 #include <linux/suspend.h>
 #include <linux/fs.h>
+#include <linux/bpf.h>
+#include <linux/bpf_coro.h>
+#include <linux/xrp.h>
 #include <linux/iomap.h>
 #include <linux/module.h>
 #include <linux/io_uring/cmd.h>
@@ -68,6 +71,48 @@ static inline int blkdev_iov_iter_get_pages(struct bio *bio,
 
 #define DIO_INLINE_BIO_VECS 4
 
+/*
+ * Takes what an XRP read needs for as long as its bio is out: the scratch page and the program.
+ * @req is the request of the chain, which the program can follow with a coroutine, see
+ * bpf_xrp_req_from_ctx(). It is there from here on, so the completion allocates nothing.
+ */
+static int xrp_bio_get(struct bpf_xrp_req *req, const struct xrp_args *args)
+{
+	struct xrp_bio *xrp = &req->xrp;
+	struct bpf_prog *prog;
+
+	/* Not the list node, the last member: llist_add() writes it before anything reads it. */
+	memset(req, 0, offsetof(struct bpf_xrp_req, bh));
+	if (get_user_pages_fast((unsigned long)args->scratch_buf, 1, FOLL_WRITE,
+				&xrp->scratch_page) != 1)
+		return -EFAULT;
+	prog = bpf_prog_get_type(args->bpf_fd, BPF_PROG_TYPE_XRP);
+	if (IS_ERR(prog)) {
+		put_page(xrp->scratch_page);
+		return PTR_ERR(prog);
+	}
+	xrp->bpf_prog = prog;
+	xrp->count = 1;
+	return 0;
+}
+
+static void xrp_bio_put(struct bpf_xrp_req *req)
+{
+	/*
+	 * A frame still waits for a read that did not complete through the driver: a reset
+	 * or a removal ended the request. Nothing resumes the frame now, so the kernel takes
+	 * the invocation back. This task is outside any program, and the queue "cq" promises
+	 * no context. The destroy function ends the request, which is still there.
+	 */
+	if (req->frame) {
+		/* A destroy function has no block, see bpf_xrp_data(). */
+		req->block = NULL;
+		bpf_coro_destroy(req->frame);
+	}
+	bpf_prog_put(req->xrp.bpf_prog);
+	put_page(req->xrp.scratch_page);
+}
+
 static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 		struct iov_iter *iter, struct block_device *bdev,
 		unsigned int nr_pages)
@@ -75,6 +120,7 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 	struct bio_vec inline_vecs[DIO_INLINE_BIO_VECS], *vecs;
 	loff_t pos = iocb->ki_pos;
 	bool should_dirty = false;
+	struct bpf_xrp_req xrp;
 	struct bio bio;
 	ssize_t ret;
 
@@ -112,7 +158,21 @@ static ssize_t __blkdev_direct_IO_simple(struct kiocb *iocb,
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		bio.bi_opf |= REQ_NOWAIT;
 
+	if (unlikely(iocb->ki_flags & IOCB_XRP)) {
+		ret = xrp_bio_get(&xrp, iocb->private);
+		if (ret) {
+			bio_release_pages(&bio, false);
+			goto out;
+		}
+		bio.bi_xrp = &xrp.xrp;
+		bio_set_flag(&bio, BIO_XRP);
+		ret = bio.bi_iter.bi_size;
+	}
+
 	submit_bio_wait(&bio);
+
+	if (unlikely(iocb->ki_flags & IOCB_XRP))
+		xrp_bio_put(&xrp);
 
 	bio_release_pages(&bio, should_dirty);
 	if (unlikely(bio.bi_status))
