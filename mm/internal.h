@@ -1233,6 +1233,101 @@ unsigned long reclaim_pages(struct list_head *folio_list);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					    struct list_head *folio_list);
 
+struct swap_io_ctx;
+
+/*
+ * What the write of a folio left to do with it. reclaim_folio_write() leaves
+ * the folio locked where a value says so, for the loop of shrink_folio_list().
+ * The writes of an extension leave it unlocked for every value, see
+ * reclaim_folio_write_unlock().
+ */
+enum folio_write {
+	/* Not written, and locked. Keep it. */
+	FOLIO_WRITE_KEEP,
+	/* Not written, and locked. Activate it. */
+	FOLIO_WRITE_ACTIVATE,
+	/* Written, and unlocked: under writeback, or dirty again. Keep it. */
+	FOLIO_WRITE_PENDING,
+	/*
+	 * Written at once and locked again, but dirty or under writeback. Keep it.
+	 * Only reclaim_folio_write() says this: it is what the lock finds.
+	 */
+	FOLIO_WRITE_REDIRTIED,
+	/* Clean, and locked. Try to free it. */
+	FOLIO_WRITE_CLEAN,
+};
+
+enum folio_write reclaim_folio_write_unlock(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list);
+bool reclaim_folio_write_begin(struct folio *folio, enum folio_write *written);
+enum folio_write reclaim_folio_write_end(struct swap_io_ctx *ctx,
+		struct folio *folio, bool stored);
+
+/* What shrink_folio_list() does with a folio that a stage is done with. */
+enum reclaim_step {
+	/* No stage has decided. Only mm/bpf_reclaim.c has such a folio. */
+	RECLAIM_STEP_NONE,
+	/* Locked, after stage (a). It waits for its TLB flush and for stage (c). */
+	RECLAIM_STEP_STAGE,
+	/* Locked and clean. Take it off its mapping and free it. */
+	RECLAIM_STEP_FREE,
+	/* Locked. Activate it. */
+	RECLAIM_STEP_ACTIVATE,
+	/* Locked. Keep it. */
+	RECLAIM_STEP_KEEP_LOCKED,
+	/* Unlocked. Keep it. */
+	RECLAIM_STEP_KEEP,
+	/* Locked. It is demoted with the others, before the scan reclaims here. */
+	RECLAIM_STEP_DEMOTE,
+	/* Nothing: the folio is gone, back on the list of its call, or ended already. */
+	RECLAIM_STEP_DONE,
+	/* Unlocked, as the stage found it. The loop of shrink_folio_list() takes it. */
+	RECLAIM_STEP_LEAVE,
+	/*
+	 * The two steps of a folio that an extension ends unlocked, see
+	 * reclaim_folio_finish(). The loop of shrink_folio_list() has neither.
+	 *
+	 * Unlocked after a write that left it clean. Free it if it can be locked at
+	 * once and is still clean, and keep it otherwise.
+	 */
+	RECLAIM_STEP_WRITTEN,
+	/* Unlocked. Activate it. */
+	RECLAIM_STEP_ACTIVATE_UNLOCKED,
+};
+
+/* What became of a folio that reclaim has ended, for the lists and the counts of its scan. */
+enum reclaim_done {
+	/* Unlocked. It goes back on the LRU. */
+	RECLAIM_DONE_KEPT,
+	/*
+	 * Unlocked and activated. It goes back on the LRU. The two say which LRU the folio
+	 * was of while it was locked: its scan counts the activations of each.
+	 */
+	RECLAIM_DONE_ACTIVATED_ANON,
+	RECLAIM_DONE_ACTIVATED_FILE,
+	/* Off its mapping and unlocked, with no reference left. Free it. */
+	RECLAIM_DONE_FREED,
+	/* Reclaimed. A speculative reference frees it shortly. */
+	RECLAIM_DONE_RACED,
+};
+
+/* One shrink_folio_list() call, for an extension that walks its list, see mm/bpf_reclaim.c. */
+struct reclaim_list;
+
+struct folio *reclaim_list_next(struct reclaim_list *l);
+bool reclaim_list_prepare(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_step *step);
+void reclaim_list_scanned(struct reclaim_list *l, struct folio *folio);
+void reclaim_list_pass(struct reclaim_list *l, struct folio *folio,
+		       enum reclaim_step step);
+void reclaim_list_reclaim(struct reclaim_list *l, struct folio *folio);
+void reclaim_list_leave(struct reclaim_list *l, struct list_head *folios);
+void reclaim_list_account(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_done done, unsigned int nr_pages);
+enum reclaim_done reclaim_folio_finish(struct folio *folio,
+		enum reclaim_step step, gfp_t gfp_mask,
+		struct mem_cgroup *target_memcg, unsigned int nr_pages);
+
 enum ttu_flags;
 struct tlbflush_unmap_batch;
 
@@ -1246,6 +1341,7 @@ extern struct workqueue_struct *mm_percpu_wq;
 #ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
 void try_to_unmap_flush(void);
 void try_to_unmap_flush_dirty(void);
+bool try_to_unmap_flush_pending(void);
 void flush_tlb_batched_pending(struct mm_struct *mm);
 #else
 static inline void try_to_unmap_flush(void)
@@ -1253,6 +1349,10 @@ static inline void try_to_unmap_flush(void)
 }
 static inline void try_to_unmap_flush_dirty(void)
 {
+}
+static inline bool try_to_unmap_flush_pending(void)
+{
+	return false;
 }
 static inline void flush_tlb_batched_pending(struct mm_struct *mm)
 {

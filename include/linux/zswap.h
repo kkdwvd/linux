@@ -9,6 +9,12 @@ struct lruvec;
 
 extern atomic_long_t zswap_stored_pages;
 
+/* zswap_store() in pieces, see mm/zswap.c */
+struct zswap_store_state {
+	struct obj_cgroup *objcg;
+	struct zswap_pool *pool;
+};
+
 #ifdef CONFIG_ZSWAP
 
 struct zswap_lruvec_state {
@@ -27,6 +33,10 @@ struct zswap_lruvec_state {
 unsigned long zswap_total_pages(void);
 bool zswap_store(struct folio *folio);
 int zswap_load(struct folio *folio);
+bool zswap_store_begin(struct folio *folio, struct zswap_store_state *st);
+bool zswap_store_pages(struct folio *folio, long first, long nr,
+		       struct zswap_store_state *st);
+bool zswap_store_end(struct folio *folio, struct zswap_store_state *st, bool ok);
 void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries);
 int zswap_swapon(int type, unsigned long nr_pages);
 void zswap_swapoff(int type);
@@ -42,6 +52,22 @@ struct zswap_lruvec_state {};
 static inline bool zswap_store(struct folio *folio)
 {
 	return false;
+}
+
+static inline bool zswap_store_begin(struct folio *folio, struct zswap_store_state *st)
+{
+	return false;
+}
+
+static inline bool zswap_store_pages(struct folio *folio, long first, long nr,
+				     struct zswap_store_state *st)
+{
+	return false;
+}
+
+static inline bool zswap_store_end(struct folio *folio, struct zswap_store_state *st, bool ok)
+{
+	return ok;
 }
 
 static inline int zswap_load(struct folio *folio)

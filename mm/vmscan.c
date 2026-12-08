@@ -59,6 +59,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/swap_ops.h>
+#include <linux/bpf_reclaim.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -97,6 +98,15 @@ struct scan_control {
 
 	/* Swappiness value for proactive reclaim. Always use sc_swappiness()! */
 	int *proactive_swappiness;
+
+	/*
+	 * The request of an extension that this scan runs for, see
+	 * mm/bpf_reclaim.c. It says how long the lists of the scan are, and
+	 * the scan ends where the request has what it asked for. NULL for
+	 * every other scan. Read it behind a key: with sc_request(), or where
+	 * an extension is attached.
+	 */
+	struct bpf_reclaim_scan *ext_scan;
 
 	/* Can active folios be deactivated as part of reclaim? */
 #define DEACTIVATE_ANON 1
@@ -225,6 +235,90 @@ static int sc_swappiness(struct scan_control *sc, struct mem_cgroup *memcg)
 	if (sc->proactive && sc->proactive_swappiness)
 		return *sc->proactive_swappiness;
 	return mem_cgroup_swappiness(memcg);
+}
+
+/*
+ * The request of an extension that the scan runs for, or NULL. Only a program
+ * of the path "reclaim_scan" makes a request or runs its scan, and the key of
+ * the path is on while one is loaded. So a scan on a kernel without such a
+ * program runs a NOP here, and does not read sc->ext_scan.
+ */
+static __always_inline struct bpf_reclaim_scan *sc_request(struct scan_control *sc)
+{
+	return reclaim_scan_on() ? sc->ext_scan : NULL;
+}
+
+/*
+ * What the request of the scan has left to reclaim. @nr_reclaimed is what the
+ * scan has reclaimed and not yet added to sc->nr_reclaimed. sc->nr_to_reclaim
+ * of such a scan is what the request asks for, see reclaim_ext_scan_run().
+ */
+static __always_inline unsigned long sc_request_left(struct scan_control *sc,
+						     unsigned long nr_reclaimed)
+{
+	nr_reclaimed += sc->nr_reclaimed;
+	return nr_reclaimed < sc->nr_to_reclaim ? sc->nr_to_reclaim - nr_reclaimed : 0;
+}
+
+/*
+ * The number of folios that the scan takes off the LRU at a time. The caller
+ * has put the number of the LRU in *@size: SWAP_CLUSTER_MAX, or MIN_LRU_BATCH
+ * with MGLRU. It stays, but for the scan of a request: its next list has what
+ * the request asks for, or the number of the LRU if it asks for none, and no
+ * more than the pages that the request has left to reclaim. Everything that
+ * works on what a scan isolated at once is bounded by the size: the staged
+ * batch of shrink_folio_list(), and the time that the folios are off the LRU.
+ *
+ * Returns false if the scan takes no list any more: the request has what it
+ * asked for. So a request ends there, and not a list of the LRU behind it for
+ * each LRU, node and memcg that the scan still walks.
+ *
+ * The block of a request computes here and calls nothing, and so does that of
+ * sc_scan_target(). With a call in it, the compiler kept the registers of
+ * shrink_node() differently around the loop over the memcgs, and every scan
+ * paid two or three moves more for each memcg, with no program loaded and the
+ * key off.
+ */
+static __always_inline bool sc_list_size(struct scan_control *sc, unsigned long *size,
+					 unsigned long nr_reclaimed)
+{
+	struct bpf_reclaim_scan *scan = sc_request(sc);
+
+	if (scan) {
+		*size = min(scan->list ?: *size, sc_request_left(sc, nr_reclaimed));
+		return *size;
+	}
+	return true;
+}
+
+/*
+ * The scan has taken a list off an LRU and is about to release the lock of
+ * the LRU. The length of the list is the request's to choose, and the scan
+ * holds the lock for longer the longer the list is. So a request counts its
+ * lists, and those of them that kept another CPU waiting for the lock, see
+ * reclaim_ext_scan_isolated().
+ */
+static __always_inline void sc_list_isolated(struct scan_control *sc, struct lruvec *lruvec)
+{
+	if (sc_request(sc))
+		reclaim_ext_scan_isolated(sc->ext_scan, spin_is_contended(&lruvec->lru_lock));
+}
+
+/*
+ * What the scan of a request takes from an LRU of @size folios at least: one
+ * list, if the request has a list size of its own. The priority of the scan
+ * says @target, which is below a long list for a small LRU.
+ *
+ * @target stays for every other scan.
+ */
+static __always_inline unsigned long sc_scan_target(struct scan_control *sc, unsigned long target,
+						    unsigned long size)
+{
+	struct bpf_reclaim_scan *scan = sc_request(sc);
+
+	if (scan && scan->list)
+		target = max(target, min3(size, (unsigned long)scan->list, sc_request_left(sc, 0)));
+	return target;
 }
 
 #ifdef CONFIG_MEMCG
@@ -543,7 +637,7 @@ static int reclaimer_offset(struct scan_control *sc)
  * We're allowed to run sleeping folio_lock() here because we know the caller has
  * __GFP_FS.
  */
-static void handle_write_error(struct address_space *mapping,
+static __always_inline void handle_write_error(struct address_space *mapping,
 				struct folio *folio, int error)
 {
 	folio_lock(folio);
@@ -688,10 +782,38 @@ typedef enum {
 } pageout_t;
 
 /*
- * pageout is called by shrink_folio_list() for each dirty folio.
+ * pageout() after the write of the folio, which returned @res. Inline, so
+ * that pageout() is the code that it was with this written out in it. So is
+ * handle_write_error(), which the compiler inlined for its one caller.
  */
-static pageout_t pageout(struct swap_io_ctx *ctx, struct address_space *mapping,
-		struct folio *folio, struct list_head *folio_list)
+static __always_inline pageout_t pageout_written(struct address_space *mapping,
+		struct folio *folio, int res)
+{
+	if (res < 0)
+		handle_write_error(mapping, folio, res);
+	if (res == AOP_WRITEPAGE_ACTIVATE) {
+		folio_clear_reclaim(folio);
+		return PAGE_ACTIVATE;
+	}
+
+	/* synchronous write? */
+	if (!folio_test_writeback(folio))
+		folio_clear_reclaim(folio);
+
+	trace_mm_vmscan_write_folio(folio);
+	lruvec_stat_mod_folio(folio, NR_VMSCAN_WRITE, folio_nr_pages(folio));
+	return PAGE_SUCCESS;
+}
+
+/*
+ * pageout is called by shrink_folio_list() for each dirty folio.
+ *
+ * Inline, so that reclaim_folio_write() is the code that it was: the write of
+ * an extension calls this as well, see reclaim_folio_write_unlock().
+ */
+static __always_inline pageout_t pageout(struct swap_io_ctx *ctx,
+		struct address_space *mapping, struct folio *folio,
+		struct list_head *folio_list)
 {
 	int res;
 
@@ -732,20 +854,7 @@ static pageout_t pageout(struct swap_io_ctx *ctx, struct address_space *mapping,
 	else
 		res = swap_writeout(ctx, folio);
 
-	if (res < 0)
-		handle_write_error(mapping, folio, res);
-	if (res == AOP_WRITEPAGE_ACTIVATE) {
-		folio_clear_reclaim(folio);
-		return PAGE_ACTIVATE;
-	}
-
-	/* synchronous write? */
-	if (!folio_test_writeback(folio))
-		folio_clear_reclaim(folio);
-
-	trace_mm_vmscan_write_folio(folio);
-	lruvec_stat_mod_folio(folio, NR_VMSCAN_WRITE, folio_nr_pages(folio));
-	return PAGE_SUCCESS;
+	return pageout_written(mapping, folio, res);
 }
 
 /*
@@ -1157,508 +1266,1385 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 }
 
 /*
- * shrink_folio_list() returns the number of reclaimed pages
+ * What the write of a folio left to do with it, from what pageout() says.
+ * Inline, so that reclaim_folio_write() is the code that it was.
  */
-static unsigned int shrink_folio_list(struct list_head *folio_list,
-		struct pglist_data *pgdat, struct scan_control *sc,
-		struct reclaim_stat *stat, bool ignore_references,
-		struct mem_cgroup *memcg)
+static __always_inline enum folio_write reclaim_folio_written(struct folio *folio,
+		pageout_t out)
 {
-	struct folio_batch free_folios;
-	LIST_HEAD(ret_folios);
-	LIST_HEAD(demote_folios);
-	unsigned int nr_reclaimed = 0, nr_demoted = 0;
-	unsigned int pgactivate = 0;
-	bool do_demote_pass;
-	struct swap_io_ctx ctx = {};
+	switch (out) {
+	case PAGE_KEEP:
+		return FOLIO_WRITE_KEEP;
+	case PAGE_ACTIVATE:
+		return FOLIO_WRITE_ACTIVATE;
+	case PAGE_SUCCESS:
+		if (folio_test_writeback(folio))
+			return FOLIO_WRITE_PENDING;
+		if (folio_test_dirty(folio))
+			return FOLIO_WRITE_PENDING;
 
-	folio_batch_init(&free_folios);
-	memset(stat, 0, sizeof(*stat));
-	cond_resched();
-	do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
-
-retry:
-	while (!list_empty(folio_list)) {
-		struct address_space *mapping;
-		struct folio *folio;
-		enum folio_references references = FOLIOREF_RECLAIM;
-		bool dirty, writeback;
-		unsigned int nr_pages;
-
-		cond_resched();
-
-		folio = lru_to_folio(folio_list);
-		list_del(&folio->lru);
-
+		/*
+		 * A synchronous write - probably a ramdisk.  Go
+		 * ahead and try to reclaim the folio.
+		 */
 		if (!folio_trylock(folio))
-			goto keep;
+			return FOLIO_WRITE_PENDING;
+		if (folio_test_dirty(folio) || folio_test_writeback(folio))
+			return FOLIO_WRITE_REDIRTIED;
+		break;
+	case PAGE_CLEAN:
+		break;
+	}
+	return FOLIO_WRITE_CLEAN;
+}
 
-		if (folio_contain_hwpoisoned_page(folio)) {
+/*
+ * Write a dirty folio out for reclaim. The folio is locked, unmapped, and in
+ * the swap cache or in a shmem mapping. See pageout() for @folio_list.
+ */
+static enum folio_write reclaim_folio_write(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list)
+{
+	return reclaim_folio_written(folio, pageout(ctx, folio_mapping(folio),
+						    folio, folio_list));
+}
+
+/*
+ * reclaim_folio_written() for the write of an extension. The code of an
+ * extension ends the folio later than the loop of shrink_folio_list() does,
+ * in another task or at the join of its scan, see mm/bpf_reclaim.c. So the
+ * write leaves the folio unlocked whatever pageout() did, and a task that
+ * needs the folio does not wait for that end. What this says is what the loop
+ * knows before it locks a folio again after its write. The end takes that
+ * lock, see reclaim_folio_finish().
+ */
+static enum folio_write reclaim_folio_written_unlock(struct folio *folio,
+		pageout_t out)
+{
+	switch (out) {
+	case PAGE_KEEP:
+		folio_unlock(folio);
+		return FOLIO_WRITE_KEEP;
+	case PAGE_ACTIVATE:
+		folio_unlock(folio);
+		return FOLIO_WRITE_ACTIVATE;
+	case PAGE_SUCCESS:
+		if (folio_test_writeback(folio) || folio_test_dirty(folio))
+			return FOLIO_WRITE_PENDING;
+		break;
+	case PAGE_CLEAN:
+		folio_unlock(folio);
+		break;
+	}
+	return FOLIO_WRITE_CLEAN;
+}
+
+/*
+ * reclaim_folio_write() for an extension: the same write, which leaves the
+ * folio unlocked for every outcome, see reclaim_folio_written_unlock().
+ */
+enum folio_write reclaim_folio_write_unlock(struct swap_io_ctx *ctx,
+		struct folio *folio, struct list_head *folio_list)
+{
+	return reclaim_folio_written_unlock(folio,
+					    pageout(ctx, folio_mapping(folio),
+						    folio, folio_list));
+}
+
+/*
+ * reclaim_folio_write_unlock() of a folio in the swap cache, in two parts
+ * around its store in zswap. The caller stores the pages between the two, in
+ * ranges and in several tasks, see zswap_store_pages() and mm/bpf_reclaim.c.
+ */
+
+/**
+ * reclaim_folio_write_begin - the write of a folio up to its store in zswap
+ * @folio: the folio, as reclaim_folio_write_unlock() takes it, in the swap
+ *	cache
+ * @written: what reclaim_folio_write_unlock() returns, if the write ends here
+ *
+ * This is pageout() and swap_writeout() before zswap_store().
+ *
+ * Return: true if the folio is to be stored. It is locked, and the caller
+ * ends the write with reclaim_folio_write_end(). false if the write has
+ * ended: the folio is pinned, clean, all zero, or has no swap entry in use
+ * any more, and it is not locked.
+ */
+bool reclaim_folio_write_begin(struct folio *folio, enum folio_write *written)
+{
+	struct address_space *mapping = folio_mapping(folio);
+	int res;
+
+	VM_WARN_ON_ONCE_FOLIO(!folio_test_swapcache(folio), folio);
+	if (folio_ref_count(folio) != 1 + folio_nr_pages(folio) || !mapping) {
+		*written = reclaim_folio_written_unlock(folio, PAGE_KEEP);
+		return false;
+	}
+	if (!folio_clear_dirty_for_io(folio)) {
+		*written = reclaim_folio_written_unlock(folio, PAGE_CLEAN);
+		return false;
+	}
+	folio_set_reclaim(folio);
+	res = swap_writeout_begin(folio);
+	if (res == 1)
+		return true;
+	*written = reclaim_folio_written_unlock(folio,
+						pageout_written(mapping, folio,
+								res));
+	return false;
+}
+
+/**
+ * reclaim_folio_write_end - the write of a folio after its store in zswap
+ * @ctx: the swap writes of the caller, which submits them
+ * @folio: the folio, locked, after reclaim_folio_write_begin() returned true
+ * @stored: whether zswap has every page of the folio
+ *
+ * This is swap_writeout() and pageout() after zswap_store(). A folio that
+ * zswap does not have goes to the swap device whole, or is activated if its
+ * memcg does not write back.
+ *
+ * Return: what reclaim_folio_write_unlock() returns. The folio is not locked.
+ */
+enum folio_write reclaim_folio_write_end(struct swap_io_ctx *ctx,
+		struct folio *folio, bool stored)
+{
+	struct address_space *mapping = folio_mapping(folio);
+	int res = swap_writeout_end(ctx, folio, stored);
+
+	return reclaim_folio_written_unlock(folio,
+					    pageout_written(mapping, folio,
+							    res));
+}
+
+/* What reclaim_folio_free() did with a folio. */
+enum folio_free {
+	/* Off its mapping and unlocked, with no reference left. Free it. */
+	FOLIO_FREE_DONE,
+	/* Unlocked. A speculative reference frees it shortly. */
+	FOLIO_FREE_RACED,
+	/* Still locked. Activate it. */
+	FOLIO_FREE_ACTIVATE,
+	/* Still locked. Keep it. */
+	FOLIO_FREE_KEEP,
+};
+
+/*
+ * Take a clean folio off its mapping, so that reclaim can free it. The folio
+ * is locked and unmapped.
+ */
+static enum folio_free reclaim_folio_free(struct folio *folio, gfp_t gfp_mask,
+		struct mem_cgroup *target_memcg, unsigned int nr_pages)
+{
+	struct address_space *mapping = folio_mapping(folio);
+
+	/*
+	 * If the folio has buffers, try to free the buffer
+	 * mappings associated with this folio. If we succeed
+	 * we try to free the folio as well.
+	 *
+	 * We do this even if the folio is dirty.
+	 * filemap_release_folio() does not perform I/O, but it
+	 * is possible for a folio to have the dirty flag set,
+	 * but it is actually clean (all its buffers are clean).
+	 * This happens if the buffers were written out directly,
+	 * with bh_submit(). ext3 will do this, as well as
+	 * the blockdev mapping.  filemap_release_folio() will
+	 * discover that cleanness and will drop the buffers
+	 * and mark the folio clean - it can be freed.
+	 *
+	 * Rarely, folios can have buffers and no ->mapping.
+	 * These are the folios which were not successfully
+	 * invalidated in truncate_cleanup_folio().  We try to
+	 * drop those buffers here and if that worked, and the
+	 * folio is no longer mapped into process address space
+	 * (refcount == 1) it can be freed.  Otherwise, leave
+	 * the folio on the LRU so it is swappable.
+	 */
+	if (folio_needs_release(folio)) {
+		if (!filemap_release_folio(folio, gfp_mask))
+			return FOLIO_FREE_ACTIVATE;
+		if (!mapping && folio_ref_count(folio) == 1) {
+			folio_unlock(folio);
+			if (folio_put_testzero(folio))
+				return FOLIO_FREE_DONE;
 			/*
-			 * unmap_poisoned_folio() can't handle large
-			 * folio, just skip it. memory_failure() will
-			 * handle it if the UCE is triggered again.
+			 * rare race with speculative reference.
+			 * the speculative reference will free
+			 * this folio shortly, so we may
+			 * increment nr_reclaimed (and
+			 * leave it off the LRU).
 			 */
-			if (folio_test_large(folio))
-				goto keep_locked;
-
-			unmap_poisoned_folio(folio, folio_pfn(folio), false);
-			folio_unlock(folio);
-			folio_put(folio);
-			continue;
+			return FOLIO_FREE_RACED;
 		}
+	}
 
-		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+	if (folio_test_lazyfree(folio)) {
+		/* follow __remove_mapping for reference */
+		if (!folio_ref_freeze(folio, 1))
+			return FOLIO_FREE_KEEP;
+		/*
+		 * The folio has only one reference left, which is
+		 * from the isolation. After the caller puts the
+		 * folio back on the lru and drops the reference, the
+		 * folio will be freed anyway. It doesn't matter
+		 * which lru it goes on. So we don't bother checking
+		 * the dirty flag here.
+		 */
+		count_vm_events(PGLAZYFREED, nr_pages);
+		count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
+	} else if (!mapping || !__remove_mapping(mapping, folio, true,
+						 target_memcg))
+		return FOLIO_FREE_KEEP;
 
-		nr_pages = folio_nr_pages(folio);
+	folio_unlock(folio);
+	return FOLIO_FREE_DONE;
+}
 
-		/* Account the number of base pages */
-		sc->nr_scanned += nr_pages;
+/* Free a batch of folios that reclaim took off their mappings. */
+static void reclaim_folio_batch_free(struct folio_batch *free_folios)
+{
+	mem_cgroup_uncharge_folios(free_folios);
+	try_to_unmap_flush();
+	free_unref_folios(free_folios);
+}
 
-		if (unlikely(!folio_evictable(folio)))
+/*
+ * Add a folio that reclaim_folio_free() took off its mapping to a batch, and
+ * free the batch once it is full.
+ */
+static void reclaim_folio_batch_add(struct folio_batch *free_folios,
+		struct folio *folio)
+{
+	folio_unqueue_deferred_split(folio);
+	if (folio_batch_add(free_folios, folio) == 0)
+		reclaim_folio_batch_free(free_folios);
+}
+
+/*
+ * Activate a locked folio that reclaim does not swap out now. Returns false
+ * for a folio that is mlocked, which stays as it is.
+ */
+static bool reclaim_folio_activate(struct folio *folio, unsigned int nr_pages)
+{
+	/* Not a candidate for swapping, so reclaim swap space. */
+	if (folio_test_swapcache(folio) &&
+	    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
+		folio_free_swap(folio);
+	VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+	if (folio_test_mlocked(folio))
+		return false;
+	folio_set_active(folio);
+	count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
+	return true;
+}
+
+/*
+ * Number of staged folios that shrink_folio_list() collects before it flushes
+ * the TLB, unless an extension gives another, see staged_folios_default().
+ *
+ * The default is 1 in this tree: one flush for each folio, as the kernel did
+ * before it staged folios. The series that brought the staged loop collects
+ * 64. Here that is a policy among others, so that it can be compared with the
+ * kernel that does not batch, and with other sizes, on one kernel. An
+ * extension that is attached can give another default, see struct
+ * bpf_reclaim_ops.
+ */
+#define DEFAULT_STAGED_FOLIOS	1
+
+/*
+ * The size of a staged batch: that of the extension that is attached, if it
+ * gives one. A batch that is being collected follows a change at once.
+ */
+static unsigned int staged_folios_default(void)
+{
+	unsigned int batch;
+
+	if (reclaim_ext_on()) {
+		batch = READ_ONCE(reclaim_ext_batch);
+		if (batch)
+			return batch;
+	}
+	return DEFAULT_STAGED_FOLIOS;
+}
+
+struct staged_folios {
+	/* Locked folios, waiting for the TLB flush. */
+	struct list_head unflushed;
+	/* Unlocked folios, after the TLB flush (if required). */
+	struct list_head flushed;
+	/* Number of folios in the current batch. */
+	unsigned int nr_folios;
+};
+
+static bool staged_folios_empty(struct staged_folios *staged)
+{
+	return list_empty(&staged->unflushed) &&
+	       list_empty(&staged->flushed);
+}
+
+static void staged_folios_add(struct staged_folios *staged,
+		struct folio *folio, bool unmapped)
+{
+	if (unmapped && try_to_unmap_flush_pending()) {
+		/* Keep the folio locked until we flushed the TLB. */
+		list_add_tail(&folio->lru, &staged->unflushed);
+	} else {
+		folio_unlock(folio);
+		list_add_tail(&folio->lru, &staged->flushed);
+	}
+	staged->nr_folios++;
+}
+
+/* Flush the TLB and unlock the folios that waited for the flush. */
+static void staged_folios_flush(struct staged_folios *staged)
+{
+	struct folio *folio;
+
+	try_to_unmap_flush();
+	list_for_each_entry(folio, &staged->unflushed, lru)
+		folio_unlock(folio);
+	list_splice_tail_init(&staged->unflushed, &staged->flushed);
+}
+
+static struct folio *staged_folios_next(struct staged_folios *staged,
+		struct list_head *folio_list)
+{
+	struct folio *folio;
+
+	if (staged_folios_empty(staged))
+		return NULL;
+	/* Collect more folios until we have enough or there are no more. */
+	if (staged->nr_folios < staged_folios_default() &&
+	    !list_empty(folio_list))
+		return NULL;
+
+	/* Flush the TLB and unlock the folios that waited for the flush. */
+	staged_folios_flush(staged);
+
+	folio = list_first_entry(&staged->flushed, struct folio, lru);
+	list_del(&folio->lru);
+	/* We handed out all folios: start collecting again. */
+	if (list_empty(&staged->flushed))
+		staged->nr_folios = 0;
+	return folio;
+}
+
+/*
+ * One shrink_folio_list() call: its list, what its caller says about the
+ * scan, and what the call collects. The stages of the call work on it, and so
+ * does an extension that walks the list, see mm/bpf_reclaim.c.
+ */
+struct reclaim_list {
+	/* The folios that no stage has taken yet. */
+	struct list_head *folio_list;
+	struct pglist_data *pgdat;
+	struct scan_control *sc;
+	struct reclaim_stat *stat;
+	struct mem_cgroup *memcg;
+	bool ignore_references;
+	/* Folios that can be demoted are not reclaimed in this pass. */
+	bool do_demote_pass;
+	unsigned int nr_reclaimed;
+	/* Folios that are off their mappings and wait to be freed. */
+	struct folio_batch free_folios;
+	/* Folios that go back to the caller. */
+	struct list_head ret_folios;
+	struct list_head demote_folios;
+	struct staged_folios staged;
+	struct swap_io_ctx ctx;
+};
+
+/*
+ * Does the call keep folios locked besides the one that a stage works on? The
+ * staged batch has those that wait for their flush. An extension that walked
+ * the list, with the record @call, has those that it gave to its executors.
+ * @call is NULL in the instance of shrink_folio_list() that has no extension,
+ * which so has no code for one here.
+ */
+static __always_inline bool reclaim_list_holds(struct reclaim_list *l,
+					       struct reclaim_ext_call *call)
+{
+	if (!list_empty(&l->staged.unflushed))
+		return true;
+	return call && reclaim_ext_holds(call);
+}
+
+/*
+ * The loop of the kernel is about to wait, and it does not wait while other
+ * folios stay locked. It flushes the TLB and unlocks the staged batch. The
+ * folios that executors hold for an extension come back as well: the call
+ * joins here, and every folio of the call has ended when the join returns. A
+ * call that only has frames in "finish" does not join here: their folios are
+ * not locked.
+ */
+static __always_inline void reclaim_list_unlock(struct reclaim_list *l,
+						struct reclaim_ext_call *call)
+{
+	staged_folios_flush(&l->staged);
+	if (call && reclaim_ext_holds(call))
+		reclaim_ext_join(call);
+}
+
+/*
+ * Allocate swap space for a folio in stage (a). The stage of the kernel waits
+ * for a discard if it has to, with no other folio of the call locked. -EBUSY
+ * says that the allocation would wait, and that the stage has to give up its
+ * own folio first: for an extension, @ext, which leaves the folio, and for the
+ * stage of the kernel while an extension holds folios, see the join in
+ * reclaim_folio_prepare().
+ */
+static __always_inline int reclaim_folio_alloc_swap(struct reclaim_list *l,
+		struct folio *folio, bool ext, struct reclaim_ext_call *call)
+{
+	int ret;
+
+	if (ext)
+		return folio_alloc_swap(folio, false);
+	ret = folio_alloc_swap(folio, !reclaim_list_holds(l, call));
+	if (ret != -EBUSY)
+		return ret;
+	if (call && reclaim_ext_holds(call))
+		return -EBUSY;
+
+	/*
+	 * Don't wait for synchronous discard I/O while keeping other folios
+	 * locked: there is potential for deadlocks and long delays.
+	 */
+	staged_folios_flush(&l->staged);
+	return folio_alloc_swap(folio, true);
+}
+
+/*
+ * Stage (a) for a folio that is off the list: lock it, decide, add it to the
+ * swap cache and unmap it.
+ *
+ * Returns RECLAIM_STEP_STAGE for a folio that goes on to stage (c): it is
+ * locked, and *@unmappedp says whether this call unmapped it, so that its TLB
+ * flush may be pending. Any other step says how the folio ends, see
+ * reclaim_folio_settle(). *@nr_pagesp is the number of pages that the scan
+ * counts for the folio.
+ *
+ * Without @ext the stage waits where it has to, for writeback and for a
+ * discard, after it has flushed and unlocked the staged batch and has the
+ * folios back that an extension holds: @call is the record of the extension
+ * that walked the list before, or NULL. It drops a poisoned folio. A folio
+ * that it waited for, or that it unlocked to join, goes back on the list, and
+ * the stage tries it again.
+ *
+ * With @ext an extension has the folio, and holds other folios locked that
+ * are not in the staged batch. The stage neither waits nor takes the folio
+ * from its caller: where it would do either, it leaves the folio unlocked,
+ * RECLAIM_STEP_LEAVE, for the loop of shrink_folio_list(). The caller takes
+ * back what the stage counted for the folio, see reclaim_list_prepare(): up
+ * to there that is the folio as scanned, dirty, dirty and not queued, and
+ * congested, and nothing else.
+ */
+static __always_inline enum reclaim_step
+reclaim_folio_prepare(struct reclaim_list *l, struct folio *folio,
+		      unsigned int *nr_pagesp, bool *unmappedp, bool ext,
+		      struct reclaim_ext_call *call)
+{
+	struct list_head *folio_list = l->folio_list;
+	bool ignore_references = l->ignore_references;
+	enum folio_references references = FOLIOREF_RECLAIM;
+	struct pglist_data *pgdat = l->pgdat;
+	struct reclaim_stat *stat = l->stat;
+	struct scan_control *sc = l->sc;
+	struct address_space *mapping;
+	unsigned int nr_pages = 0;
+	enum reclaim_step step;
+	bool dirty, writeback;
+	bool unmapped = false;
+
+	if (!folio_trylock(folio))
+		goto keep;
+
+	if (folio_contain_hwpoisoned_page(folio)) {
+		/*
+		 * unmap_poisoned_folio() can't handle large
+		 * folio, just skip it. memory_failure() will
+		 * handle it if the UCE is triggered again.
+		 */
+		if (folio_test_large(folio))
+			goto keep_locked;
+		if (ext)
+			goto leave_locked;
+
+		unmap_poisoned_folio(folio, folio_pfn(folio), false);
+		folio_unlock(folio);
+		folio_put(folio);
+		step = RECLAIM_STEP_DONE;
+		goto out;
+	}
+
+	VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+
+	nr_pages = folio_nr_pages(folio);
+
+	/* Account the number of base pages */
+	sc->nr_scanned += nr_pages;
+
+	if (unlikely(!folio_evictable(folio)))
+		goto activate_locked;
+
+	if (!sc->may_unmap && folio_mapped(folio))
+		goto keep_locked;
+
+	/*
+	 * The number of dirty pages determines if a node is marked
+	 * reclaim_congested. kswapd will stall and start writing
+	 * folios if the tail of the LRU is all dirty unqueued folios.
+	 */
+	folio_check_dirty_writeback(folio, &dirty, &writeback);
+	if (dirty || writeback)
+		stat->nr_dirty += nr_pages;
+
+	if (dirty && !writeback)
+		stat->nr_unqueued_dirty += nr_pages;
+
+	/*
+	 * Treat this folio as congested if folios are cycling
+	 * through the LRU so quickly that the folios marked
+	 * for immediate reclaim are making it to the end of
+	 * the LRU a second time.
+	 */
+	if (writeback && folio_test_reclaim(folio))
+		stat->nr_congested += nr_pages;
+
+	/*
+	 * If a folio at the tail of the LRU is under writeback, there
+	 * are three cases to consider.
+	 *
+	 * 1) If reclaim is encountering an excessive number
+	 *    of folios under writeback and this folio has both
+	 *    the writeback and reclaim flags set, then it
+	 *    indicates that folios are being queued for I/O but
+	 *    are being recycled through the LRU before the I/O
+	 *    can complete. Waiting on the folio itself risks an
+	 *    indefinite stall if it is impossible to writeback
+	 *    the folio due to I/O error or disconnected storage
+	 *    so instead note that the LRU is being scanned too
+	 *    quickly and the caller can stall after the folio
+	 *    list has been processed.
+	 *
+	 * 2) Global or new memcg reclaim encounters a folio that is
+	 *    not marked for immediate reclaim, or the caller does not
+	 *    have __GFP_FS (or __GFP_IO if it's simply going to swap,
+	 *    not to fs), or the folio belongs to a mapping where
+	 *    waiting on writeback during reclaim may lead to a deadlock.
+	 *    In this case mark the folio for immediate reclaim and
+	 *    continue scanning.
+	 *
+	 *    Require may_enter_fs() because we would wait on fs, which
+	 *    may not have submitted I/O yet. And the loop driver might
+	 *    enter reclaim, and deadlock if it waits on a folio for
+	 *    which it is needed to do the write (loop masks off
+	 *    __GFP_IO|__GFP_FS for this reason); but more thought
+	 *    would probably show more reasons.
+	 *
+	 * 3) Legacy memcg encounters a folio that already has the
+	 *    reclaim flag set. memcg does not have any dirty folio
+	 *    throttling so we could easily OOM just because too many
+	 *    folios are in writeback and there is nothing else to
+	 *    reclaim. Wait for the writeback to complete.
+	 *
+	 * In cases 1) and 2) we activate the folios to get them out of
+	 * the way while we continue scanning for clean folios on the
+	 * inactive list and refilling from the active list. The
+	 * observation here is that waiting for disk writes is more
+	 * expensive than potentially causing reloads down the line.
+	 * Since they're marked for immediate reclaim, they won't put
+	 * memory pressure on the cache working set any longer than it
+	 * takes to write them to disk.
+	 */
+	if (folio_test_writeback(folio)) {
+		mapping = folio_mapping(folio);
+
+		/* Case 1 above */
+		if (current_is_kswapd() &&
+		    folio_test_reclaim(folio) &&
+		    test_bit(PGDAT_WRITEBACK, &pgdat->flags)) {
+			stat->nr_immediate += nr_pages;
 			goto activate_locked;
 
-		if (!sc->may_unmap && folio_mapped(folio))
-			goto keep_locked;
-
-		/*
-		 * The number of dirty pages determines if a node is marked
-		 * reclaim_congested. kswapd will stall and start writing
-		 * folios if the tail of the LRU is all dirty unqueued folios.
-		 */
-		folio_check_dirty_writeback(folio, &dirty, &writeback);
-		if (dirty || writeback)
-			stat->nr_dirty += nr_pages;
-
-		if (dirty && !writeback)
-			stat->nr_unqueued_dirty += nr_pages;
-
-		/*
-		 * Treat this folio as congested if folios are cycling
-		 * through the LRU so quickly that the folios marked
-		 * for immediate reclaim are making it to the end of
-		 * the LRU a second time.
-		 */
-		if (writeback && folio_test_reclaim(folio))
-			stat->nr_congested += nr_pages;
-
-		/*
-		 * If a folio at the tail of the LRU is under writeback, there
-		 * are three cases to consider.
-		 *
-		 * 1) If reclaim is encountering an excessive number
-		 *    of folios under writeback and this folio has both
-		 *    the writeback and reclaim flags set, then it
-		 *    indicates that folios are being queued for I/O but
-		 *    are being recycled through the LRU before the I/O
-		 *    can complete. Waiting on the folio itself risks an
-		 *    indefinite stall if it is impossible to writeback
-		 *    the folio due to I/O error or disconnected storage
-		 *    so instead note that the LRU is being scanned too
-		 *    quickly and the caller can stall after the folio
-		 *    list has been processed.
-		 *
-		 * 2) Global or new memcg reclaim encounters a folio that is
-		 *    not marked for immediate reclaim, or the caller does not
-		 *    have __GFP_FS (or __GFP_IO if it's simply going to swap,
-		 *    not to fs), or the folio belongs to a mapping where
-		 *    waiting on writeback during reclaim may lead to a deadlock.
-		 *    In this case mark the folio for immediate reclaim and
-		 *    continue scanning.
-		 *
-		 *    Require may_enter_fs() because we would wait on fs, which
-		 *    may not have submitted I/O yet. And the loop driver might
-		 *    enter reclaim, and deadlock if it waits on a folio for
-		 *    which it is needed to do the write (loop masks off
-		 *    __GFP_IO|__GFP_FS for this reason); but more thought
-		 *    would probably show more reasons.
-		 *
-		 * 3) Legacy memcg encounters a folio that already has the
-		 *    reclaim flag set. memcg does not have any dirty folio
-		 *    throttling so we could easily OOM just because too many
-		 *    folios are in writeback and there is nothing else to
-		 *    reclaim. Wait for the writeback to complete.
-		 *
-		 * In cases 1) and 2) we activate the folios to get them out of
-		 * the way while we continue scanning for clean folios on the
-		 * inactive list and refilling from the active list. The
-		 * observation here is that waiting for disk writes is more
-		 * expensive than potentially causing reloads down the line.
-		 * Since they're marked for immediate reclaim, they won't put
-		 * memory pressure on the cache working set any longer than it
-		 * takes to write them to disk.
-		 */
-		if (folio_test_writeback(folio)) {
-			mapping = folio_mapping(folio);
-
-			/* Case 1 above */
-			if (current_is_kswapd() &&
-			    folio_test_reclaim(folio) &&
-			    test_bit(PGDAT_WRITEBACK, &pgdat->flags)) {
-				stat->nr_immediate += nr_pages;
-				goto activate_locked;
-
-			/* Case 2 above */
-			} else if (writeback_throttling_sane(sc) ||
-			    !folio_test_reclaim(folio) ||
-			    !may_enter_fs(folio, sc->gfp_mask) ||
-			    (mapping &&
-			     mapping_writeback_may_deadlock_on_reclaim(mapping))) {
-				/*
-				 * This is slightly racy -
-				 * folio_end_writeback() might have
-				 * just cleared the reclaim flag, then
-				 * setting the reclaim flag here ends up
-				 * interpreted as the readahead flag - but
-				 * that does not matter enough to care.
-				 * What we do want is for this folio to
-				 * have the reclaim flag set next time
-				 * memcg reclaim reaches the tests above,
-				 * so it will then wait for writeback to
-				 * avoid OOM; and it's also appropriate
-				 * in global reclaim.
-				 */
-				folio_set_reclaim(folio);
-				stat->nr_writeback += nr_pages;
-				goto activate_locked;
-
-			/* Case 3 above */
-			} else {
-				folio_unlock(folio);
-				folio_wait_writeback(folio);
-				/* then go back and try same folio again */
-				list_add_tail(&folio->lru, folio_list);
-				continue;
-			}
-		}
-
-		if (!ignore_references)
-			references = folio_check_references(folio, sc);
-
-		switch (references) {
-		case FOLIOREF_ACTIVATE:
+		/* Case 2 above */
+		} else if (writeback_throttling_sane(sc) ||
+		    !folio_test_reclaim(folio) ||
+		    !may_enter_fs(folio, sc->gfp_mask) ||
+		    (mapping &&
+		     mapping_writeback_may_deadlock_on_reclaim(mapping))) {
+			/*
+			 * This is slightly racy -
+			 * folio_end_writeback() might have
+			 * just cleared the reclaim flag, then
+			 * setting the reclaim flag here ends up
+			 * interpreted as the readahead flag - but
+			 * that does not matter enough to care.
+			 * What we do want is for this folio to
+			 * have the reclaim flag set next time
+			 * memcg reclaim reaches the tests above,
+			 * so it will then wait for writeback to
+			 * avoid OOM; and it's also appropriate
+			 * in global reclaim.
+			 */
+			folio_set_reclaim(folio);
+			stat->nr_writeback += nr_pages;
 			goto activate_locked;
-		case FOLIOREF_KEEP:
-			stat->nr_ref_keep += nr_pages;
-			goto keep_locked;
-		case FOLIOREF_RECLAIM:
-			; /* try to reclaim the folio below */
-		}
 
-		/*
-		 * Before reclaiming the folio, try to relocate
-		 * its contents to another node.
-		 */
-		if (do_demote_pass &&
-		    (thp_migration_supported() || !folio_test_large(folio))) {
-			list_add(&folio->lru, &demote_folios);
+		/* Case 3 above */
+		} else {
+			if (ext)
+				goto leave_locked;
 			folio_unlock(folio);
-			continue;
+			/*
+			 * Don't wait for writeback while keeping
+			 * staged folios locked, or folios that an
+			 * extension holds.
+			 */
+			reclaim_list_unlock(l, call);
+			folio_wait_writeback(folio);
+			/* then go back and try same folio again */
+			list_add_tail(&folio->lru, folio_list);
+			step = RECLAIM_STEP_DONE;
+			goto out;
 		}
+	}
 
-		/*
-		 * Anonymous process memory has backing store?
-		 * Try to allocate it some swap space here.
-		 * Lazyfree folio could be freed directly
-		 */
-		if (folio_test_anon(folio) && folio_test_swapbacked(folio) &&
-				!folio_test_swapcache(folio)) {
-			int ret;
+	if (!ignore_references)
+		references = folio_check_references(folio, sc);
 
-			if (!(sc->gfp_mask & __GFP_IO))
-				goto keep_locked;
-			if (folio_maybe_dma_pinned(folio))
-				goto keep_locked;
-			if (folio_test_large(folio)) {
-				/* cannot split folio, skip it */
-				if (folio_expected_ref_count(folio) !=
-				    folio_ref_count(folio) - 1)
-					goto activate_locked;
-				/*
-				 * Split partially mapped folios right away.
-				 * We can free the unmapped pages without IO.
-				 */
-				if (data_race(!list_empty(&folio->_deferred_list) &&
-				    folio_test_partially_mapped(folio)) &&
-				    split_folio_to_list(folio, folio_list))
-					goto activate_locked;
-			}
-			ret = folio_alloc_swap(folio);
-			if (ret) {
-				int __maybe_unused order = folio_order(folio);
+	switch (references) {
+	case FOLIOREF_ACTIVATE:
+		goto activate_locked;
+	case FOLIOREF_KEEP:
+		stat->nr_ref_keep += nr_pages;
+		goto keep_locked;
+	case FOLIOREF_RECLAIM:
+		; /* try to reclaim the folio below */
+	}
 
-				if (!folio_test_large(folio))
-					goto activate_locked_split;
-				if (ret != -E2BIG)
-					goto activate_locked;
-				/* Fallback to swap normal pages */
-				if (split_folio_to_list(folio, folio_list))
-					goto activate_locked;
+	/*
+	 * Before reclaiming the folio, try to relocate
+	 * its contents to another node.
+	 */
+	if (l->do_demote_pass &&
+	    (thp_migration_supported() || !folio_test_large(folio))) {
+		step = RECLAIM_STEP_DEMOTE;
+		goto out;
+	}
+
+	/*
+	 * Anonymous process memory has backing store?
+	 * Try to allocate it some swap space here.
+	 * Lazyfree folio could be freed directly
+	 */
+	if (folio_test_anon(folio) && folio_test_swapbacked(folio) &&
+			!folio_test_swapcache(folio)) {
+		int ret;
+
+		if (!(sc->gfp_mask & __GFP_IO))
+			goto keep_locked;
+		if (folio_maybe_dma_pinned(folio))
+			goto keep_locked;
+		if (folio_test_large(folio)) {
+			/* cannot split folio, skip it */
+			if (folio_expected_ref_count(folio) !=
+			    folio_ref_count(folio) - 1)
+				goto activate_locked;
+			/*
+			 * Split partially mapped folios right away.
+			 * We can free the unmapped pages without IO.
+			 */
+			if (data_race(!list_empty(&folio->_deferred_list) &&
+			    folio_test_partially_mapped(folio)) &&
+			    split_folio_to_list(folio, folio_list))
+				goto activate_locked;
+		}
+		ret = reclaim_folio_alloc_swap(l, folio, ext, call);
+		if (ret) {
+			int __maybe_unused order = folio_order(folio);
+
+			if (ext && ret == -EBUSY)
+				goto leave_locked;
+			if (call && ret == -EBUSY)
+				goto join_locked;
+			if (!folio_test_large(folio))
+				goto activate_locked_split;
+			if (ret != -E2BIG)
+				goto activate_locked;
+			/* Fallback to swap normal pages */
+			if (split_folio_to_list(folio, folio_list))
+				goto activate_locked;
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
-				if (nr_pages >= HPAGE_PMD_NR) {
-					count_memcg_folio_events(folio,
-						THP_SWPOUT_FALLBACK, 1);
-					count_vm_event(THP_SWPOUT_FALLBACK);
-				}
-#endif
-				count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
-				if (folio_alloc_swap(folio))
-					goto activate_locked_split;
+			if (nr_pages >= HPAGE_PMD_NR) {
+				count_memcg_folio_events(folio,
+					THP_SWPOUT_FALLBACK, 1);
+				count_vm_event(THP_SWPOUT_FALLBACK);
 			}
+#endif
+			count_mthp_stat(order, MTHP_STAT_SWPOUT_FALLBACK);
+			ret = reclaim_folio_alloc_swap(l, folio, ext, call);
+			if (ext && ret == -EBUSY)
+				goto leave_locked;
+			if (call && ret == -EBUSY)
+				goto join_locked;
+			if (ret)
+				goto activate_locked_split;
+		}
+		/*
+		 * Normally the folio will be dirtied in unmap because
+		 * its pte should be dirty. A special case is MADV_FREE
+		 * page. The page's pte could have dirty bit cleared but
+		 * the folio's SwapBacked flag is still set because
+		 * clearing the dirty bit and SwapBacked flag has no
+		 * lock protected. For such folio, unmap will not set
+		 * dirty bit for it, so folio reclaim will not write the
+		 * folio out. This can cause data corruption when the
+		 * folio is swapped in later. Always setting the dirty
+		 * flag for the folio solves the problem.
+		 */
+		folio_mark_dirty(folio);
+	}
+
+	/*
+	 * If the folio was split above, the tail pages will make
+	 * their own pass through this function and be accounted
+	 * then.
+	 */
+	if ((nr_pages > 1) && !folio_test_large(folio)) {
+		sc->nr_scanned -= (nr_pages - 1);
+		nr_pages = 1;
+	}
+
+	/*
+	 * The folio is mapped into the page tables of one or more
+	 * processes. Try to unmap it here.
+	 */
+	if (folio_mapped(folio)) {
+		enum ttu_flags flags = TTU_BATCH_FLUSH;
+		bool was_swapbacked = folio_test_swapbacked(folio);
+
+		if (folio_test_pmd_mappable(folio))
+			flags |= TTU_SPLIT_HUGE_PMD;
+		/*
+		 * Without TTU_SYNC, try_to_unmap will only begin to
+		 * hold PTL from the first present PTE within a large
+		 * folio. Some initial PTEs might be skipped due to
+		 * races with parallel PTE writes in which PTEs can be
+		 * cleared temporarily before being written new present
+		 * values. This will lead to a large folio is still
+		 * mapped while some subpages have been partially
+		 * unmapped after try_to_unmap; TTU_SYNC helps
+		 * try_to_unmap acquire PTL from the first PTE,
+		 * eliminating the influence of temporary PTE values.
+		 */
+		if (folio_test_large(folio))
+			flags |= TTU_SYNC;
+
+		try_to_unmap(folio, flags);
+		unmapped = true;
+		if (folio_mapped(folio)) {
+			stat->nr_unmap_fail += nr_pages;
+			if (!was_swapbacked &&
+			    folio_test_swapbacked(folio))
+				stat->nr_lazyfree_fail += nr_pages;
+		}
+	}
+
+	step = RECLAIM_STEP_STAGE;
+	goto out;
+
+join_locked:
+	/*
+	 * The swap allocation would wait for a discard, and an extension holds
+	 * folios locked. They come back at the join, which writes folios, runs
+	 * code of the extension and waits for executors. So the stage gives up
+	 * its own folio first, as where it waits for writeback: it unlocks the
+	 * folio, joins, and tries the same folio again. Nothing is held then,
+	 * and the allocation waits for the discard. The folio is counted as
+	 * scanned when the stage has it again.
+	 */
+	folio_unlock(folio);
+	sc->nr_scanned -= nr_pages;
+	reclaim_list_unlock(l, call);
+	list_add_tail(&folio->lru, folio_list);
+	step = RECLAIM_STEP_DONE;
+	goto out;
+leave_locked:
+	folio_unlock(folio);
+	step = RECLAIM_STEP_LEAVE;
+	goto out;
+activate_locked_split:
+	/*
+	 * The tail pages that are failed to add into swap cache
+	 * reach here.  Fixup nr_scanned and nr_pages.
+	 */
+	if (nr_pages > 1) {
+		sc->nr_scanned -= (nr_pages - 1);
+		nr_pages = 1;
+	}
+activate_locked:
+	step = RECLAIM_STEP_ACTIVATE;
+	goto out;
+keep_locked:
+	step = RECLAIM_STEP_KEEP_LOCKED;
+	goto out;
+keep:
+	step = RECLAIM_STEP_KEEP;
+out:
+	*nr_pagesp = nr_pages;
+	*unmappedp = unmapped;
+	return step;
+}
+
+/*
+ * Stage (c) for a folio whose TLB flush is done: check it again, write it out
+ * if it is dirty, and say how it ends, see reclaim_folio_settle(). @locked
+ * says that the folio stayed locked since stage (a). *@nr_pagesp is the number
+ * of pages that the scan counts for the folio.
+ */
+static __always_inline enum reclaim_step
+reclaim_folio_reclaim(struct reclaim_list *l, struct folio *folio,
+		      unsigned int *nr_pagesp, bool locked)
+{
+	struct list_head *folio_list = l->folio_list;
+	unsigned int nr_pages = *nr_pagesp;
+	struct scan_control *sc = l->sc;
+	enum reclaim_step step;
+	enum folio_write written;
+
+	if (!locked && !folio_trylock(folio))
+		goto keep;
+
+	/*
+	 * We failed to unmap the folio, or it was mapped again while it
+	 * was unlocked.
+	 */
+	if (folio_mapped(folio))
+		goto activate_locked;
+	/*
+	 * While the folio was unlocked, writeback might have started, or
+	 * it might have been poisoned.
+	 */
+	if (folio_test_writeback(folio) ||
+	    folio_contain_hwpoisoned_page(folio))
+		goto keep_locked;
+
+	/*
+	 * Folio is unmapped now so it cannot be newly pinned anymore.
+	 * No point in trying to reclaim folio if it is pinned.
+	 * Furthermore we don't want to reclaim underlying fs metadata
+	 * if the folio is pinned and thus potentially modified by the
+	 * pinning process as that may upset the filesystem.
+	 */
+	if (folio_maybe_dma_pinned(folio))
+		goto activate_locked;
+
+	if (folio_test_dirty(folio)) {
+		if (folio_is_file_lru(folio)) {
 			/*
-			 * Normally the folio will be dirtied in unmap because
-			 * its pte should be dirty. A special case is MADV_FREE
-			 * page. The page's pte could have dirty bit cleared but
-			 * the folio's SwapBacked flag is still set because
-			 * clearing the dirty bit and SwapBacked flag has no
-			 * lock protected. For such folio, unmap will not set
-			 * dirty bit for it, so folio reclaim will not write the
-			 * folio out. This can cause data corruption when the
-			 * folio is swapped in later. Always setting the dirty
-			 * flag for the folio solves the problem.
+			 * Immediately reclaim when written back.
+			 * Similar in principle to folio_deactivate()
+			 * except we already have the folio isolated
+			 * and know it's dirty
 			 */
-			folio_mark_dirty(folio);
+			node_stat_mod_folio(folio, NR_VMSCAN_IMMEDIATE,
+					nr_pages);
+			if (!folio_test_reclaim(folio))
+				folio_set_reclaim(folio);
+
+			goto activate_locked;
 		}
 
+		if (!may_enter_fs(folio, sc->gfp_mask))
+			goto keep_locked;
+		if (!sc->may_writepage)
+			goto keep_locked;
+
+		written = reclaim_folio_write(&l->ctx, folio, folio_list);
 		/*
-		 * If the folio was split above, the tail pages will make
-		 * their own pass through this function and be accounted
-		 * then.
+		 * If shmem folio is split when writeback to swap,
+		 * the tail pages will make their own pass through
+		 * this function and be accounted then.
 		 */
-		if ((nr_pages > 1) && !folio_test_large(folio)) {
+		if (nr_pages > 1 && !folio_test_large(folio)) {
 			sc->nr_scanned -= (nr_pages - 1);
 			nr_pages = 1;
 		}
-
-		/*
-		 * The folio is mapped into the page tables of one or more
-		 * processes. Try to unmap it here.
-		 */
-		if (folio_mapped(folio)) {
-			enum ttu_flags flags = TTU_BATCH_FLUSH;
-			bool was_swapbacked = folio_test_swapbacked(folio);
-
-			if (folio_test_pmd_mappable(folio))
-				flags |= TTU_SPLIT_HUGE_PMD;
-			/*
-			 * Without TTU_SYNC, try_to_unmap will only begin to
-			 * hold PTL from the first present PTE within a large
-			 * folio. Some initial PTEs might be skipped due to
-			 * races with parallel PTE writes in which PTEs can be
-			 * cleared temporarily before being written new present
-			 * values. This will lead to a large folio is still
-			 * mapped while some subpages have been partially
-			 * unmapped after try_to_unmap; TTU_SYNC helps
-			 * try_to_unmap acquire PTL from the first PTE,
-			 * eliminating the influence of temporary PTE values.
-			 */
-			if (folio_test_large(folio))
-				flags |= TTU_SYNC;
-
-			try_to_unmap(folio, flags);
-			/*
-			 * Flush deferred writable TLB entries before we could
-			 * drop the folio lock and others could start writeback.
-			 */
-			if (folio_test_dirty(folio))
-				try_to_unmap_flush_dirty();
-			if (folio_mapped(folio)) {
-				stat->nr_unmap_fail += nr_pages;
-				if (!was_swapbacked &&
-				    folio_test_swapbacked(folio))
-					stat->nr_lazyfree_fail += nr_pages;
-				goto activate_locked;
-			}
-		}
-
-		/*
-		 * Folio is unmapped now so it cannot be newly pinned anymore.
-		 * No point in trying to reclaim folio if it is pinned.
-		 * Furthermore we don't want to reclaim underlying fs metadata
-		 * if the folio is pinned and thus potentially modified by the
-		 * pinning process as that may upset the filesystem.
-		 */
-		if (folio_maybe_dma_pinned(folio))
-			goto activate_locked;
-
-		mapping = folio_mapping(folio);
-		if (folio_test_dirty(folio)) {
-			if (folio_is_file_lru(folio)) {
-				/*
-				 * Immediately reclaim when written back.
-				 * Similar in principle to folio_deactivate()
-				 * except we already have the folio isolated
-				 * and know it's dirty
-				 */
-				node_stat_mod_folio(folio, NR_VMSCAN_IMMEDIATE,
-						nr_pages);
-				if (!folio_test_reclaim(folio))
-					folio_set_reclaim(folio);
-
-				goto activate_locked;
-			}
-
-			if (!may_enter_fs(folio, sc->gfp_mask))
-				goto keep_locked;
-			if (!sc->may_writepage)
-				goto keep_locked;
-
-			switch (pageout(&ctx, mapping, folio, folio_list)) {
-			case PAGE_KEEP:
-				goto keep_locked;
-			case PAGE_ACTIVATE:
-				/*
-				 * If shmem folio is split when writeback to swap,
-				 * the tail pages will make their own pass through
-				 * this function and be accounted then.
-				 */
-				if (nr_pages > 1 && !folio_test_large(folio)) {
-					sc->nr_scanned -= (nr_pages - 1);
-					nr_pages = 1;
-				}
-				goto activate_locked;
-			case PAGE_SUCCESS:
-				if (nr_pages > 1 && !folio_test_large(folio)) {
-					sc->nr_scanned -= (nr_pages - 1);
-					nr_pages = 1;
-				}
-				if (folio_test_writeback(folio))
-					goto keep;
-				if (folio_test_dirty(folio))
-					goto keep;
-
-				/*
-				 * A synchronous write - probably a ramdisk.  Go
-				 * ahead and try to reclaim the folio.
-				 */
-				if (!folio_trylock(folio))
-					goto keep;
-				if (folio_test_dirty(folio) ||
-				    folio_test_writeback(folio))
-					goto keep_locked;
-				mapping = folio_mapping(folio);
-				fallthrough;
-			case PAGE_CLEAN:
-				; /* try to free the folio below */
-			}
-		}
-
-		/*
-		 * If the folio has buffers, try to free the buffer
-		 * mappings associated with this folio. If we succeed
-		 * we try to free the folio as well.
-		 *
-		 * We do this even if the folio is dirty.
-		 * filemap_release_folio() does not perform I/O, but it
-		 * is possible for a folio to have the dirty flag set,
-		 * but it is actually clean (all its buffers are clean).
-		 * This happens if the buffers were written out directly,
-		 * with bh_submit(). ext3 will do this, as well as
-		 * the blockdev mapping.  filemap_release_folio() will
-		 * discover that cleanness and will drop the buffers
-		 * and mark the folio clean - it can be freed.
-		 *
-		 * Rarely, folios can have buffers and no ->mapping.
-		 * These are the folios which were not successfully
-		 * invalidated in truncate_cleanup_folio().  We try to
-		 * drop those buffers here and if that worked, and the
-		 * folio is no longer mapped into process address space
-		 * (refcount == 1) it can be freed.  Otherwise, leave
-		 * the folio on the LRU so it is swappable.
-		 */
-		if (folio_needs_release(folio)) {
-			if (!filemap_release_folio(folio, sc->gfp_mask))
-				goto activate_locked;
-			if (!mapping && folio_ref_count(folio) == 1) {
-				folio_unlock(folio);
-				if (folio_put_testzero(folio))
-					goto free_it;
-				else {
-					/*
-					 * rare race with speculative reference.
-					 * the speculative reference will free
-					 * this folio shortly, so we may
-					 * increment nr_reclaimed here (and
-					 * leave it off the LRU).
-					 */
-					nr_reclaimed += nr_pages;
-					continue;
-				}
-			}
-		}
-
-		if (folio_test_lazyfree(folio)) {
-			/* follow __remove_mapping for reference */
-			if (!folio_ref_freeze(folio, 1))
-				goto keep_locked;
-			/*
-			 * The folio has only one reference left, which is
-			 * from the isolation. After the caller puts the
-			 * folio back on the lru and drops the reference, the
-			 * folio will be freed anyway. It doesn't matter
-			 * which lru it goes on. So we don't bother checking
-			 * the dirty flag here.
-			 */
-			count_vm_events(PGLAZYFREED, nr_pages);
-			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
-		} else if (!mapping || !__remove_mapping(mapping, folio, true,
-							 sc->target_mem_cgroup))
+		switch (written) {
+		case FOLIO_WRITE_KEEP:
+		case FOLIO_WRITE_REDIRTIED:
 			goto keep_locked;
+		case FOLIO_WRITE_ACTIVATE:
+			goto activate_locked;
+		case FOLIO_WRITE_PENDING:
+			goto keep;
+		case FOLIO_WRITE_CLEAN:
+			; /* try to free the folio below */
+		}
+	}
 
+	step = RECLAIM_STEP_FREE;
+	goto out;
+
+activate_locked:
+	step = RECLAIM_STEP_ACTIVATE;
+	goto out;
+keep_locked:
+	step = RECLAIM_STEP_KEEP_LOCKED;
+	goto out;
+keep:
+	step = RECLAIM_STEP_KEEP;
+out:
+	*nr_pagesp = nr_pages;
+	return step;
+}
+
+/*
+ * End a folio as @step says, without the lists and the counts of its scan:
+ * take a clean folio off its mapping, activate, unlock. Any task that has the
+ * folio can do this. Returns what the scan of the folio has to account, see
+ * reclaim_list_account().
+ */
+static __always_inline enum reclaim_done
+reclaim_folio_end(struct folio *folio, enum reclaim_step step, gfp_t gfp_mask,
+		  struct mem_cgroup *target_memcg, unsigned int nr_pages)
+{
+	enum reclaim_done done;
+
+	switch (step) {
+	case RECLAIM_STEP_FREE:
+		switch (reclaim_folio_free(folio, gfp_mask, target_memcg,
+					   nr_pages)) {
+		case FOLIO_FREE_DONE:
+			return RECLAIM_DONE_FREED;
+		case FOLIO_FREE_RACED:
+			return RECLAIM_DONE_RACED;
+		case FOLIO_FREE_ACTIVATE:
+			goto activate_locked;
+		case FOLIO_FREE_KEEP:
+			goto keep_locked;
+		}
+		fallthrough;
+	case RECLAIM_STEP_ACTIVATE:
+activate_locked:
+		if (reclaim_folio_activate(folio, nr_pages)) {
+			/* The LRU of the folio, read before the unlock. */
+			done = RECLAIM_DONE_ACTIVATED_ANON;
+			if (folio_is_file_lru(folio))
+				done = RECLAIM_DONE_ACTIVATED_FILE;
+			folio_unlock(folio);
+			return done;
+		}
+		fallthrough;
+	case RECLAIM_STEP_KEEP_LOCKED:
+keep_locked:
 		folio_unlock(folio);
-free_it:
+		fallthrough;
+	default:
+		return RECLAIM_DONE_KEPT;
+	}
+}
+
+/*
+ * Account a folio that reclaim_folio_end() ended to its scan: count it, and
+ * put it where the scan frees it or gives it back to its caller.
+ */
+static __always_inline void
+reclaim_folio_account(struct reclaim_list *l, struct folio *folio,
+		      enum reclaim_done done, unsigned int nr_pages)
+{
+	bool file;
+
+	switch (done) {
+	case RECLAIM_DONE_FREED:
 		/*
 		 * Folio may get swapped out as a whole, need to account
 		 * all pages in it.
 		 */
-		nr_reclaimed += nr_pages;
-
-		folio_unqueue_deferred_split(folio);
-		if (folio_batch_add(&free_folios, folio) == 0) {
-			mem_cgroup_uncharge_folios(&free_folios);
-			try_to_unmap_flush();
-			free_unref_folios(&free_folios);
-		}
-		continue;
-
-activate_locked_split:
-		/*
-		 * The tail pages that are failed to add into swap cache
-		 * reach here.  Fixup nr_scanned and nr_pages.
-		 */
-		if (nr_pages > 1) {
-			sc->nr_scanned -= (nr_pages - 1);
-			nr_pages = 1;
-		}
-activate_locked:
-		/* Not a candidate for swapping, so reclaim swap space. */
-		if (folio_test_swapcache(folio) &&
-		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
-			folio_free_swap(folio);
-		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
-		if (!folio_test_mlocked(folio)) {
-			int type = folio_is_file_lru(folio);
-			folio_set_active(folio);
-			stat->nr_activate[type] += nr_pages;
-			count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
-		}
-keep_locked:
-		folio_unlock(folio);
-keep:
-		list_add(&folio->lru, &ret_folios);
+		l->nr_reclaimed += nr_pages;
+		reclaim_folio_batch_add(&l->free_folios, folio);
+		return;
+	case RECLAIM_DONE_RACED:
+		l->nr_reclaimed += nr_pages;
+		return;
+	case RECLAIM_DONE_ACTIVATED_ANON:
+	case RECLAIM_DONE_ACTIVATED_FILE:
+		file = done == RECLAIM_DONE_ACTIVATED_FILE;
+		l->stat->nr_activate[file] += nr_pages;
+		fallthrough;
+	case RECLAIM_DONE_KEPT:
+		list_add(&folio->lru, &l->ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
 	}
+}
+
+/*
+ * A stage is done with a folio and does not pass it on: do what @step says.
+ * This is the end of the folio in this call, but for a folio that is to be
+ * demoted.
+ */
+static __always_inline void
+reclaim_folio_settle(struct reclaim_list *l, struct folio *folio,
+		     enum reclaim_step step, unsigned int nr_pages)
+{
+	struct scan_control *sc = l->sc;
+
+	switch (step) {
+	case RECLAIM_STEP_DONE:
+		return;
+	case RECLAIM_STEP_DEMOTE:
+		list_add(&folio->lru, &l->demote_folios);
+		folio_unlock(folio);
+		return;
+	default:
+		reclaim_folio_account(l, folio,
+				      reclaim_folio_end(folio, step, sc->gfp_mask,
+							sc->target_mem_cgroup,
+							nr_pages),
+				      nr_pages);
+	}
+}
+
+#if RECLAIM_EXT
+/*
+ * What follows is for an extension that walks the list of a
+ * shrink_folio_list() call in place of the loop of the kernel, see
+ * mm/bpf_reclaim.c. It runs in the scanning task, between the entry of the
+ * extension and its return or at the join of the call, but for
+ * reclaim_folio_finish(), which any task calls that has the folio.
+ */
+
+/* Take the folio off the list that the loop of the kernel would take next. */
+struct folio *reclaim_list_next(struct reclaim_list *l)
+{
+	struct folio *folio;
+
+	if (list_empty(l->folio_list))
+		return NULL;
+	folio = lru_to_folio(l->folio_list);
+	list_del(&folio->lru);
+	return folio;
+}
+
+/*
+ * Does an extension get this folio after stage (a)? It gets what stage (c)
+ * would write: an anonymous folio in the swap cache that is dirty and not
+ * mapped any more, in a scan that may write. The folio is locked since stage
+ * (a) checked it for writeback, and the extension keeps it locked across the
+ * flush, so it stays as it is now.
+ *
+ * It does not get a folio that has PG_waiters set: a task waits for the folio,
+ * or the flag is left from an earlier wait, see folio_wake_bit(). The loop of
+ * the kernel unlocks such a folio after the flush, which wakes the task and
+ * clears the flag. So PG_waiters is clear on every folio that an extension
+ * keeps locked, and a flag that is set later says that a task came to wait
+ * for the folio in that time, see reclaim_ext_yields() in mm/bpf_reclaim.c.
+ */
+static bool reclaim_ext_takes(struct folio *folio, struct scan_control *sc)
+{
+	return folio_test_anon(folio) && folio_test_swapcache(folio) &&
+	       !folio_mapped(folio) && folio_test_dirty(folio) &&
+	       !folio_maybe_dma_pinned(folio) && !folio_test_waiters(folio) &&
+	       may_enter_fs(folio, sc->gfp_mask) && sc->may_writepage;
+}
+
+/*
+ * Stage (a) for a folio that the extension has, without the flush. The caller
+ * flushes once for all the folios that it prepares, with try_to_unmap_flush().
+ *
+ * Returns true if the extension takes the folio from here, see
+ * reclaim_ext_takes(): it is locked, and it has a write to do. Otherwise *@step
+ * says what the kernel does with it: how it ends, see reclaim_folio_finish(),
+ * that it goes on to stage (c) or to its demotion, see reclaim_list_pass(), or
+ * that the stage left it for the loop of the kernel, see reclaim_list_leave().
+ */
+bool reclaim_list_prepare(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_step *step)
+{
+	struct reclaim_stat *stat = l->stat;
+	unsigned long nr_scanned = l->sc->nr_scanned;
+	/* What the stage counts before it can leave a folio, and no more. */
+	unsigned int nr_dirty = stat->nr_dirty;
+	unsigned int nr_unqueued_dirty = stat->nr_unqueued_dirty;
+	unsigned int nr_congested = stat->nr_congested;
+	unsigned int nr_pages;
+	bool unmapped;
+
+	*step = reclaim_folio_prepare(l, folio, &nr_pages, &unmapped, true, NULL);
+	if (*step == RECLAIM_STEP_LEAVE) {
+		/* The loop of the kernel counts the folio when it takes it. */
+		l->sc->nr_scanned = nr_scanned;
+		stat->nr_dirty = nr_dirty;
+		stat->nr_unqueued_dirty = nr_unqueued_dirty;
+		stat->nr_congested = nr_congested;
+	}
+	return *step == RECLAIM_STEP_STAGE && reclaim_ext_takes(folio, l->sc);
+}
+
+/*
+ * The extension puts a folio back that no stage has seen. The scan has looked
+ * at the folio all the same, and counts it as scanned, as stage (a) does for
+ * a folio that it locks and keeps.
+ */
+void reclaim_list_scanned(struct reclaim_list *l, struct folio *folio)
+{
+	l->sc->nr_scanned += folio_nr_pages(folio);
+}
+
+/*
+ * A folio that stage (a) did not give to the extension goes on in the kernel:
+ * @step is what reclaim_list_prepare() said, RECLAIM_STEP_STAGE or
+ * RECLAIM_STEP_DEMOTE. The extension has flushed the TLB and unlocked the
+ * folio. A folio for stage (c) joins the staged batch as one that is flushed,
+ * and the loop of the kernel takes it from there. A folio that is to be
+ * demoted waits with the others for the end of the loop.
+ */
+void reclaim_list_pass(struct reclaim_list *l, struct folio *folio,
+		       enum reclaim_step step)
+{
+	if (step == RECLAIM_STEP_DEMOTE) {
+		list_add(&folio->lru, &l->demote_folios);
+		return;
+	}
+	list_add_tail(&folio->lru, &l->staged.flushed);
+	l->staged.nr_folios++;
+}
+
+/*
+ * Stage (c) for a folio that the extension kept locked since stage (a) and
+ * did not write: the checks of the stage, the write, and the end.
+ */
+void reclaim_list_reclaim(struct reclaim_list *l, struct folio *folio)
+{
+	unsigned int nr_pages = folio_nr_pages(folio);
+	enum reclaim_step step;
+
+	step = reclaim_folio_reclaim(l, folio, &nr_pages, true);
+	reclaim_folio_settle(l, folio, step, nr_pages);
+}
+
+/*
+ * The extension leaves @folios to the loop of the kernel as it took them off
+ * the list. The folio that it took last is at the head of @folios, so the loop
+ * takes them in the order in which the extension did.
+ */
+void reclaim_list_leave(struct reclaim_list *l, struct list_head *folios)
+{
+	list_splice_tail_init(folios, l->folio_list);
+}
+
+/*
+ * reclaim_folio_activate() for a folio that is not locked. The folio is off
+ * the LRU, and its scan has a reference to it: nothing else moves it between
+ * the lists of the LRU or changes its memcg, so PG_active and the count are
+ * the caller's without the lock. The swap space of the folio is not: both
+ * mem_cgroup_swap_full() and folio_free_swap() need the lock. So the folio
+ * keeps its swap space here.
+ */
+static enum reclaim_done reclaim_folio_activate_unlocked(struct folio *folio,
+		unsigned int nr_pages)
+{
+	VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+	if (folio_test_mlocked(folio))
+		return RECLAIM_DONE_KEPT;
+	folio_set_active(folio);
+	count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
+	if (folio_is_file_lru(folio))
+		return RECLAIM_DONE_ACTIVATED_FILE;
+	return RECLAIM_DONE_ACTIVATED_ANON;
+}
+
+/*
+ * reclaim_folio_end(), for the task of an extension that ends a folio. It
+ * also ends a folio that is not locked, with the two steps that are for an
+ * extension alone.
+ *
+ * RECLAIM_STEP_WRITTEN is a folio that its write left clean and unlocked, see
+ * reclaim_folio_written_unlock(). This does what the loop of
+ * shrink_folio_list() does after such a write, see reclaim_folio_written():
+ * it locks the folio if it can at once, checks that the folio is still clean,
+ * and frees it. A task may have locked the folio since the write, or mapped
+ * it again from the swap cache. Such a folio is kept: here, or where
+ * __remove_mapping() finds the references of that task.
+ *
+ * RECLAIM_STEP_ACTIVATE_UNLOCKED is a folio that is not locked and is to be
+ * activated. It is activated under the lock if that can be taken at once, as
+ * every other folio, and without the lock otherwise, see
+ * reclaim_folio_activate_unlocked().
+ */
+enum reclaim_done reclaim_folio_finish(struct folio *folio,
+		enum reclaim_step step, gfp_t gfp_mask,
+		struct mem_cgroup *target_memcg, unsigned int nr_pages)
+{
+	switch (step) {
+	case RECLAIM_STEP_WRITTEN:
+		if (!folio_trylock(folio))
+			return RECLAIM_DONE_KEPT;
+		step = RECLAIM_STEP_FREE;
+		if (folio_test_dirty(folio) || folio_test_writeback(folio))
+			step = RECLAIM_STEP_KEEP_LOCKED;
+		break;
+	case RECLAIM_STEP_ACTIVATE_UNLOCKED:
+		if (!folio_trylock(folio))
+			return reclaim_folio_activate_unlocked(folio, nr_pages);
+		step = RECLAIM_STEP_ACTIVATE;
+		break;
+	default:
+		break;
+	}
+	return reclaim_folio_end(folio, step, gfp_mask, target_memcg, nr_pages);
+}
+
+/* reclaim_folio_account(), for a folio that reclaim_folio_finish() ended. */
+void reclaim_list_account(struct reclaim_list *l, struct folio *folio,
+			  enum reclaim_done done, unsigned int nr_pages)
+{
+	reclaim_folio_account(l, folio, done, nr_pages);
+}
+
+/*
+ * Enter the extension with the list of the call, before the loop of the
+ * kernel.
+ */
+static noinline void reclaim_ext_enter(struct reclaim_ext_call *call,
+				       struct reclaim_list *l)
+{
+	struct scan_control *sc = l->sc;
+
+	if (current_is_kswapd())
+		call->list.why = BPF_RECLAIM_KSWAPD;
+	else if (sc->proactive)
+		call->list.why = BPF_RECLAIM_PROACTIVE;
+	/* reclaim_pages() is the only scan without demotion. */
+	else if (sc->no_demotion)
+		call->list.why = BPF_RECLAIM_OTHER;
+	else if (cgroup_reclaim(sc))
+		call->list.why = BPF_RECLAIM_MEMCG;
+	else
+		call->list.why = BPF_RECLAIM_DIRECT;
+	call->list.scan = sc->ext_scan;
+	call->l = l;
+	call->target = sc->target_mem_cgroup;
+	call->gfp_mask = sc->gfp_mask;
+	call->ctx = &l->ctx;
+	call->folio_list = l->folio_list;
+	reclaim_ext_list(call);
+}
+#else
+static inline void reclaim_ext_enter(struct reclaim_ext_call *call,
+				     struct reclaim_list *l)
+{
+}
+#endif /* RECLAIM_EXT */
+
+/*
+ * The body of shrink_folio_list(). @ext is the record of an extension that
+ * walks the list, or NULL. It is a constant in each of the two instances, see
+ * shrink_folio_list(): the one without an extension has no call into it.
+ */
+static __always_inline unsigned int
+__shrink_folio_list(struct list_head *folio_list, struct pglist_data *pgdat,
+		    struct scan_control *sc, struct reclaim_stat *stat,
+		    bool ignore_references, struct mem_cgroup *memcg,
+		    struct reclaim_ext_call *ext)
+{
+	struct reclaim_list l;
+	unsigned int nr_demoted = 0;
+	unsigned int pgactivate = 0;
+	unsigned long nr_scanned = sc->nr_scanned;
+
+	l.folio_list = folio_list;
+	l.pgdat = pgdat;
+	l.sc = sc;
+	l.stat = stat;
+	l.memcg = memcg;
+	l.ignore_references = ignore_references;
+	l.nr_reclaimed = 0;
+	folio_batch_init(&l.free_folios);
+	INIT_LIST_HEAD(&l.ret_folios);
+	INIT_LIST_HEAD(&l.demote_folios);
+	INIT_LIST_HEAD(&l.staged.unflushed);
+	INIT_LIST_HEAD(&l.staged.flushed);
+	l.staged.nr_folios = 0;
+	l.ctx = (struct swap_io_ctx){};
+	memset(stat, 0, sizeof(*stat));
+	cond_resched();
+	l.do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
+
+retry:
+	/*
+	 * An extension walks the list first. The loop below takes the folios
+	 * that it leaves on the list, and those that it gives to the kernel.
+	 * The extension is entered again for the folios that could not be
+	 * demoted, which are the list of the second pass.
+	 */
+	if (ext)
+		reclaim_ext_enter(ext, &l);
+
+	/*
+	 * We take folios from folio_list to pre-process them (lock, check,
+	 * unmap). Then, they move to the staged(unflushed) list, from where
+	 * they move to the staged(flushed) list after a batched TLB flush
+	 * and after unlocking them. If no TLB flush is pending for a folio,
+	 * it moves to the staged(flushed) list directly.
+	 *
+	 * We then take folios from the staged(flushed) list to actually
+	 * reclaim them, or to activate them if they are still mapped.
+	 *
+	 * So we pre-process folios from folio_list until we collected a batch
+	 * of staged folios, or until there are no more folios to
+	 * pre-process. Then, we perform a single TLB flush and reclaim all
+	 * folios of that batch, before we pre-process more folios.
+	 *
+	 * Once all lists are empty, we are done.
+	 */
+	while (!list_empty(folio_list) || !staged_folios_empty(&l.staged)) {
+		enum reclaim_step step;
+		unsigned int nr_pages;
+		struct folio *folio;
+		bool unmapped;
+
+		cond_resched();
+
+		folio = staged_folios_next(&l.staged, folio_list);
+		if (folio) {
+			nr_pages = folio_nr_pages(folio);
+			step = reclaim_folio_reclaim(&l, folio, &nr_pages, false);
+		} else {
+			folio = lru_to_folio(folio_list);
+			list_del(&folio->lru);
+
+			step = reclaim_folio_prepare(&l, folio, &nr_pages,
+						     &unmapped, false, ext);
+			if (step == RECLAIM_STEP_STAGE) {
+				staged_folios_add(&l.staged, folio, unmapped);
+				continue;
+			}
+		}
+		reclaim_folio_settle(&l, folio, step, nr_pages);
+	}
 	/* 'folio_list' is always empty here */
 
+	/*
+	 * The folios that an extension gave to its executors come back. This is
+	 * the join of the call. It is before the demotion, so a second pass has
+	 * a join of its own. The loop joins earlier where it has to wait, see
+	 * reclaim_list_unlock().
+	 */
+	if (ext && ext->open)
+		reclaim_ext_join(ext);
+
 	/* Migrate folios selected for demotion */
-	nr_demoted = demote_folio_list(&demote_folios, pgdat, memcg);
-	nr_reclaimed += nr_demoted;
+	nr_demoted = demote_folio_list(&l.demote_folios, pgdat, memcg);
+	l.nr_reclaimed += nr_demoted;
 	stat->nr_demoted += nr_demoted;
 	/* Folios that could not be demoted are still in @demote_folios */
-	if (!list_empty(&demote_folios)) {
+	if (!list_empty(&l.demote_folios)) {
 		/* Folios which weren't demoted go back on @folio_list */
-		list_splice_init(&demote_folios, folio_list);
+		list_splice_init(&l.demote_folios, folio_list);
 
 		/*
 		 * goto retry to reclaim the undemoted folios in folio_list if
@@ -1677,22 +2663,61 @@ keep:
 		 * not real memory pressure.
 		 */
 		if (!sc->proactive) {
-			do_demote_pass = false;
+			l.do_demote_pass = false;
 			goto retry;
 		}
 	}
 
 	pgactivate = stat->nr_activate[0] + stat->nr_activate[1];
 
-	mem_cgroup_uncharge_folios(&free_folios);
-	try_to_unmap_flush();
-	free_unref_folios(&free_folios);
+	reclaim_folio_batch_free(&l.free_folios);
 
-	list_splice(&ret_folios, folio_list);
+	list_splice(&l.ret_folios, folio_list);
 	count_vm_events(PGACTIVATE, pgactivate);
 
-	swap_write_submit(&ctx);
-	return nr_reclaimed;
+	swap_write_submit(&l.ctx);
+	if (ext)
+		reclaim_ext_call_end(ext, sc->ext_scan,
+				     sc->nr_scanned - nr_scanned);
+	return l.nr_reclaimed;
+}
+
+/*
+ * shrink_folio_list() while an extension is attached. This is an instance of
+ * its own, out of line: it has the record of the extension on its stack and
+ * the calls into the extension, and the instance below has neither.
+ */
+static noinline unsigned int
+shrink_folio_list_ext(struct list_head *folio_list, struct pglist_data *pgdat,
+		      struct scan_control *sc, struct reclaim_stat *stat,
+		      bool ignore_references, struct mem_cgroup *memcg)
+{
+	/*
+	 * Only @open is set here, also where the compiler would clear the stack:
+	 * the extension sets the rest when it opens the call, and nothing reads
+	 * it before.
+	 */
+	struct reclaim_ext_call ext __uninitialized;
+
+	ext.open = false;
+	return __shrink_folio_list(folio_list, pgdat, sc, stat,
+				   ignore_references, memcg, &ext);
+}
+
+/*
+ * shrink_folio_list() returns the number of reclaimed pages
+ */
+static unsigned int shrink_folio_list(struct list_head *folio_list,
+		struct pglist_data *pgdat, struct scan_control *sc,
+		struct reclaim_stat *stat, bool ignore_references,
+		struct mem_cgroup *memcg)
+{
+	/* A kernel with no extension attached pays this jump label, and no more. */
+	if (reclaim_ext_on())
+		return shrink_folio_list_ext(folio_list, pgdat, sc, stat,
+					     ignore_references, memcg);
+	return __shrink_folio_list(folio_list, pgdat, sc, stat,
+				   ignore_references, memcg, NULL);
 }
 
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
@@ -2140,6 +3165,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	mod_lruvec_state(lruvec, item, nr_scanned);
 	mod_lruvec_state(lruvec, PGSCAN_ANON + file, nr_scanned);
 
+	sc_list_isolated(sc, lruvec);
 	lruvec_unlock_irq(lruvec);
 
 	if (nr_taken == 0)
@@ -2761,6 +3787,9 @@ out:
 		 */
 		if (!scan && !mem_cgroup_online(memcg))
 			scan = min(lruvec_size, SWAP_CLUSTER_MAX);
+
+		/* A scan with a list size of its own takes one list at least. */
+		scan = sc_scan_target(sc, scan, lruvec_size);
 
 		switch (scan_balance) {
 		case SCAN_EQUAL:
@@ -4909,6 +5938,8 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int isolated = 0;
 	int skipped = 0;
 	unsigned long remaining = nr_to_scan;
+	/* The scan of a request has sized @nr_to_scan, see try_to_shrink_lruvec(). */
+	unsigned long batch = sc_request(sc) ? nr_to_scan : MIN_LRU_BATCH;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 
 	VM_WARN_ON_ONCE(nr_to_scan > MAX_LRU_BATCH);
@@ -4946,7 +5977,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 				skipped_zone += delta;
 			}
 
-			if (!--remaining || max(isolated, skipped_zone) >= MIN_LRU_BATCH)
+			if (!--remaining || max(isolated, skipped_zone) >= batch)
 				break;
 		}
 
@@ -4956,7 +5987,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			skipped += skipped_zone;
 		}
 
-		if (!remaining || isolated >= MIN_LRU_BATCH)
+		if (!remaining || isolated >= batch)
 			break;
 	}
 
@@ -5096,6 +6127,7 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	if (scanned)
 		try_to_inc_min_seq(lruvec, swappiness);
 
+	sc_list_isolated(sc, lruvec);
 	lruvec_unlock_irq(lruvec);
 
 	if (list_empty(&list))
@@ -5213,6 +6245,9 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
 	nr_to_scan = apply_proportional_protection(memcg, sc, evictable);
 	nr_to_scan >>= sc->priority;
 
+	/* A scan with a list size of its own takes one list at least. */
+	nr_to_scan = sc_scan_target(sc, nr_to_scan, evictable);
+
 	return nr_to_scan;
 }
 
@@ -5260,8 +6295,13 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	nr_to_scan = get_nr_to_scan(lruvec, sc, memcg, swappiness);
 	while (nr_to_scan > 0) {
+		unsigned long list = MIN_LRU_BATCH;
 		int delta;
 		DEFINE_MAX_SEQ(lruvec);
+
+		/* The request has what it asked for. */
+		if (!sc_list_size(sc, &list, 0))
+			break;
 
 		if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
 			need_rotate = true;
@@ -5274,7 +6314,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			should_age = true;
 		}
 
-		nr_batch = min(nr_to_scan, MIN_LRU_BATCH);
+		nr_batch = min(nr_to_scan, list);
 		delta = evict_folios(nr_batch, lruvec, sc, swappiness);
 		if (!delta)
 			break;
@@ -6158,6 +7198,8 @@ void lru_gen_exit_memcg(struct mem_cgroup *memcg)
 static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
+	/* The largest list that a scan can ask for, see sc_list_size(). */
+	BUILD_BUG_ON(BPF_RECLAIM_LIST_MAX > MAX_LRU_BATCH);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
 
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
@@ -6237,7 +7279,14 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		for_each_evictable_lru(lru) {
 			if (nr[lru]) {
-				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
+				unsigned long list = SWAP_CLUSTER_MAX;
+
+				/* The request has what it asked for. */
+				if (!sc_list_size(sc, &list, nr_reclaimed)) {
+					nr[lru] = 0;
+					continue;
+				}
+				nr_to_scan = min(nr[lru], list);
 				nr[lru] -= nr_to_scan;
 
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
@@ -7016,17 +8065,26 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 #ifdef CONFIG_MEMCG
 
-unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
-					   unsigned long nr_pages,
-					   gfp_t gfp_mask,
-					   unsigned int reclaim_options,
-					   int *swappiness)
+/*
+ * try_to_free_mem_cgroup_pages(), for the request @scan of an extension if it
+ * is not NULL: the scan takes lists of the size that the request asks for,
+ * and the request counts what the scan does.
+ */
+static unsigned long __try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+						    unsigned long nr_pages,
+						    gfp_t gfp_mask,
+						    unsigned int reclaim_options,
+						    int *swappiness,
+						    struct bpf_reclaim_scan *scan)
 {
 	unsigned long nr_reclaimed;
 	unsigned int noreclaim_flag;
+	/* A request ends at what it asks for. Another scan reclaims a list of the LRU at least. */
+	unsigned long nr_to_reclaim = unlikely(scan) ? nr_pages : max(nr_pages, SWAP_CLUSTER_MAX);
 	struct scan_control sc = {
-		.nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
+		.nr_to_reclaim = nr_to_reclaim,
 		.proactive_swappiness = swappiness,
+		.ext_scan = scan,
 		.gfp_mask = (current_gfp_context(gfp_mask) & GFP_RECLAIM_MASK) |
 				(GFP_HIGHUSER_MOVABLE & ~GFP_RECLAIM_MASK),
 		.reclaim_idx = MAX_NR_ZONES - 1,
@@ -7055,6 +8113,35 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 	set_task_reclaim_state(current, NULL);
 
 	return nr_reclaimed;
+}
+
+unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
+					   unsigned long nr_pages,
+					   gfp_t gfp_mask,
+					   unsigned int reclaim_options,
+					   int *swappiness)
+{
+	return __try_to_free_mem_cgroup_pages(memcg, nr_pages, gfp_mask,
+					      reclaim_options, swappiness, NULL);
+}
+
+/*
+ * Run the scan of a request of an extension, in the calling task: what a
+ * write to memory.reclaim does for the pages that the request still asks for.
+ * The scan ends where it has reclaimed them, see sc_list_size().
+ */
+void reclaim_ext_scan_run(struct bpf_reclaim_scan *scan)
+{
+	int swappiness = scan->swappiness;
+
+	if (scan->nr_reclaimed >= scan->nr_to_reclaim)
+		return;
+	scan->nr_reclaimed +=
+		__try_to_free_mem_cgroup_pages(scan->memcg,
+				scan->nr_to_reclaim - scan->nr_reclaimed,
+				GFP_KERNEL,
+				MEMCG_RECLAIM_MAY_SWAP | MEMCG_RECLAIM_PROACTIVE,
+				swappiness == -1 ? NULL : &swappiness, scan);
 }
 #else
 unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,

@@ -1557,6 +1557,15 @@ static void bpf_coro_drop(void *frame, struct bpf_coro_drops *drops)
  *   path held back during the poll, with bpf_coro_run_bh(). Code of the receive path cannot
  *   call the poll.
  *
+ * A kfunc of an opener may also run frames of its own path, if it takes what the member was
+ * entered with and no invocation. The code that it runs holds an invocation and not that
+ * argument, which no frame keeps, so it cannot call the kfunc. bpf_reclaim_prepare_all()
+ * resumes the folios that wait for it so, and bpf_reclaim_next() destroys the frames that a
+ * queue refused, see reclaim_ext_resume() and reclaim_ext_refused_destroy() in
+ * mm/bpf_reclaim.c. A kfunc that resumes is sleepable if the continuations are, so its
+ * caller holds nothing. A kfunc that only destroys may be called inside a section of its
+ * caller: a destroy function does not sleep and leaves what it takes.
+ *
  * bpf_coro_run(), bpf_coro_run_task() and bpf_coro_destroy() cannot tell these cases from
  * the one that the rule forbids. They warn when one task is inside them twice at one
  * context level, in these cases as well.
