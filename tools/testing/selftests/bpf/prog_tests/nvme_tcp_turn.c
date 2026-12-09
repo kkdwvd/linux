@@ -33,6 +33,8 @@
 #define T_QID 1		/* the DEFAULT queue: writes */
 #define L_QID 2		/* the READ queue: reads */
 #define LOAD_MS 1000
+/* The quiet in ms that quiesce() waits for */
+#define SETTLE_MS 20
 
 /* What kick() does, see progs/nvme_tcp_turn.c. */
 enum {
@@ -246,6 +248,25 @@ static void load_ok(const char *dev, int ms, const char *what)
 	ASSERT_GT(t[0].ops + t[1].ops, 0, name);
 }
 
+/*
+ * Leave the turns to the rounds, and wait until the continuations that kick() gave before
+ * have run their turns. Kicks go on after a load has its last I/O back: a probe in a guest saw
+ * them for up to 53 ms. So the count of continuations is stable only once kick() gives none.
+ */
+static void quiesce(struct nvme_tcp_turn__bss *b)
+{
+	__u64 resumed;
+	int i;
+
+	b->mode = KICK_NATIVE;
+	for (i = 0; i < 100; i++) {
+		resumed = b->resumed;
+		usleep(SETTLE_MS * 1000);
+		if (b->resumed == resumed && b->ran == resumed)
+			return;
+	}
+}
+
 static void print_counts(struct nvme_tcp_turn *skel, const char *what)
 {
 	struct nvme_tcp_turn__bss *b = skel->bss;
@@ -268,6 +289,7 @@ static void owe_turns(struct nvme_tcp_turn *skel, const char *dev)
 	struct nvme_tcp_turn__bss *b = skel->bss;
 
 	load_ok(dev, LOAD_MS, "through continuations");
+	quiesce(b);
 	print_counts(skel, "owe");
 	ASSERT_GT(b->kicked, 0, "kicks");
 	ASSERT_GT(b->owed, 0, "turns given to the thread");
