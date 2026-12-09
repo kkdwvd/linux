@@ -20,7 +20,8 @@ It is a computation graph, see Documentation/bpf/computation_graph.rst.
 ``drivers/nvme/host/tcp_graph.h`` has the graph, and the build checks it.
 ``drivers/nvme/host/tcp.c`` has the kfuncs, under "The struct_ops of a
 controller", and ``block/blk-mq-bpf.c`` has the frame that a request lends.
-This document says what a program may do with a request.
+This document says what a program may do with a request, and with a turn of a
+queue that is bound to a thread, the second path of the module.
 
 A program gets the path as a struct_ops of the module ``nvme_tcp``,
 ``bpf_nvme_tcp_ops``. It is attached to one controller.
@@ -31,9 +32,12 @@ A program gets the path as a struct_ops of the module ``nvme_tcp``,
                 void (*arrive)(struct request *rq);
                 u32 ctrl;
                 u32 flags;
+                void (*kick)(struct nvme_tcp_exec *exec);
         };
 
-``arrive()`` is required. ``ctrl`` is the instance of the controller, the N of
+An extension has ``arrive()``, ``kick()`` or both: ``kick()`` is the entry of
+the path ``nvme_tcp_turn``, see "The turns of a queue as a path". ``ctrl`` is
+the instance of the controller, the N of
 ``/dev/nvmeN``, and ``flags`` is 0. One extension is attached at a time: a
 second attachment fails with ``-EBUSY``, and one to a controller that is not
 there with ``-ENODEV``. The extension holds the controller while it is
@@ -49,7 +53,8 @@ it: the program of ``arrive()``, a program that calls a kfunc of the path,
 and a program that is bound to ``arrive()``. The kfuncs of the path are its
 edges and the six that the graph lists, which take no request:
 ``bpf_nvme_tcp_held()``, ``bpf_nvme_tcp_held_age()`` and the four of "The work
-of a queue on a thread". See "Capability" in
+of a queue on a thread". The path ``nvme_tcp_turn`` asks the same, of
+``kick()`` and of the programs that take a turn out. See "Capability" in
 Documentation/bpf/computation_graph.rst.
 
 1. The path ``nvme_tcp_rq``
@@ -300,11 +305,13 @@ ended to a new one. The bind ends the stall.
 
 The thread that resumes the held requests of a queue can also run the send
 and receive work of that queue, in place of ``io_work``. It decides then when
-the queue sends and receives, between its other queues. This is no path of
-its own: a turn is work of the kernel, no code of an extension runs in it,
-and it takes no request from a program. The kfuncs are for syscall programs.
-They are no edges, and the graph lists them: a program that calls one takes
-part in the path, and its load needs ``CAP_SYS_ADMIN``.
+the queue sends and receives, between its other queues. The kfuncs of this
+section take no request from a program, and no code of an extension runs in a
+turn that they run. The kfuncs are for syscall programs. They are no edges,
+and the graph lists them: a program that calls one takes part in the path,
+and its load needs ``CAP_SYS_ADMIN``. An extension with ``kick()`` makes each
+turn a continuation that the thread resumes, see "The turns of a queue as a
+path".
 
 ``int bpf_nvme_tcp_bind(u32 ctrl, u32 qid, struct task_struct *task)``
   Binds the queue to ``task``. From then on, where the driver would queue
@@ -360,6 +367,11 @@ part in the path, and its load needs ``CAP_SYS_ADMIN``.
   otherwise the error that the turn met. ``enum bpf_nvme_tcp_round`` is in the
   BTF of the module.
 
+  Where ``kick()`` has the turn, the kfunc runs none and returns
+  ``BPF_NVME_TCP_WAITS``: the thread takes the turn out with
+  ``bpf_nvme_tcp_take()``. After a continuation that the thread called, the
+  kfunc returns what the turn of that continuation returned, and runs none.
+
 ``int bpf_nvme_tcp_owed(u32 ctrl, u32 qid)``
   Returns 1 if a kick came since the last turn of the queue began, 0 if not,
   and ``-ENOENT`` if the queue is not bound.
@@ -399,6 +411,96 @@ A look that finds nothing owed loses no work. The next kick comes from an
 interrupt on top of the thread or from another task, and finds the queue not
 owed, so it wakes the thread. The wake is pending when the thread parks, and
 the park returns at once.
+
+2.2 The turns of a queue as a path
+----------------------------------
+
+An extension with ``kick()`` makes each turn that a bound queue is owed an
+invocation of the path ``nvme_tcp_turn``, in the same graph header. The
+work of the queue then reaches the thread as a continuation, which the thread
+resumes, and code of the extension decides how. The invocation object is the
+binding, ``struct nvme_tcp_exec``, which lends the frame. It holds the
+resource ``owed`` from the start, the mark of the owed queue, with a keep
+time of 1 s.
+
+Where the driver makes a queue of the controller owed, the kernel enters
+``kick()`` with the binding, at the node ``owed``. The context promises
+nothing: a kick comes from softirq, where the socket has data or room, and
+from a task that queues a request. A kick that finds the queue owed folds into
+the turn that it is owed. A binding has one turn of the path at a time: a
+kick that comes while a turn of the path runs makes the queue owed, and the
+turn enters ``kick()`` for it once it is over. A turn that leaves work does
+the same.
+
+=========== ================================== ===============================
+Node        Where the turn is                  What a program may do
+=========== ================================== ===============================
+``owed``    The queue is owed a turn, and      Give it to the thread, or
+            nobody runs it yet.                leave it to the round.
+``due``     A program took the continuation    Run the turn, or leave it to
+            out, in a task.                    the round.
+=========== ================================== ===============================
+
+================================ ============ ============== ==============
+kfunc                            Kind         Nodes          Context
+================================ ============ ============== ==============
+``bpf_nvme_tcp_turn_native()``   end          every node     any
+``bpf_nvme_tcp_owe()``           suspension   owed -> due    any, declines
+``bpf_nvme_tcp_take()``          take         queue          task
+``bpf_nvme_tcp_turn_drop()``     drop         queue          any
+``bpf_nvme_tcp_turn_run()``      end          due            task, sleeps
+================================ ============ ============== ==============
+
+``void *bpf_coro_frame_alloc_turn(u64 size, struct blk_mq_turn_host *turn)``
+  The frame of the turn, 64 bytes in the binding, which starts with the host,
+  see ``block/blk-mq-bpf.c``. The frame is bare: a function of it gets the
+  binding from it.
+
+``bool bpf_nvme_tcp_owe(void *frame)``
+  Suspends the turn into the queue ``thread`` of the binding and wakes the
+  thread, unless the thread is the caller. Declines for a queue that is not
+  live and for an instance that is stalled or shut. The program goes on with
+  the binding and the frame then.
+
+``struct bpf_nvme_tcp_turn_cont *bpf_nvme_tcp_take(u32 ctrl, u32 qid)``
+  Takes the turn of the queue out. The program calls it where it may sleep,
+  or drops it with ``bpf_nvme_tcp_turn_drop()``. A program takes the frames of
+  the struct_ops program that it is bound to.
+
+``int bpf_nvme_tcp_turn_run(struct nvme_tcp_exec *exec, u32 budget)``
+  Runs the turn of ``bpf_nvme_tcp_round()`` and ends the invocation. Returns
+  what the round would. A turn that leaves work, and a kick that came while it
+  ran, make the queue owed again: the kfunc enters ``kick()`` for that.
+
+``void bpf_nvme_tcp_turn_native(struct nvme_tcp_exec *exec)``
+  Ends the invocation with the kernel's turn: the queue stays owed, and the
+  thread runs the turn with ``bpf_nvme_tcp_round()``. It is the end that a
+  landing pad calls.
+
+The queue ``thread`` has one instance for each binding, and holds the one
+turn that the queue is owed. Its continuations sleep: the turn takes the send
+mutex and the lock of the socket. A turn that a program drops stays owed. The
+kernel takes a turn back after 1 s, when the thread that served the instance
+ends, when the binding ends and when the extension is detached, and leaves it
+to the round as a drop does. A thread that binds a queue to itself serves the
+instance of the binding.
+
+A thread that rounds after each continuation that it called learns what every
+turn did. A loop over a queue is then::
+
+        ret = bpf_nvme_tcp_round(ctrl, qid, budget);
+        if (ret == BPF_NVME_TCP_WAITS) {
+                cont = bpf_nvme_tcp_take(ctrl, qid);
+                if (cont) {
+                        resume(cont);   /* runs bpf_nvme_tcp_turn_run() */
+                        ret = bpf_nvme_tcp_round(ctrl, qid, budget);
+                } else {
+                        ret = 0;        /* kick() wakes the thread */
+                }
+        }
+
+The rule of "When the thread parks" holds as it is: the queue is owed while
+its turn waits for the thread.
 
 3. Example
 ==========
@@ -491,11 +593,15 @@ the capability of the path, and it tells the programs apart:
   bottom halves off.
 - A program calls or drops every continuation that it took out, and does not
   sleep in between. A turn of the queue sleeps.
+- ``kick()`` gives the turn to the thread or ends it on every path, and does
+  not run it: a turn sleeps. The frame of a turn has 64 bytes.
+- A continuation of the queue ``thread`` runs the turn or leaves it, and does
+  not suspend it again. A program calls or drops every turn that it took out.
 
 ``tools/testing/selftests/bpf/progs/verifier_nvme_tcp.c`` has a program for
 each of these, and ``prog_tests/verifier_nvme_tcp.c`` the message of the
 verifier. ``progs/nvme_tcp_held.c`` and ``progs/nvme_tcp_exec.c`` use the path
-and the turns by hand.
+and the turns by hand, and ``progs/nvme_tcp_turn.c`` the turns as a path.
 
 As on every path, no program of this one makes a tail call.
 

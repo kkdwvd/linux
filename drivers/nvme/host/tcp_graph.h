@@ -37,9 +37,10 @@
  *
  * The work of the queue sends a request that is on the list of the queue. That is io_work, or
  * a turn of the BPF thread that the queue is bound to, see bpf_nvme_tcp_bind() in tcp.c. The
- * kfuncs of the turn take no request from a program, so they are not edges of this graph.
+ * kfuncs of the binding take no request from a program, so they are not edges of this graph.
  * Neither are the two that read the queue "held". The graph lists all six: a program that
- * calls one takes part in the path.
+ * calls one takes part in the path. A turn can be an invocation of its own, of the path
+ * "nvme_tcp_turn" below.
  *
  * A held request keeps its tag, and its timeout runs. So a request waits in the queue for
  * NVME_TCP_HELD_NS at most. The kernel takes it back then. It also takes back what waits when
@@ -141,6 +142,111 @@ static struct bpf_computation_graph nvme_tcp_rq_graph = {
 	BPF_COMPUTE_KFUNCS(nvme_tcp_rq_kfuncs),
 };
 
-#define BPF_COMPUTATION_GRAPHS &nvme_tcp_rq_graph
+/*
+ * The computation graph of a turn of an nvme-tcp queue that is bound to a BPF thread, see
+ * bpf_nvme_tcp_bind() in tcp.c. tcp.c has the code, under "The turns of a queue".
+ *
+ * An invocation is the turn that the kernel owes a bound queue. Where the driver would queue
+ * io_work, it makes the queue owed. If struct bpf_nvme_tcp_ops is attached to the controller
+ * and has kick(), the kernel enters kick() with the binding of the queue at "owed". A kick
+ * that finds the queue owed folds into the turn that is owed. What a program may do:
+ *
+ * "owed": the queue is owed a turn, and nobody runs it yet.
+ * - bpf_coro_frame_alloc_turn() gives the frame, in the binding, see block/blk-mq-bpf.c. It
+ *   is bare, and holds nothing but the binding.
+ * - bpf_nvme_tcp_owe() suspends the turn into the queue "thread" of the binding, and wakes
+ *   the thread that the queue is bound to. The kfunc declines for a queue that is not live,
+ *   and for an instance that is stalled or closed. The program goes on with the binding and
+ *   the frame.
+ *
+ * "due": a program took the continuation out, in a task, where it may sleep.
+ * - bpf_nvme_tcp_turn_run() runs the turn: a send if nobody else is sending, and a receive
+ *   of up to a budget. That ends the invocation. A turn that leaves work makes the queue owed
+ *   again, which is the next invocation.
+ *
+ * At every node bpf_nvme_tcp_turn_native() ends the invocation with the kernel's own turn: the
+ * queue stays owed, and the thread runs the turn with bpf_nvme_tcp_round(). It is the end that
+ * a landing pad calls.
+ *
+ * The queue "thread" has one instance for each binding, which holds the one turn that the
+ * queue is owed. Syscall programs that are bound to kick() serve it: the body of the BPF
+ * kernel thread that the queue is bound to, or a test run. Such a program takes the
+ * continuation out with bpf_nvme_tcp_take() and calls it, or gives it back with
+ * bpf_nvme_tcp_turn_drop(), which leaves the turn to bpf_nvme_tcp_round(). That kfunc runs no
+ * turn that waits in the queue: it says that one waits. The kernel takes a turn back after
+ * NVME_TCP_TURN_NS, when the thread that served the instance ends, when the binding ends and
+ * when the extension is detached. It leaves the turn to the thread then, as a drop does.
+ *
+ * The path asks CAP_SYS_ADMIN, as the path of a request does: a thread that a queue is bound to
+ * does work of the kernel.
+ */
+
+/* nodes */
+enum {
+	NVME_TCP_TURN_OWED,	/* kick() gets the binding here */
+	NVME_TCP_TURN_DUE,	/* resumed by a program that serves the queue "thread" */
+};
+
+/* resources */
+enum {
+	NVME_TCP_TURN_RES_OWED,	/* the mark of the owed queue, which folds the kicks */
+};
+
+/* queues */
+enum {
+	NVME_TCP_Q_THREAD,	/* one instance for each binding */
+};
+
+#define NVME_TCP_TURN_NS	(1000 * 1000 * 1000ULL)
+
+static const char *const nvme_tcp_turn_nodes[] = {
+	[NVME_TCP_TURN_OWED] = "owed",
+	[NVME_TCP_TURN_DUE] = "due",
+};
+
+static const struct bpf_compute_resource nvme_tcp_turn_res[] = {
+	[NVME_TCP_TURN_RES_OWED] = BPF_COMPUTE_RESOURCE("owed", NVME_TCP_TURN_NS),
+};
+
+static const struct bpf_compute_queue nvme_tcp_turn_queues[] = {
+	/* The turn sleeps: it takes the send mutex and the lock of the socket. */
+	[NVME_TCP_Q_THREAD] = BPF_COMPUTE_PROG_QUEUE("thread", BPF_COMPUTE_CTX_TASK,
+						     BPF_PROG_TYPE_SYSCALL, "bpf_nvme_tcp_turn_cont",
+						     .flags = BPF_COMPUTE_Q_SLEEPS, .cap = 1,
+						     .full = BPF_COMPUTE_FOLD,
+						     .drop = BPF_COMPUTE_HANDBACK),
+};
+
+static const struct bpf_compute_edge nvme_tcp_turn_edges[] = {
+	/* The first end from every node is the one that a landing pad calls. */
+	BPF_COMPUTE_END("bpf_nvme_tcp_turn_native", BPF_COMPUTE_ANY),
+	BPF_COMPUTE_ENQ("bpf_nvme_tcp_owe", NVME_TCP_TURN_OWED, NVME_TCP_TURN_DUE,
+			NVME_TCP_Q_THREAD, .flags = BPF_COMPUTE_E_DECLINES),
+	BPF_COMPUTE_DEQ("bpf_nvme_tcp_take", NVME_TCP_Q_THREAD, .ctx = BPF_COMPUTE_CTX_TASK),
+	BPF_COMPUTE_DROP("bpf_nvme_tcp_turn_drop", NVME_TCP_Q_THREAD),
+	BPF_COMPUTE_END("bpf_nvme_tcp_turn_run", NVME_TCP_TURN_DUE, .ctx = BPF_COMPUTE_CTX_TASK),
+};
+
+static const struct bpf_compute_entry nvme_tcp_turn_entries[] = {
+	/*
+	 * A kick comes from softirq, where the socket has data or room, and from a task that
+	 * queues a request. So the entry promises nothing.
+	 */
+	BPF_COMPUTE_ENTRY("bpf_nvme_tcp_ops", "kick", NVME_TCP_TURN_OWED, 0),
+};
+
+static struct bpf_computation_graph nvme_tcp_turn_graph = {
+	.name = "nvme_tcp_turn",
+	.obj = "nvme_tcp_exec",
+	.capability = CAP_SYS_ADMIN,
+	.held = BIT(NVME_TCP_TURN_RES_OWED),
+	BPF_COMPUTE_NODES(nvme_tcp_turn_nodes),
+	BPF_COMPUTE_RESOURCES(nvme_tcp_turn_res),
+	BPF_COMPUTE_QUEUES(nvme_tcp_turn_queues),
+	BPF_COMPUTE_EDGES(nvme_tcp_turn_edges),
+	BPF_COMPUTE_ENTRIES(nvme_tcp_turn_entries),
+};
+
+#define BPF_COMPUTATION_GRAPHS &nvme_tcp_rq_graph, &nvme_tcp_turn_graph
 
 #endif /* _NVME_TCP_GRAPH_H */
