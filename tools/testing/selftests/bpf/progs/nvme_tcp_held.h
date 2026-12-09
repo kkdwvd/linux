@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* What prog_tests/nvme_tcp_held.c and progs/nvme_tcp_held.c share. */
+/*
+ * What prog_tests/nvme_tcp_held.c and progs/nvme_tcp_held.c share, and the kfuncs of nvme-tcp
+ * for progs/nvme_tcp_turn.c and progs/verifier_nvme_tcp.c.
+ */
 #ifndef NVME_TCP_HELD_H
 #define NVME_TCP_HELD_H
 
@@ -53,11 +56,16 @@ struct held_args {
 };
 
 #ifdef __bpf__
+/* The binding of a queue to a BPF thread, as the kernel has it in the BTF of nvme_tcp */
+struct nvme_tcp_exec {
+};
+
 /* The struct_ops of the module, as the kernel has it in the BTF of nvme_tcp */
 struct bpf_nvme_tcp_ops {
 	void (*arrive)(struct request *rq);
 	__u32 ctrl;
 	__u32 flags;
+	void (*kick)(struct nvme_tcp_exec *exec);
 };
 
 /* The bounds of the queue "held". The values are the kernel's, see bpf_core_enum_value(). */
@@ -71,6 +79,10 @@ enum bpf_nvme_tcp_held {
 struct bpf_nvme_tcp_cont {
 };
 
+/* The handle of a continuation that bpf_nvme_tcp_take() took out of the queue "thread" */
+struct bpf_nvme_tcp_turn_cont {
+};
+
 void *bpf_coro_frame_alloc_rq(__u64 size, struct request *rq) __ksym;
 void bpf_nvme_tcp_send(struct request *rq) __ksym;
 bool bpf_nvme_tcp_hold(void *frame, __u32 level) __ksym;
@@ -82,6 +94,12 @@ int bpf_nvme_tcp_bind(__u32 ctrl, __u32 qid, struct task_struct *task) __ksym;
 int bpf_nvme_tcp_unbind(__u32 ctrl, __u32 qid) __ksym;
 int bpf_nvme_tcp_round(__u32 ctrl, __u32 qid, __u32 budget) __ksym;
 int bpf_nvme_tcp_owed(__u32 ctrl, __u32 qid) __ksym;
+void *bpf_coro_frame_alloc_turn(__u64 size, struct blk_mq_turn_host *turn) __ksym;
+bool bpf_nvme_tcp_owe(void *frame) __ksym;
+struct bpf_nvme_tcp_turn_cont *bpf_nvme_tcp_take(__u32 ctrl, __u32 qid) __ksym;
+void bpf_nvme_tcp_turn_drop(struct bpf_nvme_tcp_turn_cont *cont) __ksym;
+void bpf_nvme_tcp_turn_native(struct nvme_tcp_exec *exec) __ksym;
+int bpf_nvme_tcp_turn_run(struct nvme_tcp_exec *exec, __u32 budget) __ksym;
 
 /* What a compiler emits for a coroutine handle: the functions are in the frame. */
 #define coro_resume(coro)	((void (*)(void *))((void **)(coro))[0])(coro)
