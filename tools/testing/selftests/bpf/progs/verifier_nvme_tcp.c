@@ -2,9 +2,10 @@
 /* Copyright (c) 2026 Meta Platforms, Inc. and affiliates. */
 
 /*
- * What the verifier says about programs on the path "nvme_tcp_rq" of nvme-tcp, see
- * drivers/nvme/host/tcp_graph.h: programs for arrive() of struct bpf_nvme_tcp_ops with their
- * continuations, and syscall programs that serve the queue "held".
+ * What the verifier says about programs on the paths "nvme_tcp_rq" and "nvme_tcp_turn" of
+ * nvme-tcp, see drivers/nvme/host/tcp_graph.h: programs for arrive() and kick() of struct
+ * bpf_nvme_tcp_ops with their continuations, and syscall programs that serve the queues "held"
+ * and "thread".
  *
  * Each case is a struct_ops map of its own, or a syscall program.
  * prog_tests/verifier_nvme_tcp.c loads one at a time and has the message that it expects.
@@ -20,6 +21,8 @@ char _license[] SEC("license") = "GPL";
 
 #define CASE(prog)							\
 	SEC(".struct_ops") struct bpf_nvme_tcp_ops case_##prog = { .arrive = (void *)(prog) }
+#define KICK_CASE(prog)							\
+	SEC(".struct_ops") struct bpf_nvme_tcp_ops case_##prog = { .kick = (void *)(prog) }
 
 #define unwind_exit ".8byte 0x1095;"	/* BPF_JMP | BPF_EXIT, src_reg 1 */
 
@@ -589,4 +592,130 @@ int round_bh_off(void *ctx)
 	bpf_nvme_tcp_round(0, 1, 0);
 	bpf_local_bh_enable();
 	return 0;
+}
+
+/* The functions of the frame of a turn: the first runs the turn, the second leaves it. */
+static __noinline __used void run_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_nvme_tcp_turn_run((struct nvme_tcp_exec *)f[2], 0);
+}
+
+static __noinline __used void leave_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	bpf_nvme_tcp_turn_native((struct nvme_tcp_exec *)f[2]);
+}
+
+/* kick() gives the turn to the thread, or leaves it to the round if the queue declines. */
+SEC("struct_ops/kick")
+void BPF_PROG(ok_owe, struct nvme_tcp_exec *exec)
+{
+	__u64 *f = bpf_coro_frame_alloc_turn(64, (struct blk_mq_turn_host *)exec);
+
+	if (!f) {
+		bpf_nvme_tcp_turn_native(exec);
+		return;
+	}
+	f[0] = (__u64)run_fn;
+	f[1] = (__u64)leave_fn;
+	f[2] = (__u64)exec;
+	if (!bpf_nvme_tcp_owe(f))
+		bpf_nvme_tcp_turn_native(exec);
+}
+KICK_CASE(ok_owe);
+
+/* kick() leaves the turn to the round. */
+SEC("struct_ops/kick")
+void BPF_PROG(ok_kick_native, struct nvme_tcp_exec *exec)
+{
+	bpf_nvme_tcp_turn_native(exec);
+}
+KICK_CASE(ok_kick_native);
+
+/* kick() keeps the binding. */
+SEC("struct_ops/kick")
+void BPF_PROG(kick_keeps, struct nvme_tcp_exec *exec)
+{
+}
+KICK_CASE(kick_keeps);
+
+/* A turn sleeps, and kick() runs where the driver would queue io_work: it cannot run one. */
+SEC("struct_ops/kick")
+void BPF_PROG(kick_runs, struct nvme_tcp_exec *exec)
+{
+	bpf_nvme_tcp_turn_run(exec, 0);
+}
+KICK_CASE(kick_runs);
+
+/* A frame that is larger than the 64 bytes which a binding lends. */
+SEC("struct_ops/kick")
+void BPF_PROG(turn_big_frame, struct nvme_tcp_exec *exec)
+{
+	__u64 *f = bpf_coro_frame_alloc_turn(72, (struct blk_mq_turn_host *)exec);
+
+	if (f)
+		f[8] = 1;
+	bpf_nvme_tcp_turn_native(exec);
+}
+KICK_CASE(turn_big_frame);
+
+/* A continuation is at "due", from which no edge suspends the turn again. */
+static __noinline __used void owe_again_fn(void *frame)
+{
+	__u64 *f = frame;
+
+	f[0] = (__u64)run_fn;
+	if (!bpf_nvme_tcp_owe(f))
+		bpf_nvme_tcp_turn_native((struct nvme_tcp_exec *)f[2]);
+}
+
+SEC("struct_ops/kick")
+void BPF_PROG(cont_owes, struct nvme_tcp_exec *exec)
+{
+	__u64 *f = bpf_coro_frame_alloc_turn(64, (struct blk_mq_turn_host *)exec);
+
+	if (!f) {
+		bpf_nvme_tcp_turn_native(exec);
+		return;
+	}
+	f[0] = (__u64)owe_again_fn;
+	f[1] = (__u64)leave_fn;
+	f[2] = (__u64)exec;
+	if (!bpf_nvme_tcp_owe(f))
+		bpf_nvme_tcp_turn_native(exec);
+}
+KICK_CASE(cont_owes);
+
+/* A syscall program takes the turn out and calls it, where it may sleep. */
+SEC("syscall")
+__coro_prog(owner)
+int ok_takes(void *ctx)
+{
+	struct bpf_nvme_tcp_turn_cont *cont = bpf_nvme_tcp_take(0, 1);
+
+	if (cont)
+		coro_resume(cont);
+	return 0;
+}
+
+/* It gives the turn back. */
+SEC("syscall")
+__coro_prog(owner)
+int ok_turn_drops(void *ctx)
+{
+	struct bpf_nvme_tcp_turn_cont *cont = bpf_nvme_tcp_take(0, 1);
+
+	if (cont)
+		bpf_nvme_tcp_turn_drop(cont);
+	return 0;
+}
+
+/* The program calls or drops a turn that it took out. */
+SEC("syscall")
+int turn_leak(void *ctx)
+{
+	return bpf_nvme_tcp_take(0, 1) != NULL;
 }

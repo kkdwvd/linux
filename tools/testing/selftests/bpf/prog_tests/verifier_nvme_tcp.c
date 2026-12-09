@@ -2,7 +2,8 @@
 /* Copyright (c) 2026 Meta Platforms, Inc. and affiliates. */
 
 /*
- * What the verifier accepts and rejects of programs on the path "nvme_tcp_rq" of nvme-tcp.
+ * What the verifier accepts and rejects of programs on the paths "nvme_tcp_rq" and
+ * "nvme_tcp_turn" of nvme-tcp.
  * See progs/verifier_nvme_tcp.c.
  */
 #include <test_progs.h>
@@ -61,6 +62,18 @@ static const struct {
 	{ "handle_sleeps", "cannot sleep with a continuation of queue held" },
 	{ "round_bh_off",
 	  "kernel func bpf_nvme_tcp_round is sleepable within bottom-half-disabled region" },
+	{ "case_ok_owe" },
+	{ "case_ok_kick_native" },
+	{ "ok_takes" },
+	{ "ok_turn_drops" },
+	{ "case_kick_keeps", "Unreleased reference" },
+	{ "case_kick_runs",
+	  "program must be sleepable to call sleepable kfunc bpf_nvme_tcp_turn_run" },
+	{ "case_turn_big_frame",
+	  "coro_frame of 72 bytes does not fit in its host: bpf_coro_frame_alloc_turn() has 64" },
+	{ "case_cont_owes",
+	  "kfunc bpf_nvme_tcp_owe cannot suspend the invocation at node due of path nvme_tcp_turn" },
+	{ "turn_leak", "Unreleased reference" },
 };
 
 /*
@@ -77,6 +90,8 @@ static const struct {
 	{ "ok_serves", "the program calls a kfunc of path nvme_tcp_rq, which needs capability 21" },
 	{ "ok_age", "the program calls a kfunc of path nvme_tcp_rq, which needs capability 21" },
 	{ "ok_owed", "the program calls a kfunc of path nvme_tcp_rq, which needs capability 21" },
+	{ "case_ok_owe", "the program is an entry of path nvme_tcp_turn, which needs capability 21" },
+	{ "ok_takes", "the program calls a kfunc of path nvme_tcp_turn, which needs capability 21" },
 };
 
 static char log_buf[1 << 20];
