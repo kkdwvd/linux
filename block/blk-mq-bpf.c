@@ -348,14 +348,33 @@ __bpf_kfunc void *bpf_coro_frame_alloc_rq(u64 size__k, struct request *rq__coro_
 	return blk_mq_rq_frame(rq);
 }
 
+/**
+ * bpf_coro_frame_alloc_turn - the coroutine frame of a turn of a driver's queue, in its host
+ * @size__k: the size of the frame, which the verifier checked against BLK_MQ_TURN_FRAME
+ * @turn__coro_host: an object of the driver that starts with struct blk_mq_turn_host, which
+ *	the program holds as a reference
+ *
+ * The frame is there for as long as the program has the turn, also in a continuation of the
+ * frame. It is bare, as a request's is: a kfunc of the driver's graph suspends it with the
+ * object in it. The driver starts one turn of an object at a time, so the frame is free.
+ *
+ * Return: the frame.
+ */
+__bpf_kfunc void *bpf_coro_frame_alloc_turn(u64 size__k, struct blk_mq_turn_host *turn__coro_host)
+{
+	return turn__coro_host->frame;
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(blk_mq_rq_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_coro_frame_alloc_rq, KF_ACQUIRE | KF_RET_NULL)
+BTF_ID_FLAGS(func, bpf_coro_frame_alloc_turn, KF_ACQUIRE | KF_RET_NULL)
 BTF_KFUNCS_END(blk_mq_rq_kfunc_ids)
 
 BTF_ID_LIST(blk_mq_rq_frame_ids)
 BTF_ID(func, bpf_coro_frame_alloc_rq)
+BTF_ID(func, bpf_coro_frame_alloc_turn)
 
 static const struct btf_kfunc_id_set blk_mq_rq_kfunc_set = {
 	.owner = THIS_MODULE,
@@ -364,7 +383,7 @@ static const struct btf_kfunc_id_set blk_mq_rq_kfunc_set = {
 
 /*
  * The frame needs the alignment of a BPF stack slot. struct request gives it that on 64-bit
- * architectures. Requests lend nothing elsewhere.
+ * architectures. Requests lend nothing elsewhere. The host of a turn is an array of u64.
  *
  * A driver enters a struct_ops program with a request, so the kfunc is for struct_ops
  * programs. A continuation has its frame already and cannot ask for another one. The host
@@ -376,10 +395,11 @@ static int __init blk_mq_rq_frame_register(void)
 {
 	int ret;
 
-	if (!IS_ALIGNED(offsetof(struct request, hash), sizeof(u64)))
-		return 0;
 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &blk_mq_rq_kfunc_set);
-	return ret ?: bpf_coro_register_host_type(blk_mq_rq_frame_ids[0], BLK_MQ_RQ_FRAME, true,
-						   BPF_PROG_TYPE_STRUCT_OPS);
+	if (!ret && IS_ALIGNED(offsetof(struct request, hash), sizeof(u64)))
+		ret = bpf_coro_register_host_type(blk_mq_rq_frame_ids[0], BLK_MQ_RQ_FRAME, true,
+						  BPF_PROG_TYPE_STRUCT_OPS);
+	return ret ?: bpf_coro_register_host_type(blk_mq_rq_frame_ids[1], BLK_MQ_TURN_FRAME, true,
+						  BPF_PROG_TYPE_STRUCT_OPS);
 }
 late_initcall(blk_mq_rq_frame_register);
