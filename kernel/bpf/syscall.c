@@ -2487,6 +2487,7 @@ static void __bpf_prog_put_rcu(struct rcu_head *rcu)
 	kvfree(aux->func_info);
 	kvfree(aux->func_info_aux);
 	free_uid(aux->user);
+	percpu_ref_exit(&aux->coro_holds);
 	security_bpf_prog_free(aux->prog);
 	bpf_prog_free(aux->prog);
 }
@@ -2553,23 +2554,44 @@ static void bpf_prog_put_deferred(struct work_struct *work)
 	__bpf_prog_put_noref(prog, true);
 }
 
+/* The last reference of @prog is gone, and so is the last hold of a keeper on it. */
+static void bpf_prog_put_last(struct bpf_prog *prog)
+{
+	struct bpf_prog_aux *aux = prog->aux;
+
+	bpf_coro_frames_stop(prog);
+	/*
+	 * Stopping the prog's threads blocks, which the direct path may not, and
+	 * bpf_coro_prog_release() sleeps.
+	 */
+	if (in_hardirq() || irqs_disabled() || !list_empty(&aux->kthreads) ||
+	    aux->coro_parks) {
+		INIT_WORK(&aux->work, bpf_prog_put_deferred);
+		schedule_work(&aux->work);
+	} else {
+		bpf_prog_put_deferred(&aux->work);
+	}
+}
+
+/*
+ * The last hold of a keeper on a program whose last reference is gone. From where the hold
+ * was put, or from a callback of RCU.
+ */
+static void bpf_prog_holds_gone(struct percpu_ref *ref)
+{
+	bpf_prog_put_last(container_of(ref, struct bpf_prog_aux, coro_holds)->prog);
+}
+
 static void __bpf_prog_put(struct bpf_prog *prog)
 {
 	struct bpf_prog_aux *aux = prog->aux;
 
 	if (atomic64_dec_and_test(&aux->refcnt)) {
-		bpf_coro_frames_stop(prog);
-		/*
-		 * Stopping the prog's threads blocks, which the direct path may not, and
-		 * bpf_coro_prog_release() sleeps.
-		 */
-		if (in_hardirq() || irqs_disabled() || !list_empty(&aux->kthreads) ||
-		    aux->coro_parks) {
-			INIT_WORK(&aux->work, bpf_prog_put_deferred);
-			schedule_work(&aux->work);
-		} else {
-			bpf_prog_put_deferred(&aux->work);
-		}
+		/* Invocations that wait in queues hold the program, see coro_holds. */
+		if (aux->coro_holds.data)
+			percpu_ref_kill(&aux->coro_holds);
+		else
+			bpf_prog_put_last(prog);
 	}
 }
 
@@ -3274,6 +3296,14 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_at
 	err = bpf_prog_mark_insn_arrays_ready(prog);
 	if (err < 0)
 		goto free_used_maps;
+
+	/* The keepers of its paths count their holds on it on each CPU, see coro_holds. */
+	if (prog->aux->compute_paths) {
+		err = percpu_ref_init(&prog->aux->coro_holds, bpf_prog_holds_gone, 0,
+				      GFP_KERNEL_ACCOUNT);
+		if (err)
+			goto free_used_maps;
+	}
 
 	/* bpf_throw() and faults look for the symbol. The prog can run once it has the id. */
 	bpf_prog_kallsyms_add(prog);

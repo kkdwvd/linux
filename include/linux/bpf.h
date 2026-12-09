@@ -2136,6 +2136,13 @@ struct bpf_prog_aux {
 	 * bpf_compute_prog_get().
 	 */
 	u32 compute_paths;
+	/*
+	 * The holds of the keepers of its paths, counted on each CPU: an invocation that waits
+	 * in a queue holds the program of its frame, see coro_prog_hold() in coro_queue.c. A
+	 * program that takes part in a path gets the count at its load. Its last reference
+	 * kills the count, and the program goes when no hold is left, see __bpf_prog_put().
+	 */
+	struct percpu_ref coro_holds;
 };
 
 struct bpf_prog {

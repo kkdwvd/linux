@@ -124,11 +124,37 @@ enum {
 
 /* The frame has a destroy function, and the keeper runs it to take the invocation back. */
 #define CORO_LINK_DESTROY	BIT(0)
-/* The frame is in a host, and the keeper holds a reference on its program. */
+/* The frame is in a host, and the keeper holds its program, see coro_prog_hold(). */
 #define CORO_LINK_HELD		BIT(1)
 
 /* The context properties that the keeper can set up around a destroy function. */
 #define CORO_QUEUE_CTX	(BPF_COMPUTE_CTX_TASK | BPF_COMPUTE_CTX_BH_OFF | BPF_COMPUTE_CTX_NET)
+
+/*
+ * Hold the program of a frame in a host while the invocation waits. Returns false if the
+ * program is going away.
+ *
+ * A busy path suspends and resumes invocations on every CPU, and the program of their frames
+ * is the same on each. A reference would move the cache line of its count between the CPUs
+ * twice for each invocation. So a program that takes part in a path counts the holds on each
+ * CPU, see coro_holds in struct bpf_prog_aux, and goes when its last reference and its last
+ * hold are gone. A program without the count is held by a reference.
+ */
+static bool coro_prog_hold(struct bpf_prog *prog)
+{
+	if (prog->aux->coro_holds.data)
+		return percpu_ref_tryget_live(&prog->aux->coro_holds);
+	return !IS_ERR(bpf_prog_inc_not_zero(prog));
+}
+
+/* Give up what coro_prog_hold() took. */
+static void coro_prog_unhold(struct bpf_prog *prog)
+{
+	if (prog->aux->coro_holds.data)
+		percpu_ref_put(&prog->aux->coro_holds);
+	else
+		bpf_prog_put(prog);
+}
 
 /*
  * The instances that have a server, see "The server" above. The lock is for the writers. It
@@ -293,7 +319,7 @@ static void coro_queue_work(struct work_struct *work)
 		rcu_read_unlock();
 		/* The callback may have freed the object, so the link is not read here. */
 		if (held)
-			bpf_prog_put(held);
+			coro_prog_unhold(held);
 
 		/* The closer waits for the callback, so the instance is still there. */
 		raw_spin_lock_irqsave(&inst->lock, flags);
@@ -800,12 +826,12 @@ EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue);
 int bpf_coro_queue_enqueue_hosted(struct bpf_coro_instance *inst, struct bpf_coro_link *link,
 				  void *frame, u32 level, struct bpf_prog *prog)
 {
-	bool held = !IS_ERR(bpf_prog_inc_not_zero(prog));
+	bool held = coro_prog_hold(prog);
 	int err;
 
 	err = coro_queue_add(inst, link, frame, level, prog, CORO_LINK_HELD, held ? 0 : -ENOENT);
 	if (err && held)
-		bpf_prog_put(prog);
+		coro_prog_unhold(prog);
 	return err;
 }
 EXPORT_SYMBOL_GPL(bpf_coro_queue_enqueue_hosted);
@@ -995,6 +1021,7 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 	struct bpf_coro_queue *q = inst->queue;
 	struct bpf_coro_link *link, *found = NULL;
 	unsigned long flags;
+	bool held = false;
 	u32 level;
 
 	if (WARN_ON_ONCE(!aux))
@@ -1012,6 +1039,7 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 	if (found) {
 		list_del(&found->node);
 		found->state = CORO_LINK_TAKEN;
+		held = found->flags & CORO_LINK_HELD;
 		found->flags &= ~CORO_LINK_HELD;
 		WRITE_ONCE(inst->nr, inst->nr - 1);
 		inst->out++;
@@ -1030,8 +1058,13 @@ struct bpf_coro_link *bpf_coro_queue_dequeue(struct bpf_coro_instance *inst,
 		coro_instance_serve(inst);
 	}
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
-	/* The caller keeps the code of the frame alive from here on. */
-	if (found)
+	/*
+	 * The caller keeps the code of the frame alive from here on. A frame with a destroy
+	 * function was held by bpf_coro_keep().
+	 */
+	if (found && held)
+		coro_prog_unhold(found->prog);
+	else if (found)
 		bpf_prog_put(found->prog);
 	return found;
 }
@@ -1212,7 +1245,7 @@ bool bpf_coro_queue_take_back(struct bpf_coro_link *link)
 	}
 	raw_spin_unlock_irqrestore(&inst->lock, flags);
 	if (pending)
-		bpf_prog_put(link->prog);
+		coro_prog_unhold(link->prog);
 	return pending;
 }
 EXPORT_SYMBOL_GPL(bpf_coro_queue_take_back);
