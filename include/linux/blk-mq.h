@@ -1303,4 +1303,37 @@ static inline bool blk_rq_passthrough_stats(struct request *rq,
 		return false;
 	return true;
 }
+
+/*
+ * A request as the host of a BPF coroutine frame, see "Requests as coroutine frames" in
+ * block/blk-mq-bpf.c.
+ */
+
+/* What a request lends a frame: hash, rb_node and elv, which only an elevator uses. */
+#define BLK_MQ_RQ_FRAME	(offsetofend(struct request, elv) - offsetof(struct request, hash))
+
+/* The frame that @rq hosts. */
+static inline void *blk_mq_rq_frame(struct request *rq)
+{
+	return &rq->hash;
+}
+
+/* The request that hosts @frame, for a driver that gets the frame back from a program. */
+static inline struct request *blk_mq_frame_rq(void *frame)
+{
+	return container_of(frame, struct request, hash);
+}
+
+/*
+ * The host of the coroutine frame of a turn that a driver owes one of its queues, for a driver
+ * that runs the work of a queue on a BPF thread. A module cannot register a host, see
+ * bpf_coro_register_host_type(), so the block layer has this one. An object of the driver
+ * starts with it and lends the frame, see bpf_coro_frame_alloc_turn() in block/blk-mq-bpf.c.
+ */
+#define BLK_MQ_TURN_FRAME	64
+
+struct blk_mq_turn_host {
+	u64 frame[BLK_MQ_TURN_FRAME / sizeof(u64)];
+};
+
 #endif /* BLK_MQ_H */
