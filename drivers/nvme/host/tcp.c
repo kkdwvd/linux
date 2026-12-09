@@ -4618,8 +4618,13 @@ static void nvme_tcp_turn_back(struct bpf_coro_instance *inst, struct bpf_coro_l
 
 /*
  * The queue "thread" of the graph. Its continuations sleep, so the keeper takes turns back on
- * a workqueue of kernel threads, that of the driver.
+ * a workqueue of kernel threads. It is one of its own: the work that ends the bindings of a
+ * thread runs on that of the driver and shuts their instances, which flushes the work of the
+ * keeper, and no work may flush another of its own workqueue, whose rescuer runs one at a
+ * time. A turn that the keeper takes back goes to the thread, which memory reclaim may wait
+ * for, so the workqueue has a rescuer too.
  */
+static struct workqueue_struct *nvme_tcp_turn_wq;
 static struct bpf_coro_queue nvme_tcp_turn_queue = {
 	.graph = &nvme_tcp_turn_graph,
 	.queue = NVME_TCP_Q_THREAD,
@@ -5303,8 +5308,10 @@ static void __init nvme_tcp_ext_init(void)
 	nvme_tcp_rq_graph.owner = THIS_MODULE;
 	nvme_tcp_turn_graph.owner = THIS_MODULE;
 	nvme_tcp_held_queue.wq = nvme_tcp_wq;
-	nvme_tcp_turn_queue.wq = nvme_tcp_wq;
-	err = bpf_computation_graph_register(&nvme_tcp_rq_graph);
+	nvme_tcp_turn_wq = alloc_workqueue("nvme_tcp_turn_wq", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	nvme_tcp_turn_queue.wq = nvme_tcp_turn_wq;
+	err = nvme_tcp_turn_wq ? 0 : -ENOMEM;
+	err = err ?: bpf_computation_graph_register(&nvme_tcp_rq_graph);
 	err = err ?: bpf_computation_graph_register(&nvme_tcp_turn_graph);
 	err = err ?: bpf_coro_queue_init(&nvme_tcp_held_queue);
 	err = err ?: bpf_coro_queue_init(&nvme_tcp_turn_queue);
@@ -5322,6 +5329,8 @@ static void __exit nvme_tcp_ext_exit(void)
 {
 	bpf_computation_graph_unregister(&nvme_tcp_turn_graph);
 	bpf_computation_graph_unregister(&nvme_tcp_rq_graph);
+	if (nvme_tcp_turn_wq)
+		destroy_workqueue(nvme_tcp_turn_wq);
 }
 #else
 static inline void nvme_tcp_exec_init(void)
