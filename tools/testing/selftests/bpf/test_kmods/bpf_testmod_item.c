@@ -143,6 +143,29 @@ static void bpf_testmod_item_end(struct bpf_testmod_item *item, u32 how)
 }
 
 /*
+ * The holds that the program of @aux has: those of the keepers of its paths, counted on each
+ * CPU, or its references if it has no such count. The test takes no other.
+ */
+static long bpf_testmod_item_holds(struct bpf_prog_aux *aux)
+{
+	unsigned long __percpu *count;
+	unsigned long sum = 0;
+	int cpu;
+
+	if (!aux->coro_holds.data)
+		return atomic64_read(&aux->refcnt);
+	rcu_read_lock();
+	if (__ref_is_percpu(&aux->coro_holds, &count)) {
+		for_each_possible_cpu(cpu)
+			sum += *per_cpu_ptr(count, cpu);
+	} else {
+		sum = atomic_long_read(&aux->coro_holds.data->count);
+	}
+	rcu_read_unlock();
+	return sum;
+}
+
+/*
  * The keeper gives an item back: it ends by the drop path of its queue.
  *
  * An item that stays in its batch ends in code of its program instead, see
@@ -161,10 +184,10 @@ static void bpf_testmod_item_dropped(struct bpf_coro_instance *inst, struct bpf_
 	if (item->stays) {
 		item->stays = false;
 		/*
-		 * The keeper took a reference on the program when the item went in. It has it
-		 * still if the program has one more than it had then: the test takes no other.
+		 * The keeper took a hold on the program when the item went in. It has it still
+		 * if the program has one more hold than it had then.
 		 */
-		if (atomic64_read(&bpf_coro_frame_prog(item->host.frame)->aux->refcnt) ==
+		if (bpf_testmod_item_holds(bpf_coro_frame_prog(item->host.frame)->aux) ==
 		    item->refs + 1)
 			item->steps |= BPF_TESTMOD_ITEM_HELD;
 		bpf_coro_keep(item->host.frame);
@@ -404,7 +427,7 @@ __bpf_kfunc bool bpf_testmod_item_batch_stay(void *frame__coro_offer,
 	    bpf_coro_frame_prog(frame__coro_offer) != aux->prog)
 		return false;
 	/* The keeper may give the item back as soon as it waits. */
-	item->refs = atomic64_read(&aux->refcnt);
+	item->refs = bpf_testmod_item_holds(aux);
 	item->stays = true;
 	if (bpf_testmod_item_suspend_hosted(ITEM_Q_BATCH, item, frame__coro_offer, 0, aux))
 		return true;

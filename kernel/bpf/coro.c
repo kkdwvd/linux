@@ -1530,7 +1530,7 @@ static void bpf_coro_drop(void *frame, struct bpf_coro_drops *drops)
  *
  * These rules are for frames that have a destroy function. A frame that the kernel keeps
  * in its host (__coro_defer) holds nothing but the host, and its keeper follows the rules
- * under "Hosts": it holds the program with bpf_prog_inc_not_zero(), and where that fails
+ * under "Hosts": it holds the program with coro_prog_hold(), and where that fails
  * it ends the invocation itself, as it does when it takes one back.
  *
  * A bare frame of a host can wait in a queue that programs resume as well. Nothing in front
