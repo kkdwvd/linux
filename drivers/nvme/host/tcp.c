@@ -3569,8 +3569,9 @@ static struct nvmf_transport_ops nvme_tcp_transport = {
  * bpf_nvme_tcp_bind(). From then on, every place that would queue io_work marks the queue
  * owed and wakes the thread, see nvme_tcp_kick(). The thread runs the work one turn at a time
  * with bpf_nvme_tcp_round(), between the turns of its other queues and in the order that it
- * chooses. A turn is one pass of the loop of io_work: a send if nobody else is sending, and a
- * receive, which a budget may cut short. The task that dispatches a request still sends in
+ * chooses. A turn is one pass of the loop of io_work: the sends of what the queue has queued if
+ * nobody else is sending, and a receive, each of which a budget may cut short, see
+ * nvme_tcp_exec_send(). The task that dispatches a request still sends in
  * line where it would have, see nvme_tcp_queue_request().
  *
  * A turn is work of the kernel, and it takes no request from a program. So the kfuncs of the
@@ -3888,7 +3889,27 @@ static int nvme_tcp_try_recv_budget(struct nvme_tcp_queue *queue, u32 budget)
 }
 
 /*
- * One pass of the loop of nvme_tcp_io_work(). Returns above 0 if the pass left work that no
+ * Send what the queue has queued, up to @budget bytes, or all of it for a @budget of 0. Each
+ * request but the last goes with MSG_MORE, see nvme_tcp_queue_more(), so requests that were
+ * queued together leave in as few segments as fit them. A policy that holds requests to
+ * release them in batches gets that. io_work sends one request a pass instead, with a receive
+ * in between that nearly always finds nothing, and a thread would take a turn for each.
+ */
+static int nvme_tcp_exec_send(struct nvme_tcp_queue *queue, u32 budget)
+{
+	struct tcp_sock *tp = tcp_sk(queue->sock->sk);
+	u32 seq = READ_ONCE(tp->write_seq);
+	int result;
+
+	do {
+		result = nvme_tcp_try_send(queue);
+	} while (result > 0 && (!budget || READ_ONCE(tp->write_seq) - seq < budget));
+	return result;
+}
+
+/*
+ * One pass of the loop of nvme_tcp_io_work(), which sends all that it may, see
+ * nvme_tcp_exec_send(). Returns above 0 if the pass left work that no
  * kick owes the queue: data that a budget left in the socket, or a request to send with room
  * for it. io_work passes again after any progress, and the pass after a receive nearly always
  * finds nothing, which costs a thread a turn. Data that arrives later kicks the queue, and so
@@ -3902,7 +3923,7 @@ static int nvme_tcp_exec_turn(struct nvme_tcp_queue *queue, u32 budget)
 
 	if (mutex_trylock(&queue->send_mutex)) {
 		sent = true;
-		result = nvme_tcp_try_send(queue);
+		result = nvme_tcp_exec_send(queue, budget);
 		mutex_unlock(&queue->send_mutex);
 		if (unlikely(result < 0))
 			return result;
@@ -4078,7 +4099,8 @@ __bpf_kfunc int bpf_nvme_tcp_unbind(u32 ctrl, u32 qid)
  * bpf_nvme_tcp_round - Run one turn of the work of a bound nvme-tcp queue, if it is owed
  * @ctrl: the instance of the controller
  * @qid: the queue
- * @budget: the most bytes that the turn receives, or 0 for all that the socket has
+ * @budget: the most bytes that the turn sends and that it receives, or 0 for all that the
+ *	queue has queued and the socket has
  *
  * For the thread that the queue is bound to, between the turns of its other queues. A turn
  * that leaves work leaves the queue owed, for the thread to come back to: it sent, it
@@ -5199,8 +5221,8 @@ __bpf_kfunc void bpf_nvme_tcp_turn_native(struct nvme_tcp_exec *exec)
  * @exec: the binding
  * @budget: as for bpf_nvme_tcp_round()
  *
- * The turn of bpf_nvme_tcp_round(): a send if nobody else is sending, and a receive of up to
- * @budget bytes, 0 for no limit. It ends the invocation. A turn that leaves work, and a kick
+ * The turn of bpf_nvme_tcp_round(): the sends of what the queue has queued if nobody else is
+ * sending, and a receive, each of up to @budget bytes, 0 for no limit. It ends the invocation. A turn that leaves work, and a kick
  * that came while it ran, leave the queue owed, and the kfunc enters kick() for that: the next
  * invocation. If the caller is the thread that the queue is bound to, its next call of
  * bpf_nvme_tcp_round() for the queue returns what this returned, and runs no turn.
