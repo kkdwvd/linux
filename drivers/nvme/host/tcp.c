@@ -3887,33 +3887,37 @@ static int nvme_tcp_try_recv_budget(struct nvme_tcp_queue *queue, u32 budget)
 	return consumed == -EAGAIN ? 0 : consumed;
 }
 
-/* One pass of the loop of nvme_tcp_io_work(). Returns above 0 if there is more to do. */
+/*
+ * One pass of the loop of nvme_tcp_io_work(). Returns above 0 if the pass left work that no
+ * kick owes the queue: data that a budget left in the socket, or a request to send with room
+ * for it. io_work passes again after any progress, and the pass after a receive nearly always
+ * finds nothing, which costs a thread a turn. Data that arrives later kicks the queue, and so
+ * do room that a full socket gets and a request that a sender queues while the pass sends.
+ */
 static int nvme_tcp_exec_turn(struct nvme_tcp_queue *queue, u32 budget)
 {
-	bool pending = false, sent = false;
+	struct sock *sk = queue->sock->sk;
+	bool sent = false;
 	int result;
 
 	if (mutex_trylock(&queue->send_mutex)) {
 		sent = true;
 		result = nvme_tcp_try_send(queue);
 		mutex_unlock(&queue->send_mutex);
-		if (result > 0)
-			pending = true;
-		else if (unlikely(result < 0))
+		if (unlikely(result < 0))
 			return result;
 	}
 
 	result = budget ? nvme_tcp_try_recv_budget(queue, budget) : nvme_tcp_try_recv(queue);
-	if (result > 0)
-		pending = true;
-	else if (unlikely(result < 0))
+	if (unlikely(result < 0))
 		return result;
 
-	if (sent && nvme_tcp_queue_has_pending(queue) &&
-	    sk_stream_is_writeable(queue->sock->sk))
-		pending = true;
-
-	return pending && queue->rd_enabled;
+	if (!queue->rd_enabled)
+		return 0;
+	if (!skb_queue_empty_lockless(&sk->sk_receive_queue))
+		return 1;
+	return sent && (queue->request || nvme_tcp_queue_has_pending(queue)) &&
+	       sk_stream_is_writeable(sk);
 }
 
 __bpf_kfunc_start_defs();
