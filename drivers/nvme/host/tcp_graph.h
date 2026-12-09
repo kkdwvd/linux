@@ -160,8 +160,8 @@ static struct bpf_computation_graph nvme_tcp_rq_graph = {
  *   the frame.
  *
  * "due": a program took the continuation out, in a task, where it may sleep.
- * - bpf_nvme_tcp_turn_run() runs the turn: a send if nobody else is sending, and a receive
- *   of up to a budget. That ends the invocation. A turn that leaves work makes the queue owed
+ * - bpf_nvme_tcp_turn_run() runs the turn: the sends of what the queue has queued if nobody
+ *   else is sending, and a receive, each of up to a budget. That ends the invocation. A turn that leaves work makes the queue owed
  *   again, which is the next invocation.
  *
  * At every node bpf_nvme_tcp_turn_native() ends the invocation with the kernel's own turn: the
