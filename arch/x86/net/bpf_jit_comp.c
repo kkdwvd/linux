@@ -5966,7 +5966,8 @@ void bpf_arch_poke_desc_update(struct bpf_jit_poke_descriptor *poke,
 
 bool bpf_jit_supports_arena(void)
 {
-	return true;
+	/* The lockless arena installers cannot update Xen PV's pinned page tables. */
+	return !cpu_feature_enabled(X86_FEATURE_XENPV);
 }
 
 bool bpf_jit_supports_insn(struct bpf_insn *insn, bool in_arena)

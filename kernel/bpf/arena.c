@@ -17,7 +17,6 @@
 #include <linux/rcupdate_wait.h>
 #include <linux/pgalloc.h>
 #include <asm/tlbflush.h>
-#include <xen/xen.h>
 #include "range_tree.h"
 
 /*
@@ -41,6 +40,13 @@
  * where r12 == kern_vm_start and off is s16.
  * Hence allocate 4Gb + GUARD_SZ/2 on each side.
  *
+ * The arena frees the PTE tables of its band when the map is destroyed, so
+ * the PMD slots the band touches must belong to this arena alone: a slot
+ * shared with a neighbouring vmalloc area would hold that neighbour's PTEs in
+ * the same table. get_vm_area() only page-aligns, so the area is 2 * PMD_SIZE
+ * larger than needed and kern_vm_start is rounded up to PMD_SIZE, which keeps
+ * the lower guard and every slot the band touches inside the area.
+ *
  * Initially kernel vm_area and user vma are not populated.
  * User space can fault-in any address which will insert the page
  * into kernel and user vma.
@@ -51,7 +57,8 @@
 
 /* number of bytes addressable by LDX/STX insn with 16-bit 'off' field */
 #define GUARD_SZ round_up(1ull << sizeof_field(struct bpf_insn, off) * 8, PAGE_SIZE << 1)
-#define KERN_VM_SZ (SZ_4G + GUARD_SZ)
+/* 4G + guards, plus the slack to make the band's PMD slots exclusive, see above */
+#define KERN_VM_SZ (SZ_4G + GUARD_SZ + 2 * PMD_SIZE)
 
 static struct latch_tree_root arena_tree;
 static DEFINE_SPINLOCK(arena_tree_lock);
@@ -314,7 +321,7 @@ static struct page *arena_scratch_page(struct arena_base *base, unsigned int ind
 static bool typed_arena_supported(void)
 {
 #if defined(ptep_try_set) && CONFIG_PGTABLE_LEVELS > 2
-	return !xen_pv_domain() && (IS_ENABLED(CONFIG_X86_64) || IS_ENABLED(CONFIG_ARM64));
+	return IS_ENABLED(CONFIG_X86_64) || IS_ENABLED(CONFIG_ARM64);
 #else
 	return false;
 #endif
@@ -530,7 +537,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 
 	arena->raw.arena = arena;
 	arena->raw.vm = kern_vm;
-	arena->raw.start = (unsigned long)kern_vm->addr + GUARD_SZ / 2;
+	arena->raw.start = ALIGN((unsigned long)kern_vm->addr + GUARD_SZ / 2, PMD_SIZE);
 	arena->raw.end = arena->raw.start + SZ_4G + GUARD_SZ / 2;
 	arena->user_vm_start = attr->map_extra;
 	if (arena->user_vm_start)
@@ -732,7 +739,7 @@ static void typed_free_page(struct typed_region *r, struct page *page, unsigned 
 	cond_resched();
 }
 
-/* Free each data page once, even if many entries map scratch. */
+/* Free the data page a PTE of a detached table maps, if any. */
 static void arena_free_pte_page(struct arena_base *base, pte_t pte, unsigned int index)
 {
 	struct page *page;
@@ -760,33 +767,40 @@ static void arena_free_pte_page(struct arena_base *base, pte_t pte, unsigned int
 	}
 }
 
-static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
-{
-	arena_free_pte_page(data, ptep_get(ptep), pte_index(addr));
-	return 0;
-}
-
-/* The table has been detached and its translations have been flushed. */
+/* Free a table that was detached from its PMD entry and whose translations were flushed. */
 static void arena_free_pt(struct arena_base *base, pte_t *table)
 {
 	unsigned long i;
 
 	for (i = 0; i < PTRS_PER_PTE; i++)
 		arena_free_pte_page(base, ptep_get(&table[i]), i);
-	pagetable_dtor_free(virt_to_ptdesc(table));
+	if (arena_typed(base))
+		pagetable_dtor_free(virt_to_ptdesc(table));
+	else
+		pte_free_kernel(&init_mm, table);
 }
 
 /*
- * A typed region owns all the PMD slots it spans. After the last reader
- * has left, detach the private tables and invalidate cached page table
- * walks before freeing the tables or the data pages they map. Remember
- * the tables so one flush suffices. If the array allocation fails, flush
- * each slot separately.
+ * Detach and free every PTE table of the band, with the data pages they still
+ * map. Nothing else is alive: no program runs, no user vma exists (the caller
+ * checks) and the deferred frees have been drained, so a plain pmd_clear()
+ * detaches a table and the kernel-fault handler cannot interfere. Clear every
+ * slot first, flush once, and only then free anything: no stale TLB entry or
+ * walk-cache entry can reach a freed data page or a freed table. The flush
+ * must cover the walk-cache entries that name the detached tables, which a
+ * plain range flush does not on arm64 (a last-level invalidation), hence
+ * flush_tlb_kernel_pgtable_range(). The tables are remembered in an array
+ * rather than through their struct pages, whose list fields belong to the
+ * architecture's table allocator where tables are fragments of a page (s390).
+ * Without the array each table is flushed and freed on its own, slower but
+ * correct.
  */
 static void arena_free_pgtables(struct arena_base *base)
 {
 	unsigned long start = base->start;
 	unsigned long end = base->end;
+	unsigned long area_start = (unsigned long)base->vm->addr;
+	unsigned long area_end = area_start + get_vm_area_size(base->vm);
 	unsigned long addr, i, nr = 0;
 	pte_t **tables;
 
@@ -804,8 +818,26 @@ static void arena_free_pgtables(struct arena_base *base)
 		pmd = pmdp_get(pmdp);
 		if (pmd_none(pmd))
 			continue;
+		/*
+		 * The band is placed so that every slot it touches lies inside
+		 * the arena's own area. A table in a slot shared with a
+		 * neighbouring vmalloc area could hold that neighbour's PTEs;
+		 * it must be left alone.
+		 */
+		if (WARN_ON_ONCE(slot < area_start || slot + PMD_SIZE > area_end))
+			continue;
 		table = (pte_t *)pmd_page_vaddr(pmd);
 		pmd_clear(pmdp);
+#ifdef CONFIG_PPC_64S_HASH_MMU
+		/*
+		 * On hash MMUs flush_tlb_kernel_range() is a no-op. Evict
+		 * the HPTEs using the detached table, while it still holds
+		 * the hash slot for each mapping. All users are gone, so
+		 * no hash fault can repopulate the entries.
+		 */
+		if (!radix_enabled())
+			flush_hash_table_pmd_range(&init_mm, &pmd, slot);
+#endif
 		if (tables) {
 			tables[nr++] = table;
 			continue;
@@ -1008,9 +1040,7 @@ static void arena_map_destroy(struct work_struct *work)
 
 	/* Fault handlers that found the arena before its removal have finished. */
 	typed_arenas_free(arena);
-	/* Free the raw data pages before free_vm_area() clears their PTEs. */
-	apply_to_existing_page_range(&init_mm, arena->raw.start, arena->raw.end - arena->raw.start,
-				     existing_page_cb, &arena->raw);
+	arena_free_pgtables(&arena->raw);
 	free_vm_area(arena->raw.vm);
 	range_tree_destroy(&arena->raw.rt);
 	__free_page(arena->raw.scratch_page);
