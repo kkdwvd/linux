@@ -386,6 +386,13 @@ static bool reg_not_null(struct bpf_verifier_env *env, const struct bpf_reg_stat
 		type == CONST_PTR_TO_MAP;
 }
 
+static struct bpf_typed_arena *find_typed_arena(struct bpf_verifier_env *env, u32 id)
+{
+	int i = bpf_index_find(&env->typed_arena_index, id);
+
+	return i < 0 ? NULL : env->typed_arenas[i];
+}
+
 static struct btf_record *reg_btf_record(const struct bpf_reg_state *reg)
 {
 	struct btf_record *rec = NULL;
@@ -19117,6 +19124,174 @@ static int check_addr_space_cast(struct bpf_verifier_env *env, struct bpf_insn *
 	return 0;
 }
 
+/*
+ * Register a type once per load, including all entries and repeated
+ * verifier passes. Its address must stay stable across saved snapshots.
+ */
+static struct bpf_typed_arena *typed_arena_register(struct bpf_verifier_env *env, u32 btf_id)
+{
+	struct btf *btf = env->prog->aux->btf;
+	struct bpf_typed_arena *ta;
+	struct btf_record *record;
+	const struct btf_type *t;
+	const char *tname;
+	struct bpf_map *map;
+	u32 i;
+	int err;
+
+	if (!IS_ENABLED(CONFIG_64BIT) || !IS_ENABLED(CONFIG_MMU))
+		return ERR_PTR(-EOPNOTSUPP);
+	ta = find_typed_arena(env, btf_id);
+	if (ta)
+		return ta;
+	map = bpf_prog_arena(env->prog);
+	if (!map || !(map->map_flags & BPF_F_TYPED_ARENA)) {
+		verbose(env, "typed arena objects need an arena map created with BPF_F_TYPED_ARENA\n");
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+
+	t = btf_type_by_id(btf, btf_id);
+	if (!t || !__btf_type_is_struct(t)) {
+		verbose(env, "typed_arena_cast type ID %u is not a struct\n", btf_id);
+		return ERR_PTR(-EINVAL);
+	}
+	tname = btf_name_by_offset(btf, t->name_off);
+
+	record = btf_typed_arena_record(btf, btf_id);
+	if (IS_ERR(record)) {
+		if (PTR_ERR(record) == -EINTR || PTR_ERR(record) == -ENOMEM)
+			return ERR_CAST(record);
+		verbose(env, "struct %s has invalid special fields\n", tname);
+		return ERR_CAST(record);
+	}
+	if (!record) {
+		verbose(env, "struct %s has no special fields and needs no typed arena\n", tname);
+		return ERR_PTR(-EINVAL);
+	}
+	for (i = 0; i < record->cnt; i++) {
+		/* Check the final offset, including any enclosing struct. */
+		if (!IS_ALIGNED(record->fields[i].offset, sizeof(u64))) {
+			verbose(env, "struct %s has a misaligned special field at offset %u\n",
+				tname, record->fields[i].offset);
+			return ERR_PTR(-EINVAL);
+		}
+		if (record->fields[i].type & (BPF_KPTR | BPF_TYPED_PTR))
+			continue;
+		verbose(env, "struct %s field %s is not supported in a typed arena\n", tname,
+			btf_field_type_name(record->fields[i].type));
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+
+	if (!bpf_table_next(env->typed_arenas, env->typed_arena_cnt))
+		return ERR_PTR(-ENOMEM);
+	ta = bpf_typed_arena_get(map, btf, btf_id, record);
+	if (IS_ERR(ta)) {
+		switch (PTR_ERR(ta)) {
+		case -E2BIG:
+			verbose(env, "struct %s does not fit its typed arena: slot larger than a PMD\n",
+				tname);
+			break;
+		case -EOPNOTSUPP:
+			verbose(env, "typed arenas are not supported on this architecture\n");
+			break;
+		default:
+			verbose(env, "cannot register a typed arena for struct %s: %ld\n",
+				tname, PTR_ERR(ta));
+		}
+		return ta;
+	}
+	err = bpf_index_add(&env->typed_arena_index, btf_id, env->typed_arena_cnt);
+	if (err) {
+		bpf_typed_arena_put(map, ta, false);
+		return ERR_PTR(err);
+	}
+	env->typed_arenas[env->typed_arena_cnt++] = ta;
+	verbose(env, "typed arena for struct %s: slot %u bytes, chunk %u bytes, %llu objects, size %llu bytes\n",
+		tname, bpf_typed_arena_slot(ta), bpf_typed_arena_chunk(ta),
+		bpf_typed_arena_size(ta) >> ta->slot_shift, bpf_typed_arena_size(ta));
+	return ta;
+}
+
+/*
+ * dst = typed_arena_cast(src, imm) makes a trusted pointer to an object of the
+ * struct imm names out of the value in src. What that takes depends on the
+ * value, and the compiler that inserts the cast at every use of a pointer to
+ * the struct cannot tell, since the same struct lives in typed arenas, in
+ * allocated objects, in map values and on the stack. So the verifier decides
+ * per path. A scalar, a raw arena pointer, or a typed arena pointer that is
+ * unsanitized, of another struct, or moved inside its object is sanitized:
+ * dst becomes a pointer to the start of an object of the struct's typed
+ * arena, and the lowering masks and rebases the value. A sanitized pointer of
+ * that typed arena at offset zero is already what the cast makes, so dst is a
+ * copy of src; the sequence is a no-op on it, which lets such a path share
+ * the instruction with sanitizing ones. Any other verified pointer, to an
+ * allocated object, a map value, the stack, or anything else, is copied as it
+ * is, with its state, offset and references: the cast has nothing to add to
+ * what the verifier already knows, and needs no arena and no registration. A
+ * typed arena pointer that may be NULL, an allocation's result, is one of
+ * these: sanitizing it would turn a failed allocation into object 0, so it is
+ * copied and keeps its check.
+ *
+ * The lowering is per instruction and runs on every path through it, so a
+ * path that copies a verified pointer of another kind cannot share the
+ * instruction with a path that sanitizes: the sequence would mask a pointer
+ * that is not in the slice. Such a program is rejected.
+ */
+static int check_typed_arena_cast(struct bpf_verifier_env *env, struct bpf_insn *insn)
+{
+	struct bpf_insn_aux_data *aux = &env->insn_aux_data[env->insn_idx];
+	struct bpf_reg_state *regs = cur_regs(env);
+	struct bpf_reg_state *src = &regs[insn->src_reg];
+	struct bpf_reg_state *dst = &regs[insn->dst_reg];
+	struct bpf_typed_arena *ta;
+
+	if (src->type != SCALAR_VALUE && base_type(src->type) != PTR_TO_ARENA &&
+	    (!type_is_typed_arena_obj(src->type) || type_flag(src->type) & PTR_MAYBE_NULL)) {
+		if (aux->sanitize_needed) {
+			bpf_note_fixups_differ(env);
+			verbose(env, "insn %d casts values that need different treatment on different paths\n",
+				env->insn_idx);
+			return -EINVAL;
+		}
+		aux->sanitize_plain |= BIT(insn->src_reg);
+		*dst = *src;
+		return 0;
+	}
+
+	/* The arena itself needs CAP_PERFMON, so the leak rules already permit a kernel pointer. */
+	if (!env->prog->aux->arena) {
+		verbose(env, "typed_arena_cast insn can only be used in a program that has an associated arena\n");
+		return -EINVAL;
+	}
+	if (!env->prog->aux->btf) {
+		verbose(env, "typed_arena_cast insn requires program BTF\n");
+		return -EINVAL;
+	}
+	ta = typed_arena_register(env, insn->imm);
+	if (IS_ERR(ta))
+		return PTR_ERR(ta);
+	aux->typed_arena = ta;
+
+	if (src->type == (PTR_TO_BTF_ID | MEM_ARENA) && src->btf_id == ta->btf_id &&
+	    tnum_is_const(src->var_off) && !src->var_off.value) {
+		*dst = *src;
+		return 0;
+	}
+	if (aux->sanitize_plain) {
+		bpf_note_fixups_differ(env);
+		verbose(env, "insn %d casts values that need different treatment on different paths\n",
+			env->insn_idx);
+		return -EINVAL;
+	}
+	aux->sanitize_needed = true;
+
+	mark_reg_known_zero(env, regs, insn->dst_reg);
+	dst->type = PTR_TO_BTF_ID | MEM_ARENA;
+	dst->btf = env->prog->aux->btf;
+	dst->btf_id = ta->btf_id;
+	return 0;
+}
+
 /* check validity of 32-bit and 64-bit arithmetic operations */
 static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 {
@@ -19176,7 +19351,11 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 			struct bpf_reg_state *dst_reg = regs + insn->dst_reg;
 
 			if (BPF_CLASS(insn->code) == BPF_ALU64) {
-				if (insn->imm) {
+				if (insn->off == BPF_TYPED_ARENA_CAST) {
+					err = check_typed_arena_cast(env, insn);
+					if (err)
+						return err;
+				} else if (insn->imm) {
 					/* off == BPF_ADDR_SPACE_CAST */
 					err = check_addr_space_cast(env, insn, dst_reg, src_reg);
 					if (err)
@@ -24005,6 +24184,11 @@ static int check_alu_fields(struct bpf_verifier_env *env, struct bpf_insn *insn)
 					verbose(env, "addr_space_cast insn can only convert between address space 1 and 0\n");
 					return -EINVAL;
 				}
+			} else if (insn->off == BPF_TYPED_ARENA_CAST) {
+				if (insn->imm <= 0) {
+					verbose(env, "typed_arena_cast requires a positive type ID\n");
+					return -EINVAL;
+				}
 			} else if ((insn->off != 0 && insn->off != 8 &&
 				    insn->off != 16 && insn->off != 32) || insn->imm) {
 				verbose(env, "BPF_MOV uses reserved fields\n");
@@ -24486,6 +24670,22 @@ static int resolve_func_ptrs(struct bpf_verifier_env *env)
 		}
 	}
 	return 0;
+}
+
+/*
+ * Pin each type once to the map on success. A failure after used_maps
+ * was handed to the program must still retract the load's registrations.
+ */
+static void release_typed_arenas(struct bpf_verifier_env *env, bool success)
+{
+	u32 i;
+
+	if (!IS_ENABLED(CONFIG_64BIT) || !IS_ENABLED(CONFIG_MMU))
+		return;
+	for (i = 0; i < env->typed_arena_cnt; i++)
+		bpf_typed_arena_put(bpf_prog_arena(env->prog), env->typed_arenas[i], success);
+	kvfree(env->typed_arenas);
+	kvfree(env->typed_arena_index.slots);
 }
 
 /* drop refcnt of maps used by the rejected program */
@@ -28010,6 +28210,8 @@ skip_full_check:
 		ret = bpf_insert_recursion_checks(env);
 
 	if (ret == 0)
+		ret = bpf_lower_typed_arena_insns(env);
+	if (ret == 0)
 		bpf_lower_cast_mov(env);
 
 	if (is_priv) {
@@ -28093,6 +28295,7 @@ err_release_maps:
 		ret = err;
 	if (ret)
 		release_insn_arrays(env);
+	release_typed_arenas(env, !ret);
 	if (!env->prog->aux->used_maps)
 		/* if we didn't copy map pointers into bpf_prog_info, release
 		 * them now. Otherwise free_used_maps() will release them.
@@ -28112,6 +28315,7 @@ err_prep:
 	if (err)
 		ret = err;
 	release_insn_arrays(env);
+	release_typed_arenas(env, false);
 	release_maps(env);
 	release_btfs(env);
 err_free_env:

@@ -1311,7 +1311,12 @@ struct bpf_insn_aux_data {
 		u64 call_with_percpu_alloc_ptr;
 		u64 call_num;	/* any of these, or the offset of a refcount */
 	};
-	struct btf_struct_meta *kptr_struct_meta;
+	union {
+		struct btf_struct_meta *kptr_struct_meta;
+		struct bpf_typed_arena *typed_arena; /* cast or page kfunc */
+	};
+	u16 sanitize_plain;
+	bool sanitize_needed;
 	u64 suspect_loops; /* of the states that got here */
 	u64 map_key_state; /* constant (32 bit) key tracking for maps */
 	int ctx_field_size; /* the ctx field size for load insn, maybe 0 */
@@ -1988,6 +1993,10 @@ struct bpf_verifier_env {
 	u32 loop_entry_cnt;		/* see loop_stack_entry.entry_id */
 	);
 	struct bpf_verifier_state *cur_state; /* current verifier state */
+	/* One reference per type across all entries and passes, until bpf_check() ends. */
+	struct bpf_typed_arena **typed_arenas;
+	struct bpf_index typed_arena_index;
+	u32 typed_arena_cnt;
 	struct bpf_map **used_maps;	/* array of map's used by eBPF program */
 	struct btf_mod_pair *used_btfs;	/* array of BTF's used by BPF program */
 	struct bpf_index used_index;	/* address of a map or BTF -> entry of these two */
@@ -2801,6 +2810,11 @@ static inline bool type_is_local_obj(u32 type)
 	return type & (MEM_ALLOC | MEM_ARENA);
 }
 
+static inline bool insn_is_typed_arena_cast(const struct bpf_insn *insn)
+{
+	return insn->code == (BPF_ALU64 | BPF_MOV | BPF_X) && insn->off == BPF_TYPED_ARENA_CAST;
+}
+
 static inline bool type_is_non_owning_ref(u32 type)
 {
 	return type_is_ptr_alloc_obj(type) && type_flag(type) & NON_OWN_REF;
@@ -3247,6 +3261,7 @@ void bpf_opt_hard_wire_dead_code_branches(struct bpf_verifier_env *env);
 int bpf_opt_remove_dead_code(struct bpf_verifier_env *env);
 int bpf_opt_remove_nops(struct bpf_verifier_env *env);
 struct btf_record *btf_typed_arena_record(struct btf *btf, u32 id);
+int bpf_lower_typed_arena_insns(struct bpf_verifier_env *env);
 void bpf_lower_cast_mov(struct bpf_verifier_env *env);
 int bpf_insert_arena_stack(struct bpf_verifier_env *env);
 int bpf_opt_subreg_zext_lo32_rnd_hi32(struct bpf_verifier_env *env, const union bpf_attr *attr);

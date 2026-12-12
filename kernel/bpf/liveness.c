@@ -1554,9 +1554,10 @@ static void arg_track_xfer(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		if (code == BPF_MOV) {
 			if (insn->off == 0) {
 				*dst = *src;
-			} else if (insn->off == BPF_ADDR_SPACE_CAST && insn->imm == 1) {
+			} else if ((insn->off == BPF_ADDR_SPACE_CAST && insn->imm == 1) ||
+				   insn->off == BPF_TYPED_ARENA_CAST) {
 				/*
-				 * The cast of a pointer to stack to as(0) is a move. But src
+				 * Both casts copy a pointer to the stack unchanged. But src
 				 * can be a stale spill, see below. Then it's a number for the
 				 * verifier, and dst points to arena. A store through dst must
 				 * not count as a certain store to a slot of the stack.

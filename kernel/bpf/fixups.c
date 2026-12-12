@@ -1371,11 +1371,55 @@ static bool insn_is_nop(struct bpf_verifier_env *env, int i, int next)
 	       !memcmp(&insn, &MAY_GOTO_0, sizeof(MAY_GOTO_0));
 }
 
-/* Is @insn an addr_space_cast of a register into itself? bpf_lower_cast_mov() may remove it. */
+static int bpf_typed_arena_cast_insns(const struct bpf_typed_arena *ta, u8 dst, u8 src,
+				       struct bpf_insn *buf)
+{
+	struct bpf_insn base[] = { BPF_LD_IMM64(BPF_REG_AX, (unsigned long)ta->base) };
+	int cnt = 0;
+
+	if (dst != src)
+		buf[cnt++] = BPF_MOV64_REG(dst, src);
+	buf[cnt++] = BPF_ALU64_IMM(BPF_AND, dst, bpf_typed_arena_mask(ta));
+	buf[cnt++] = base[0];
+	buf[cnt++] = base[1];
+	buf[cnt++] = BPF_ALU64_REG(BPF_ADD, dst, BPF_REG_AX);
+	return cnt;
+}
+
+/* A cast of an already verified pointer is a move. */
+int bpf_lower_typed_arena_insns(struct bpf_verifier_env *env)
+{
+	struct bpf_insn_aux_data *aux = env->insn_aux_data;
+	struct bpf_insn *insns = env->prog->insnsi;
+	int i;
+
+	for (i = 0; i < env->prog->len; i++) {
+		struct bpf_insn *insn = &insns[i], buf[5];
+		int cnt, err;
+
+		if (insn_is_typed_arena_cast(insn)) {
+			if (!aux[i].sanitize_needed) {
+				aux[i].cast_mov = true;
+				continue;
+			}
+			cnt = bpf_typed_arena_cast_insns(aux[i].typed_arena, insn->dst_reg,
+							 insn->src_reg, buf);
+			err = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, buf, cnt));
+		} else {
+			continue;
+		}
+		if (err)
+			return err;
+	}
+	return bpf_patch_list_commit(env);
+}
+
+/* bpf_lower_cast_mov() may remove a cast of a register into itself. */
 static bool cast_may_be_nop(const struct bpf_insn *insn)
 {
 	return insn->code == (BPF_ALU64 | BPF_MOV | BPF_X) &&
-	       insn->off == BPF_ADDR_SPACE_CAST && insn->dst_reg == insn->src_reg;
+	       (insn->off == BPF_ADDR_SPACE_CAST || insn->off == BPF_TYPED_ARENA_CAST) &&
+	       insn->dst_reg == insn->src_reg;
 }
 
 /*
@@ -1404,7 +1448,7 @@ void bpf_mark_may_goto_nops(struct bpf_verifier_env *env)
 	}
 }
 
-/* addr_space_cast of a pointer that is not in arena is a move, see is_cast_mov() */
+/* A cast of a pointer the verifier already knows can be a move. */
 void bpf_lower_cast_mov(struct bpf_verifier_env *env)
 {
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
