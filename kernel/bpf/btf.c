@@ -253,6 +253,11 @@ struct btf_struct_ops_tab {
 	struct bpf_struct_ops_desc ops[];
 };
 
+struct btf_typed_struct {
+	bool typed;
+	struct btf_record *record;
+};
+
 struct btf {
 	void *data;
 	struct btf_type **types;
@@ -273,6 +278,8 @@ struct btf {
 	struct btf_struct_metas *struct_meta_tab;
 	struct btf_struct_ops_tab *struct_ops_tab;
 	struct btf_layout *layout;
+	/* Built on the first typed arena registration, independent of allocated objects. */
+	struct btf_typed_struct *typed_structs;
 
 	/* split BTF support */
 	struct btf *base_btf;
@@ -1862,6 +1869,13 @@ static void btf_free_struct_ops_tab(struct btf *btf)
 static void btf_free(struct btf *btf)
 {
 	btf_free_struct_meta_tab(btf);
+	if (btf->typed_structs) {
+		u32 i;
+
+		for (i = 1; i < btf_nr_types(btf); i++)
+			btf_record_free(btf->typed_structs[i].record);
+		kvfree(btf->typed_structs);
+	}
 	btf_free_dtor_kfunc_tab(btf);
 	btf_free_kfunc_set_tab(btf);
 	btf_free_struct_ops_tab(btf);
@@ -3583,6 +3597,7 @@ static int btf_find_kptr(const struct btf *btf, const struct btf_type *t,
 	};
 	struct btf_type_tag_walk_ctx ctx;
 	enum btf_field_type type = 0;
+	const struct btf_type *ptr;
 	int err;
 	u32 res_id;
 
@@ -3592,6 +3607,7 @@ static int btf_find_kptr(const struct btf *btf, const struct btf_type *t,
 	/* For PTR, sz is always == 8 */
 	if (!btf_type_is_ptr(t))
 		return BTF_FIELD_IGNORE;
+	ptr = t;
 
 	ctx.t = t;
 	err = btf_type_tag_walk(btf, &ctx, kptr_type_tags,
@@ -3602,6 +3618,15 @@ static int btf_find_kptr(const struct btf *btf, const struct btf_type *t,
 	t = ctx.t;
 	res_id = ctx.id;
 	type = ctx.res;
+
+	/*
+	 * A plain pointer to a struct that has a typed arena is a typed pointer
+	 * field: an object of that struct, or NULL, whatever the program wrote.
+	 * Arena pointers are user addresses and stay plain scalars.
+	 */
+	if (!type && field_mask & BPF_TYPED_PTR && __btf_type_is_struct(t) &&
+	    !btf_type_is_arena_ptr(btf, ptr) && btf->typed_structs[res_id].typed)
+		type = BPF_TYPED_PTR;
 
 	if (!(type & field_mask))
 		return BTF_FIELD_IGNORE;
@@ -3803,7 +3828,7 @@ static int btf_get_field_type(const struct btf *btf, const struct btf_type *var_
 	}
 
 	/* Only return BPF_KPTR when all other types with matchable names fail */
-	if (field_mask & (BPF_KPTR | BPF_UPTR) && !__btf_type_is_struct(var_type)) {
+	if (field_mask & (BPF_KPTR | BPF_UPTR | BPF_TYPED_PTR) && !__btf_type_is_struct(var_type)) {
 		type = BPF_KPTR_REF;
 		goto end;
 	}
@@ -3871,7 +3896,7 @@ static int btf_repeat_fields(struct btf_field_walk *w, u32 first, u32 cnt, u32 b
 		for (j = first; j < first + cnt; j++) {
 			info = w->info[j];
 			info.off += by;
-			if (array && !(info.type & (BPF_KPTR | BPF_UPTR | BPF_GRAPH_ROOT)))
+			if (array && !(info.type & (BPF_KPTR | BPF_UPTR | BPF_TYPED_PTR | BPF_GRAPH_ROOT)))
 				return -EINVAL;
 			if (info.type & w->seen_mask)
 				return -E2BIG;
@@ -3968,6 +3993,7 @@ static int btf_find_field_one(const struct btf *btf,
 	case BPF_KPTR_REF:
 	case BPF_KPTR_PERCPU:
 	case BPF_UPTR:
+	case BPF_TYPED_PTR:
 		ret = btf_find_kptr(btf, var_type, off, sz, &info, w->field_mask);
 		if (ret < 0)
 			return ret;
@@ -4274,6 +4300,11 @@ struct btf_record *btf_parse_fields(const struct btf *btf, const struct btf_type
 			ret = btf_parse_kptr(btf, &rec->fields[i], &info_arr[i]);
 			if (ret < 0)
 				goto end;
+			break;
+		case BPF_TYPED_PTR:
+			/* The pointee is in this BTF, which outlives the record. */
+			rec->fields[i].kptr.btf = (struct btf *)btf;
+			rec->fields[i].kptr.btf_id = info_arr[i].kptr.type_id;
 			break;
 		case BPF_LIST_HEAD:
 			ret = btf_parse_list_head(btf, &rec->fields[i], &info_arr[i]);
@@ -6428,6 +6459,126 @@ struct btf_struct_meta *btf_find_struct_meta(const struct btf *btf, u32 btf_id)
 	return bsearch(&btf_id, tab->types, tab->cnt, sizeof(tab->types[0]), btf_id_cmp_func);
 }
 
+/*
+ * A struct becomes typed if it holds a kptr, embeds a typed struct or
+ * has a pointer to one. Walk the reverse edges once so a long chain of
+ * pointers does not need one scan of the BTF per link. A cycle with no
+ * special field is just ordinary memory.
+ */
+static int btf_build_typed_structs(struct btf *btf)
+{
+	struct edge {
+		u32 owner;
+		u32 next;
+	} *edges __free(kvfree) = NULL;
+	struct btf_typed_struct *types __free(kvfree) = NULL;
+	u32 *heads __free(kvfree) = NULL;
+	u32 *queue __free(kvfree) = NULL;
+	u32 i, head = 0, tail = 0, cnt = 0, n = btf_nr_types(btf);
+
+	types = kvcalloc(n, sizeof(*types), BPF_VERIFIER_GFP);
+	heads = kvcalloc(n, sizeof(*heads), BPF_VERIFIER_GFP);
+	queue = kvmalloc_array(n, sizeof(*queue), BPF_VERIFIER_GFP);
+	if (!types || !heads || !queue)
+		return -ENOMEM;
+	for (i = 1; i < n; i++) {
+		const struct btf_type *t = btf_type_by_id(btf, i);
+		const struct btf_member *m;
+		int j;
+
+		if (bpf_must_abort())
+			return -EINTR;
+		if (!__btf_type_is_struct(t))
+			continue;
+		for_each_member(j, t, m) {
+			const struct btf_type *member = btf_type_by_id(btf, m->type);
+			struct btf_field_info info;
+			u32 id = m->type;
+			int ret;
+
+			while (btf_type_is_array(member)) {
+				id = btf_array(member)->type;
+				member = btf_type_by_id(btf, id);
+			}
+			if (btf_type_is_volatile(member)) {
+				id = member->type;
+				member = btf_type_by_id(btf, id);
+			}
+			if (btf_type_is_ptr(member)) {
+				ret = btf_find_kptr(btf, member, 0, 0, &info, BPF_KPTR | BPF_UPTR);
+				if (ret == BTF_FIELD_FOUND && (info.type & BPF_KPTR)) {
+					types[i].typed = true;
+					queue[tail++] = i;
+					break;
+				}
+				if (ret || btf_type_is_arena_ptr(btf, member))
+					continue;
+				member = btf_type_skip_modifiers(btf, member->type, &id);
+			}
+			if (!__btf_type_is_struct(member))
+				continue;
+			if (!bpf_table_next(edges, cnt))
+				return -ENOMEM;
+			edges[cnt] = (struct edge){ .owner = i, .next = heads[id] };
+			heads[id] = ++cnt;
+		}
+	}
+
+	while (head < tail) {
+		u32 e;
+
+		if (bpf_must_abort())
+			return -EINTR;
+		for (e = heads[queue[head++]]; e; e = edges[e - 1].next) {
+			u32 owner = edges[e - 1].owner;
+
+			if (!types[owner].typed) {
+				types[owner].typed = true;
+				queue[tail++] = owner;
+			}
+		}
+	}
+
+	if (!cmpxchg(&btf->typed_structs, NULL, types))
+		types = NULL;
+	return 0;
+}
+
+/*
+ * A plain pointer to a typed struct is special only in a typed arena.
+ * Keep these records separate from those of bpf_obj_new(). Concurrent
+ * registrations can share a BTF, so publish only a complete record.
+ */
+struct btf_record *btf_typed_arena_record(struct btf *btf, u32 id)
+{
+	struct btf_typed_struct *types = smp_load_acquire(&btf->typed_structs);
+	struct btf_record *record, *old;
+	int err;
+
+	if (!types) {
+		err = btf_build_typed_structs(btf);
+		if (err)
+			return ERR_PTR(err);
+		types = smp_load_acquire(&btf->typed_structs);
+	}
+	record = smp_load_acquire(&types[id].record);
+	if (record)
+		return record;
+	record = btf_parse_fields(btf, btf_type_by_id(btf, id),
+				  BPF_SPIN_LOCK | BPF_RES_SPIN_LOCK | BPF_TIMER | BPF_KPTR |
+				  BPF_LIST_HEAD | BPF_LIST_NODE | BPF_RB_ROOT | BPF_RB_NODE |
+				  BPF_REFCOUNT | BPF_WORKQUEUE | BPF_UPTR | BPF_TASK_WORK |
+				  BPF_RCU_HEAD | BPF_TYPED_PTR, btf_type_by_id(btf, id)->size);
+	if (IS_ERR_OR_NULL(record))
+		return record;
+	old = cmpxchg(&types[id].record, NULL, record);
+	if (old) {
+		btf_record_free(record);
+		return smp_load_acquire(&types[id].record);
+	}
+	return record;
+}
+
 static int btf_check_modifier_chain_length(struct btf_verifier_env *env,
 					   struct btf *btf, int start_id)
 {
@@ -8161,16 +8312,32 @@ int btf_struct_access(struct bpf_verifier_log *log,
 		return -EINVAL;
 	}
 	off = min_off;
+	t = btf_type_by_id(btf, id);
+	if (type_is_typed_arena_obj(reg->type)) {
+		if (min_off != max_off) {
+			bpf_log(log, "variable offset into a typed arena object\n");
+			return -EACCES;
+		}
+		if (min_off < 0 || min_off + size > t->size) {
+			bpf_log(log, "access beyond struct %s at off %d size %d\n",
+				__btf_name_by_offset(btf, t->name_off), off, size);
+			return -EACCES;
+		}
+	}
 
-	while (type_is_alloc(reg->type)) {
+	while (type_is_local_obj(reg->type)) {
 		struct btf_struct_meta *meta;
 		struct btf_record *rec;
 		int i;
 
-		meta = btf_find_struct_meta(btf, id);
-		if (!meta)
-			break;
-		rec = meta->record;
+		if (type_is_typed_arena_obj(reg->type)) {
+			rec = btf->typed_structs[id].record;
+		} else {
+			meta = btf_find_struct_meta(btf, id);
+			if (!meta)
+				break;
+			rec = meta->record;
+		}
 		for (i = btf_record_first_field(rec, min_off); i < rec->cnt; i++) {
 			struct btf_field *field = &rec->fields[i];
 			u32 offset = field->offset;
@@ -8192,16 +8359,16 @@ int btf_struct_access(struct bpf_verifier_log *log,
 		break;
 	}
 
-	t = btf_type_by_id(btf, id);
 	do {
 		err = btf_struct_walk(log, btf, t, off, size, &id, &tmp_flag,
-				      field_name, !type_is_alloc(reg->type), arrays, &arrays_cnt);
+				      field_name, !type_is_local_obj(reg->type), arrays, &arrays_cnt);
 		switch (err) {
 		case WALK_PTR:
-			/* For local types, the destination register cannot
+			/*
+			 * For local types, the destination register cannot
 			 * become a pointer again.
 			 */
-			if (type_is_alloc(reg->type)) {
+			if (type_is_local_obj(reg->type)) {
 				ret = SCALAR_VALUE;
 				goto check_variable_offset;
 			}
