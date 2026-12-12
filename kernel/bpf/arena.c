@@ -14,6 +14,7 @@
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/rbtree_latch.h>
+#include <linux/rcupdate_wait.h>
 #include <linux/xarray.h>
 #include <linux/pgalloc.h>
 #include <asm/tlbflush.h>
@@ -865,6 +866,8 @@ struct typed_region {
 	unsigned long *allocated;
 	unsigned long *pending;
 	unsigned long *draining;
+	struct irq_work irq;
+	struct work_struct work;
 };
 
 static DEFINE_XARRAY(typed_regions);
@@ -1095,6 +1098,41 @@ static void typed_unmap(struct typed_region *r, unsigned long start, unsigned lo
 	atomic64_sub(count << PAGE_SHIFT, &r->arena->typed_arena_mem);
 }
 
+static void typed_free_irq(struct irq_work *irq)
+{
+	struct typed_region *r = container_of(irq, struct typed_region, irq);
+
+	schedule_work(&r->work);
+}
+
+static void typed_free_worker(struct work_struct *work)
+{
+	struct typed_region *r = container_of(work, struct typed_region, work);
+	unsigned long first, end, flags, base = (unsigned long)r->ta.base;
+
+	/*
+	 * Every request in this batch must precede both grace periods.
+	 * Requests arriving later are handled by another invocation.
+	 */
+	while (raw_res_spin_lock_irqsave(&r->arena->spinlock, flags))
+		cond_resched();
+	swap(r->pending, r->draining);
+	raw_res_spin_unlock_irqrestore(&r->arena->spinlock, flags);
+
+	if (bitmap_empty(r->draining, typed_nr_units(r)))
+		return;
+	synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+	for_each_set_bitrange(first, end, r->draining, typed_nr_units(r))
+		typed_unmap(r, base + (first << r->ta.chunk_shift),
+			    base + (end << r->ta.chunk_shift), false);
+
+	while (raw_res_spin_lock_irqsave(&r->arena->spinlock, flags))
+		cond_resched();
+	bitmap_andnot(r->busy, r->busy, r->draining, typed_nr_units(r));
+	bitmap_zero(r->draining, typed_nr_units(r));
+	raw_res_spin_unlock_irqrestore(&r->arena->spinlock, flags);
+}
+
 /*
  * Only architectures with native kernel fault recovery and lockless PMD
  * and PTE installation can keep an arbitrary typed pointer dereferenceable.
@@ -1143,6 +1181,8 @@ static void typed_destroy(struct typed_region *r)
 	unsigned int i;
 
 	if (start) {
+		irq_work_sync(&r->irq);
+		flush_work(&r->work);
 		typed_unmap(r, start, start + SZ_2G, true);
 		for (i = 0; i < SZ_2G / PMD_SIZE; i++) {
 			if (!r->owned_pts[i])
@@ -1192,6 +1232,8 @@ static int typed_init(struct typed_region *r, u32 size)
 	r->fixed_mem = sizeof(*r) + 4 * words * sizeof(*r->busy) +
 		       SZ_2G / PMD_SIZE * sizeof(*r->owned_pts) +
 		       PAGE_SIZE + bpf_typed_arena_chunk(&r->ta);
+	init_irq_work(&r->irq, typed_free_irq);
+	INIT_WORK(&r->work, typed_free_worker);
 
 	err = typed_page_records(r);
 	if (err)
@@ -1302,6 +1344,168 @@ static void typed_arenas_free(struct bpf_arena *arena)
 		typed_destroy(r);
 	}
 }
+
+/*
+ * A free needs no allocation, including in the failure path of an allocation
+ * under a BPF spin lock. Queue from preallocated bitmaps and leave busy set
+ * until the worker has unmapped the range, flushed and dropped its fields.
+ */
+static void typed_queue_free(struct typed_region *r, unsigned long first, unsigned long count)
+{
+	bitmap_set(r->pending, first, count);
+	irq_work_queue(&r->irq);
+}
+
+/*
+ * Install order-0 pages from @pages under arena->spinlock. The bitmaps
+ * serialize allocators, but a fault ignores them. Cache a collision with
+ * scratch in busy, so a search can skip that unit (or whole section).
+ * Never give a page that was briefly visible back to the allocator here.
+ */
+static unsigned long typed_map_pages(struct typed_region *r, unsigned long addr,
+				     unsigned long units, struct llist_head *pages)
+{
+	unsigned long base = (unsigned long)r->ta.base;
+	unsigned long first, start, end, pos, i;
+	pte_t *pt = NULL;
+	bool collision;
+
+	first = addr ? (addr - base) >> r->ta.chunk_shift : 0;
+retry:
+	if (addr) {
+		if (find_next_bit(r->busy, first + units, first) < first + units)
+			return 0;
+	} else {
+		first = bitmap_find_next_zero_area(r->busy, typed_nr_units(r), first, units, 0);
+		if (first >= typed_nr_units(r))
+			return 0;
+	}
+	start = base + (first << r->ta.chunk_shift);
+	end = start + (units << r->ta.chunk_shift);
+	collision = false;
+	for (pos = start; pos < end; pos += PAGE_SIZE) {
+		struct page *page = llist_entry(pages->first, struct page, pcp_llist);
+
+		if (pos == start || !pte_index(pos)) {
+			pt = typed_get_pt(r, pos, false);
+			if (!pt)
+				break;
+			if (pt == r->scratch_pt) {
+				i = ((pos & PMD_MASK) - base) >> r->ta.chunk_shift;
+				bitmap_set(r->busy, i, PMD_SIZE >> r->ta.chunk_shift);
+				collision = true;
+				break;
+			}
+		}
+		if (!ptep_try_set(pt + pte_index(pos), mk_pte(page, PAGE_KERNEL))) {
+			i = (pos - base) >> r->ta.chunk_shift;
+			__set_bit(i, r->busy);
+			collision = true;
+			break;
+		}
+		llist_del_first(pages);
+	}
+
+	if (pos == start) {
+		if (collision && !addr) {
+			first++;
+			goto retry;
+		}
+		return 0;
+	}
+
+	flush_vmap_cache(start, pos - start);
+	atomic64_add(pos - start, &r->arena->typed_arena_mem);
+	if (pos != end) {
+		/* Include a partially installed last unit, even on a scratch race. */
+		units = DIV_ROUND_UP(pos - start, bpf_typed_arena_chunk(&r->ta));
+		bitmap_set(r->busy, first, units);
+		typed_queue_free(r, first, units);
+		return 0;
+	}
+	bitmap_set(r->busy, first, units);
+	bitmap_set(r->allocated, first, units);
+	return start;
+}
+
+/*
+ * The hint names any object of the first unit. Count from the beginning
+ * of that unit on both allocation and release, so releasing one page via
+ * the second object on it never releases the following page too.
+ */
+static unsigned long typed_units(struct typed_region *r, unsigned long addr, u32 pages)
+{
+	unsigned long count = DIV_ROUND_UP((unsigned long)pages, typed_unit_pages(r));
+	unsigned long off = addr - (unsigned long)r->ta.base;
+
+	if (!pages || off >= bpf_typed_arena_size(&r->ta) ||
+	    count > typed_nr_units(r) - (off >> r->ta.chunk_shift))
+		return 0;
+	return count;
+}
+
+__bpf_kfunc_start_defs();
+
+/*
+ * The verifier substitutes the registered typed arena for the program-local
+ * type ID at the call. page_cnt receives the granted number of pages, rounded
+ * up to a whole number of units.
+ */
+__bpf_kfunc void *bpf_typed_arena_alloc_pages(void *p__map, u64 local_type_id__k, void *addr__ign,
+					      u32 *page_cnt, int node_id)
+{
+	struct bpf_typed_arena *ta = (struct bpf_typed_arena *)local_type_id__k;
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	struct mem_cgroup *old_memcg, *new_memcg;
+	unsigned long flags, units, start = 0;
+	LLIST_HEAD(pages);
+
+	if (&r->arena->map != p__map)
+		return NULL;
+	if (node_id != NUMA_NO_NODE &&
+	    ((unsigned int)node_id >= nr_node_ids || !node_online(node_id)))
+		return NULL;
+	units = typed_units(r, (unsigned long)(addr__ign ?: ta->base), READ_ONCE(*page_cnt));
+	if (!units)
+		return NULL;
+	bpf_map_memcg_enter(&r->arena->map, &old_memcg, &new_memcg);
+	if (bpf_alloc_pages(node_id, units * typed_unit_pages(r), &pages, false))
+		goto out;
+	if (!raw_res_spin_lock_irqsave(&r->arena->spinlock, flags)) {
+		start = typed_map_pages(r, (unsigned long)addr__ign, units, &pages);
+		raw_res_spin_unlock_irqrestore(&r->arena->spinlock, flags);
+	}
+	bpf_free_pages(&pages);
+out:
+	bpf_map_memcg_exit(old_memcg, new_memcg);
+	if (start)
+		WRITE_ONCE(*page_cnt, units * typed_unit_pages(r));
+	return (void *)start;
+}
+
+__bpf_kfunc void bpf_typed_arena_free_pages(void *p__map, u64 local_type_id__k, void *ptr__ign,
+					    u32 page_cnt)
+{
+	struct bpf_typed_arena *ta = (struct bpf_typed_arena *)local_type_id__k;
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	unsigned long flags, units, first, addr = (unsigned long)ptr__ign;
+
+	if (&r->arena->map != p__map)
+		return;
+	units = typed_units(r, addr, page_cnt);
+	if (!units)
+		return;
+	first = (addr - (unsigned long)ta->base) >> ta->chunk_shift;
+	if (raw_res_spin_lock_irqsave(&r->arena->spinlock, flags))
+		return;
+	if (find_next_zero_bit(r->allocated, first + units, first) == first + units) {
+		bitmap_clear(r->allocated, first, units);
+		typed_queue_free(r, first, units);
+	}
+	raw_res_spin_unlock_irqrestore(&r->arena->spinlock, flags);
+}
+
+__bpf_kfunc_end_defs();
 
 static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 {
@@ -2486,6 +2690,8 @@ BTF_ID_FLAGS(func, bpf_arena_alloc_pages,
 	     KF_ARENA_RET | KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_arena_free_pages, KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_arena_reserve_pages, KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
+BTF_ID_FLAGS(func, bpf_typed_arena_alloc_pages, KF_RET_NULL | KF_SPINLOCK_SAFE | KF_PERFMON)
+BTF_ID_FLAGS(func, bpf_typed_arena_free_pages, KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_KFUNCS_END(arena_kfuncs)
 
 static const struct btf_kfunc_id_set common_kfunc_set = {
