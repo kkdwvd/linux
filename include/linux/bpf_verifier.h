@@ -1315,7 +1315,10 @@ struct bpf_insn_aux_data {
 		struct btf_struct_meta *kptr_struct_meta;
 		struct bpf_typed_arena *typed_arena; /* cast or page kfunc */
 	};
+	/* See typed_arena_use(). A single fixup must work for every path. */
+	struct bpf_typed_arena *sanitize_arena;
 	u16 sanitize_plain;
+	u8 sanitize_reg;
 	bool sanitize_needed;
 	u64 suspect_loops; /* of the states that got here */
 	u64 map_key_state; /* constant (32 bit) key tracking for maps */
@@ -2808,6 +2811,12 @@ static inline bool type_is_typed_arena_obj(u32 type)
 static inline bool type_is_local_obj(u32 type)
 {
 	return type & (MEM_ALLOC | MEM_ARENA);
+}
+
+/* A typed arena pointer as a typed pointer field holds it, not yet rounded into its slot. */
+static inline bool type_is_unsanitized_arena_obj(u32 type)
+{
+	return type_is_typed_arena_obj(type) && type_flag(type) & PTR_UNSANITIZED;
 }
 
 static inline bool insn_is_typed_arena_cast(const struct bpf_insn *insn)

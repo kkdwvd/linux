@@ -8350,6 +8350,17 @@ int btf_struct_access(struct bpf_verifier_log *log,
 			/* Round up to min_off + k * step. The step is never 0. */
 			lo += imod(min_off - lo, reg->step);
 			if (lo <= max_off && lo < offset + field->size) {
+				if (field->type == BPF_TYPED_PTR) {
+					if (off != offset || size != field->size) {
+						bpf_log(log,
+							"typed pointer field of struct %s must be accessed with a 64-bit load or store\n",
+							__btf_name_by_offset(btf, t->name_off));
+						return -EACCES;
+					}
+					*next_btf_id = field->kptr.btf_id;
+					*flag = MEM_ARENA | PTR_UNSANITIZED;
+					return PTR_TO_BTF_ID;
+				}
 				bpf_log(log,
 					"direct access to %s is disallowed\n",
 					btf_field_type_name(field->type));

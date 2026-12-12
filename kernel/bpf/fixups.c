@@ -1386,7 +1386,11 @@ static int bpf_typed_arena_cast_insns(const struct bpf_typed_arena *ta, u8 dst, 
 	return cnt;
 }
 
-/* A cast of an already verified pointer is a move. */
+/*
+ * A cast of an already verified pointer is a move. For a pointer loaded
+ * from a typed field, leave its value alone until an insn uses it as an
+ * address. Prepend the mask and add to that insn, keeping its fixups.
+ */
 int bpf_lower_typed_arena_insns(struct bpf_verifier_env *env)
 {
 	struct bpf_insn_aux_data *aux = env->insn_aux_data;
@@ -1404,6 +1408,11 @@ int bpf_lower_typed_arena_insns(struct bpf_verifier_env *env)
 			}
 			cnt = bpf_typed_arena_cast_insns(aux[i].typed_arena, insn->dst_reg,
 							 insn->src_reg, buf);
+			err = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, buf, cnt));
+		} else if (aux[i].sanitize_needed) {
+			cnt = bpf_typed_arena_cast_insns(aux[i].sanitize_arena, aux[i].sanitize_reg,
+							 aux[i].sanitize_reg, buf);
+			buf[cnt++] = *insn;
 			err = PTR_ERR_OR_ZERO(bpf_patch_list_add(env, i, buf, cnt));
 		} else {
 			continue;
