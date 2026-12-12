@@ -9,6 +9,29 @@
 
 #define __contains(name, node) __attribute__((btf_decl_tag("contains:" #name ":" #node)))
 
+/*
+ * Clang emits bpf_core_type_id_local() as an ldimm64, which cannot supply
+ * an immediate to inline asm. Give each cast a named typedef in BTF and
+ * use its number as a placeholder. The selftests' typed_arena section
+ * handler replaces it with the struct ID before loading the program.
+ * Both register nibbles name r1, independent of target byte order.
+ */
+#ifndef __BPF_FEATURE_TYPED_ARENA_CAST
+#define __ta_cast(v, type, n) ({						\
+	typedef type __ta_type_##n;						\
+	unsigned long __v = (unsigned long)(v);					\
+	asm volatile("r1 = %[value]; .byte 0xbf, 0x11; .short %[off]; .long %[num];"	\
+		     "%[value] = r1;"						\
+		     : [value] "+r"(__v)						\
+		     : [off] "i"(BPF_TYPED_ARENA_CAST), [num] "i"(-1 - (n)),	\
+		       "r"(bpf_core_type_id_local(__ta_type_##n))		\
+		     : "r1");							\
+	(type *)__v;								\
+})
+#define __ta_cast_expand(v, type, n) __ta_cast(v, type, n)
+#define bpf_typed_arena_cast(v, type) __ta_cast_expand(v, type, __COUNTER__)
+#endif
+
 /* Convenience macro to wrap over bpf_obj_new */
 #define bpf_obj_new(type) ((type *)bpf_obj_new(bpf_core_type_id_local(type)))
 
