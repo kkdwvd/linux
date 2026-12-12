@@ -1519,6 +1519,9 @@ enum {
 
 /* Enable BPF ringbuf overwrite mode */
 	BPF_F_RB_OVERWRITE	= (1U << 19),
+
+/* Allow kernel-only typed object regions in an arena map */
+	BPF_F_TYPED_ARENA	= (1U << 20),
 };
 
 /* Flags for BPF_PROG_QUERY. */
