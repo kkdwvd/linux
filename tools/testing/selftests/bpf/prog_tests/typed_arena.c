@@ -91,6 +91,11 @@ static void unregister_typed_arena_handler(void)
 		libbpf_unregister_prog_handler(handler_id);
 }
 
+#define OBJ_ARENA_SIZE (1UL << 31)
+#define WIDE_ALLOC_SIZE (8 * 1024 * 1024)
+#define BIG_OBJ_SIZE 65536
+#define LIST_LEN 64
+
 /* The map's memory usage as the "memlock:" line of its fdinfo. */
 static long map_memlock(int map_fd)
 {
@@ -109,6 +114,69 @@ static long map_memlock(int map_fd)
 	fclose(f);
 	ASSERT_NEQ(memlock, -1, "parse_memlock");
 	return memlock;
+}
+
+static int run_ret(struct bpf_program *prog, const char *name)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	int err = bpf_prog_test_run_opts(bpf_program__fd(prog), &opts);
+
+	if (!ASSERT_OK(err, name))
+		return -1;
+	return opts.retval;
+}
+
+static int run(struct bpf_program *prog, const char *name)
+{
+	int ret = run_ret(prog, name);
+
+	if (!ASSERT_OK(ret, name))
+		return -1;
+	return 0;
+}
+
+/* Poll the module object's reference count until a deferred release has run. */
+static long wait_ref_cnt(struct typed_arena *skel, long want)
+{
+	int i;
+
+	for (i = 0; i < 500; i++) {
+		if (run(skel->progs.read_ref_cnt, "read_ref_cnt"))
+			return -1;
+		if (skel->bss->ref_cnt == want)
+			break;
+		usleep(10000);
+	}
+	return skel->bss->ref_cnt;
+}
+
+/* Poll the map's memory usage until it reaches the expected value. */
+static long wait_memlock(int map_fd, long want)
+{
+	long memlock = -1;
+	int i;
+
+	for (i = 0; i < 500; i++) {
+		memlock = map_memlock(map_fd);
+		if (memlock == want)
+			break;
+		usleep(10000);
+	}
+	return memlock;
+}
+
+/* Poll a fixed allocation until the release of the chunk it names has run. */
+static int wait_alloc_at(struct typed_arena *skel)
+{
+	int i, ret = -1;
+
+	for (i = 0; i < 500; i++) {
+		ret = run_ret(skel->progs.alloc_at, "alloc_at");
+		if (ret <= 0)
+			break;
+		usleep(10000);
+	}
+	return ret;
 }
 
 /* Keep the map and its BTF alive across rejected and successful loads. */
@@ -149,6 +217,450 @@ out:
 	typed_arena__destroy(skel);
 }
 
+/* Objects persist across invocations, and chunks come and go around them. */
+static void test_pages(void)
+{
+	long ps = getpagesize(), base, base_cnt;
+	struct typed_arena *skel;
+	void *p;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+
+	/* The first section has its own page table from registration. */
+	base = map_memlock(fd);
+	ASSERT_GE(base, ps, "registered");
+	if (run(skel->progs.read_ref_cnt, "base_ref_cnt"))
+		goto out;
+	base_cnt = skel->bss->ref_cnt;
+
+	if (run(skel->progs.alloc, "alloc"))
+		goto out;
+	ASSERT_EQ(skel->data->page_cnt, 1, "granted");
+	p = skel->bss->ptr;
+	ASSERT_EQ(map_memlock(fd), base + ps, "after_alloc");
+	skel->bss->value = 1;
+	if (run(skel->progs.read_value, "first_read"))
+		goto out;
+	ASSERT_EQ(skel->bss->value, 0, "zeroed");
+
+	skel->bss->value = 42;
+	if (run(skel->progs.write_value, "write_value"))
+		goto out;
+	skel->bss->value = 0;
+	if (run(skel->progs.read_value, "read_value"))
+		goto out;
+	ASSERT_EQ(skel->bss->value, 42, "persisted");
+
+	/* The chunk is taken until released. */
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_at"), 1, "taken");
+
+	if (run(skel->progs.stash_ref, "stash_ref"))
+		goto out;
+	ASSERT_EQ(wait_ref_cnt(skel, base_cnt + 1), base_cnt + 1, "ref_stashed");
+
+	/* Release drops the reference after the grace period and returns the memory. */
+	if (run(skel->progs.free_pages, "free_pages"))
+		goto out;
+	ASSERT_EQ(wait_ref_cnt(skel, base_cnt), base_cnt, "ref_dropped");
+	ASSERT_EQ(wait_memlock(fd, base), base, "after_free");
+
+	/* The same chunk can be claimed again, and comes back zeroed. */
+	ASSERT_EQ(wait_alloc_at(skel), 0, "reclaimed");
+	ASSERT_EQ(skel->bss->ptr, p, "same_object");
+	if (run(skel->progs.read_value, "read_fresh"))
+		goto out;
+	ASSERT_EQ(skel->bss->value, 0, "fresh");
+	if (run(skel->progs.free_pages, "free_again"))
+		goto out;
+
+	/*
+	 * An object nobody allocated reads as the dummy object, and the chunk
+	 * it faults in stays taken even after a release. Any value casts to an
+	 * object, so a small offset names one as well as a pointer does.
+	 */
+	skel->bss->ptr = (void *)(7 * ps);
+	skel->bss->value = 1;
+	if (run(skel->progs.read_value, "read_unallocated"))
+		goto out;
+	ASSERT_EQ(skel->bss->value, 0, "dummy");
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_scratch_chunk"), 1, "scratch_taken");
+	if (run(skel->progs.free_pages, "free_scratch_chunk"))
+		goto out;
+	/* A later real release serves as a marker for the deferred work. */
+	skel->bss->ptr = p;
+	if (!ASSERT_OK(wait_alloc_at(skel), "claim_marker") ||
+	    run(skel->progs.free_pages, "release_marker"))
+		goto out;
+	ASSERT_EQ(wait_memlock(fd, base), base, "marker_released");
+	skel->bss->ptr = (void *)(7 * ps);
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_at"), 1, "scratch_kept");
+
+	/* A fault in an untouched section reserves the entire section. */
+	skel->bss->ptr = (void *)(OBJ_ARENA_SIZE / 2);
+	if (run(skel->progs.read_value, "fault_section"))
+		goto out;
+	skel->bss->ptr += ps;
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_neighbor"), 1, "scratch_section");
+	ASSERT_EQ(map_memlock(fd), base, "shared_scratch_table");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * A typed arena belongs to the program BTF that registered it. Two loads of
+ * the same object sharing one arena map carry two BTF objects, so a pointer
+ * of one names an object in a different typed arena when the other casts it.
+ */
+static void test_identity(void)
+{
+	struct typed_arena *skel1, *skel2 = NULL;
+
+	skel1 = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel1, "open_load1"))
+		return;
+	skel2 = typed_arena__open();
+	if (!ASSERT_OK_PTR(skel2, "open2"))
+		goto out;
+	if (!ASSERT_OK(bpf_map__reuse_fd(skel2->maps.arena, bpf_map__fd(skel1->maps.arena)),
+		       "reuse_fd"))
+		goto out;
+	if (!ASSERT_OK(typed_arena__load(skel2), "load2"))
+		goto out;
+
+	if (run(skel1->progs.alloc, "alloc1"))
+		goto out;
+	skel1->bss->value = 7;
+	if (run(skel1->progs.write_value, "write1"))
+		goto out;
+	skel2->bss->ptr = skel1->bss->ptr;
+	if (run(skel2->progs.read_value, "read2"))
+		goto out;
+	ASSERT_EQ(skel2->bss->value, 0, "distinct_typed_arena");
+	if (run(skel1->progs.read_value, "read1"))
+		goto out;
+	ASSERT_EQ(skel1->bss->value, 7, "own_typed_arena");
+out:
+	typed_arena__destroy(skel2);
+	typed_arena__destroy(skel1);
+}
+
+/* Every page in a sequence of separate release requests must be reclaimed. */
+static void test_release_spans(void)
+{
+	struct typed_arena *skel;
+	long ps = getpagesize(), base;
+	void *p;
+	int fd, i;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	skel->data->page_cnt = 8;
+	if (run(skel->progs.alloc, "alloc"))
+		goto out;
+	ASSERT_EQ(skel->data->page_cnt, 8, "granted");
+	p = skel->bss->ptr;
+	ASSERT_EQ(map_memlock(fd), base + 8 * ps, "after_alloc");
+
+	/* The worker may combine consecutive requests into a single range. */
+	skel->data->page_cnt = 1;
+	for (i = 0; i < 8; i++) {
+		skel->bss->ptr = p + i * ps;
+		if (run(skel->progs.free_pages, "free_pages"))
+			goto out;
+	}
+	ASSERT_EQ(wait_memlock(fd, base), base, "all_released");
+out:
+	typed_arena__destroy(skel);
+}
+
+/* A release crossing the upper boundary must leave the entire range alone. */
+static void test_release_bounds(void)
+{
+	long ps = getpagesize(), before;
+	struct typed_arena *skel;
+	void *p;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	skel->bss->ptr = (void *)(OBJ_ARENA_SIZE - 2 * ps);
+	skel->data->page_cnt = 2;
+	if (run(skel->progs.alloc_at, "alloc_last_two"))
+		goto out;
+	p = skel->bss->ptr;
+	before = map_memlock(fd);
+	skel->data->page_cnt = 3;
+	if (run(skel->progs.free_pages, "free_oversized"))
+		goto out;
+	/* Wait out any prior release by releasing and reclaiming the last page. */
+	skel->bss->ptr = p + ps;
+	skel->data->page_cnt = 1;
+	if (run(skel->progs.free_pages, "free_last"))
+		goto out;
+	ASSERT_EQ(wait_alloc_at(skel), 0, "last_released");
+	ASSERT_EQ(map_memlock(fd), before, "both_backed");
+	skel->bss->ptr = p;
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_at"), 1, "first_still_taken");
+	skel->data->page_cnt = 2;
+	if (run(skel->progs.free_pages, "free_both"))
+		goto out;
+	ASSERT_EQ(wait_memlock(fd, before - 2 * ps), before - 2 * ps, "released");
+out:
+	typed_arena__destroy(skel);
+}
+
+/* A one-page release from the second slot must free the first page only. */
+static void test_release_interior(void)
+{
+	long ps = getpagesize(), base;
+	struct typed_arena *skel;
+	void *p;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	skel->data->page_cnt = 2;
+	if (run(skel->progs.alloc, "alloc"))
+		goto out;
+	p = skel->bss->ptr;
+	skel->data->page_cnt = 1;
+	skel->bss->ptr = p + 16;
+	if (run(skel->progs.free_pages, "free_from_second_slot"))
+		goto out;
+	ASSERT_EQ(wait_memlock(fd, base + ps), base + ps, "one_page_left");
+	skel->bss->ptr = p + ps;
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_at"), 1, "second_page_taken");
+	skel->bss->ptr = p;
+	ASSERT_EQ(wait_alloc_at(skel), 0, "first_page_released");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * A chunk is released once: a second release of a chunk whose release is
+ * queued is refused, so that it cannot take away whatever claims the chunk
+ * after the first release has run. The repeated request is made while the
+ * worker is waiting out the grace period of the first, which puts it in a
+ * later batch; a request that arrives before the worker starts joins the
+ * first batch instead and is harmless either way.
+ */
+static void test_release_once(void)
+{
+	struct typed_arena *skel;
+	void *p1, *p2;
+	long base;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	if (run(skel->progs.alloc, "alloc1"))
+		goto out;
+	p1 = skel->bss->ptr;
+	if (run(skel->progs.alloc, "alloc2"))
+		goto out;
+	p2 = skel->bss->ptr;
+
+	skel->bss->ptr = p1;
+	if (run(skel->progs.free_pages, "free1"))
+		goto out;
+	usleep(1000);
+	if (run(skel->progs.free_pages, "free1_again"))
+		goto out;
+	skel->bss->ptr = p2;
+	if (run(skel->progs.free_pages, "free2"))
+		goto out;
+
+	/* Claim the first chunk again as soon as its release has run, and write to it. */
+	skel->bss->ptr = p1;
+	ASSERT_EQ(wait_alloc_at(skel), 0, "reclaimed");
+	skel->bss->value = 42;
+	if (run(skel->progs.write_value, "write_value"))
+		goto out;
+
+	/*
+	 * The second chunk's release was queued after the repeated one. Once it
+	 * has run, so has the repeated one, if it was accepted.
+	 */
+	skel->bss->ptr = p2;
+	ASSERT_EQ(wait_alloc_at(skel), 0, "marker_released");
+
+	skel->bss->ptr = p1;
+	skel->bss->value = 0;
+	if (run(skel->progs.read_value, "read_value"))
+		goto out;
+	ASSERT_EQ(skel->bss->value, 42, "kept");
+
+	if (run(skel->progs.free_pages, "free1_final"))
+		goto out;
+	skel->bss->ptr = p2;
+	if (run(skel->progs.free_pages, "free2_final"))
+		goto out;
+	ASSERT_EQ(wait_memlock(fd, base), base, "released");
+out:
+	typed_arena__destroy(skel);
+}
+
+/* Newly allocated tables remain after the data pages are released. */
+static void test_wide_alloc(void)
+{
+	long ps = getpagesize(), base, tables, nr = WIDE_ALLOC_SIZE / ps;
+	struct typed_arena *skel;
+	void *p;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	skel->data->page_cnt = nr;
+	if (run(skel->progs.wide_alloc, "wide_alloc"))
+		goto out;
+	ASSERT_EQ(skel->data->page_cnt, nr, "granted");
+	p = skel->bss->ptr;
+	tables = map_memlock(fd) - base - nr * ps;
+	/* Section zero already has a table at registration. */
+	ASSERT_EQ(tables, (nr - 1) / (ps / 8) * ps, "one_table_per_section");
+
+	/* The last page of the range is usable. */
+	skel->bss->ptr = p + (nr - 1) * ps;
+	skel->bss->value = 42;
+	if (run(skel->progs.wide_touch, "wide_touch"))
+		goto out;
+
+	skel->bss->ptr = p;
+	if (run(skel->progs.wide_free, "wide_free"))
+		goto out;
+	ASSERT_EQ(wait_memlock(fd, base + tables), base + tables, "released");
+out:
+	typed_arena__destroy(skel);
+}
+
+static void test_rollback(void)
+{
+	struct typed_arena *skel;
+	long base;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+	if (run(skel->progs.big_collision, "alloc_under_lock"))
+		goto out;
+	ASSERT_EQ(wait_memlock(fd, base), base, "partial_allocation_released");
+	if (run(skel->progs.big_alloc, "alloc_elsewhere"))
+		goto out;
+	ASSERT_EQ((unsigned long)skel->bss->ptr % OBJ_ARENA_SIZE, BIG_OBJ_SIZE, "skip_scratch");
+
+	/*
+	 * For an unhinted allocation, put scratch in the second unit.
+	 * The first unit must be reusable once the worker has drained it.
+	 */
+	base = map_memlock(fd);
+	skel->bss->ptr = (void *)(long)getpagesize();
+	if (run(skel->progs.read_value, "fault_second_page"))
+		goto out;
+	skel->data->page_cnt = 2;
+	ASSERT_EQ(run_ret(skel->progs.alloc, "alloc_across_scratch"), 1, "collision");
+	ASSERT_EQ(wait_memlock(fd, base), base, "prefix_released");
+	skel->data->page_cnt = 1;
+	skel->bss->ptr = NULL;
+	ASSERT_EQ(wait_alloc_at(skel), 0, "prefix_reusable");
+out:
+	typed_arena__destroy(skel);
+}
+
+/* An object of more than a page is backed and released as one chunk. */
+static void test_multipage(void)
+{
+	long ps = getpagesize(), base, granted, refs;
+	struct typed_arena *skel;
+	int fd;
+
+	granted = BIG_OBJ_SIZE > ps ? BIG_OBJ_SIZE / ps : 1;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	/* One page requested, the whole object granted. */
+	skel->data->page_cnt = 1;
+	if (run(skel->progs.big_alloc, "big_alloc"))
+		goto out;
+	ASSERT_EQ(skel->data->page_cnt, granted, "granted");
+	ASSERT_EQ(map_memlock(fd), base + granted * ps, "after_alloc");
+
+	skel->bss->value = 42;
+	if (run(skel->progs.big_touch, "big_touch"))
+		goto out;
+
+	if (run(skel->progs.read_ref_cnt, "read_ref_cnt"))
+		goto out;
+	refs = skel->bss->ref_cnt;
+	if (run(skel->progs.big_stash, "big_stash"))
+		goto out;
+	ASSERT_EQ(wait_ref_cnt(skel, refs + 1), refs + 1, "last_page_ref");
+	if (run(skel->progs.big_free, "big_free"))
+		goto out;
+	ASSERT_EQ(wait_ref_cnt(skel, refs), refs, "last_page_dropped");
+	ASSERT_EQ(wait_memlock(fd, base), base, "released");
+out:
+	typed_arena__destroy(skel);
+}
+
+/*
+ * A list linked through typed pointer fields is walked with no cast, read
+ * and written, and its NULL end dereferences object 0 of the slice.
+ */
+static void test_fields(void)
+{
+	struct typed_arena *skel;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	if (run(skel->progs.list_build, "list_build"))
+		goto out;
+	if (run(skel->progs.list_sum_values, "list_sum"))
+		goto out;
+	ASSERT_EQ(skel->bss->list_sum, LIST_LEN * (LIST_LEN + 1) / 2, "sum");
+	if (run(skel->progs.list_bump_values, "list_bump"))
+		goto out;
+	if (run(skel->progs.list_sum_values, "list_sum_bumped"))
+		goto out;
+	ASSERT_EQ(skel->bss->list_sum, LIST_LEN * (LIST_LEN + 1) / 2 + LIST_LEN, "sum_bumped");
+
+	skel->bss->value = 4242;
+	if (run(skel->progs.list_deref_end, "list_deref_end"))
+		goto out;
+	ASSERT_EQ(skel->bss->list_sum, 4242, "null_is_object_zero");
+out:
+	typed_arena__destroy(skel);
+}
+
 /* A map created without BPF_F_TYPED_ARENA has no typed region and holds no typed objects. */
 static void test_untyped_map(void)
 {
@@ -182,6 +694,26 @@ void serial_test_typed_arena(void)
 		return;
 	if (test__start_subtest("registration"))
 		test_registration();
+	if (test__start_subtest("pages"))
+		test_pages();
+	if (test__start_subtest("identity"))
+		test_identity();
+	if (test__start_subtest("release_spans"))
+		test_release_spans();
+	if (test__start_subtest("release_bounds"))
+		test_release_bounds();
+	if (test__start_subtest("release_interior"))
+		test_release_interior();
+	if (test__start_subtest("release_once"))
+		test_release_once();
+	if (test__start_subtest("wide_alloc"))
+		test_wide_alloc();
+	if (test__start_subtest("rollback"))
+		test_rollback();
+	if (test__start_subtest("multipage"))
+		test_multipage();
+	if (test__start_subtest("fields"))
+		test_fields();
 	if (test__start_subtest("untyped_map"))
 		test_untyped_map();
 }
