@@ -14,7 +14,9 @@
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/rbtree_latch.h>
+#include <linux/pgalloc.h>
 #include <asm/tlbflush.h>
+#include <xen/xen.h>
 #include "range_tree.h"
 
 /*
@@ -84,7 +86,9 @@ struct bpf_arena {
 	u64 user_vm_start;
 	u64 user_vm_end;
 	struct list_head vma_list;
-	/* protects vma_list */
+	struct list_head typed_arenas;
+	atomic64_t typed_arena_mem;
+	/* protects vma_list and typed_arenas */
 	struct mutex lock;
 	u64 zap_gen;
 	struct mutex zap_mutex;
@@ -254,6 +258,64 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
 	return (u32)(uaddr - (u32)arena->user_vm_start) >> PAGE_SHIFT;
 }
 
+/*
+ * Each (map, program BTF, struct ID) owns a 4 GiB region aligned to its
+ * size. A slot is a power of two. The larger of a slot and a page is
+ * the unit of allocation, and always divides a PMD.
+ */
+struct typed_region {
+	struct arena_base base;
+	struct bpf_typed_arena ta;
+	struct list_head node;
+	/* Protected by arena->lock. One pin suffices for all successful loads. */
+	refcount_t loads;
+	bool pinned;
+	const struct btf_record *record;
+	struct btf_record **page_records;
+	struct page **scratch_pages;
+	u64 fixed_mem;
+};
+
+static inline struct typed_region *arena_typed(struct arena_base *base)
+{
+	if (base == &base->arena->raw)
+		return NULL;
+	return container_of(base, struct typed_region, base);
+}
+
+static unsigned long typed_nr_units(const struct typed_region *r)
+{
+	return bpf_typed_arena_size(&r->ta) >> r->ta.chunk_shift;
+}
+
+static unsigned int typed_unit_pages(const struct typed_region *r)
+{
+	return bpf_typed_arena_chunk(&r->ta) >> PAGE_SHIFT;
+}
+
+/* An alias of a scratch field must have exactly the same type and offset. */
+static struct page *arena_scratch_page(struct arena_base *base, unsigned int index)
+{
+	struct typed_region *r = arena_typed(base);
+
+	if (r)
+		return r->scratch_pages[index & (typed_unit_pages(r) - 1)];
+	return base->scratch_page;
+}
+
+/*
+ * Fault recovery needs a lockless PTE install. Restrict it to the JITs
+ * with native kernel fault recovery and a separate PMD level.
+ */
+static bool typed_arena_supported(void)
+{
+#if defined(ptep_try_set) && CONFIG_PGTABLE_LEVELS > 2
+	return !xen_pv_domain() && (IS_ENABLED(CONFIG_X86_64) || IS_ENABLED(CONFIG_ARM64));
+#else
+	return false;
+#endif
+}
+
 struct apply_range_data {
 	struct arena_base *base;
 	struct llist_head *pages;
@@ -375,7 +437,10 @@ static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data
 	 * No flush_tlb_kernel_range() needed. Stale "not mapped" entries just
 	 * cause one extra re-fault through this same path.
 	 */
-	ptep_try_set(pte, mk_pte(base->scratch_page, PAGE_KERNEL));
+	/* A typed release can still owe a TLB flush after clearing a real PTE. */
+	if (arena_typed(base))
+		flush_tlb_before_set(addr);
+	ptep_try_set(pte, mk_pte(arena_scratch_page(base, pte_index(addr)), PAGE_KERNEL));
 	return 0;
 }
 
@@ -413,14 +478,16 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	u64 vm_range;
 	int err = -ENOMEM;
 
-	if (!bpf_jit_supports_arena())
+	if (!bpf_jit_supports_arena() ||
+	    ((attr->map_flags & BPF_F_TYPED_ARENA) && !typed_arena_supported()))
 		return ERR_PTR(-EOPNOTSUPP);
 
 	if (attr->key_size || attr->value_size || attr->max_entries == 0 ||
 	    /* BPF_F_MMAPABLE must be set */
 	    !(attr->map_flags & BPF_F_MMAPABLE) ||
 	    /* No unsupported flags present */
-	    (attr->map_flags & ~(BPF_F_SEGV_ON_FAULT | BPF_F_MMAPABLE | BPF_F_NO_USER_CONV)))
+	    (attr->map_flags & ~(BPF_F_SEGV_ON_FAULT | BPF_F_MMAPABLE | BPF_F_NO_USER_CONV |
+				     BPF_F_TYPED_ARENA)))
 		return ERR_PTR(-EINVAL);
 
 	if (attr->map_extra & ~PAGE_MASK)
@@ -452,6 +519,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 		arena->user_vm_end = arena->user_vm_start + vm_range;
 
 	INIT_LIST_HEAD(&arena->vma_list);
+	INIT_LIST_HEAD(&arena->typed_arenas);
 	bpf_map_init_from_attr(&arena->map, attr);
 
 	arena->raw.scratch_page = bpf_alloc_page(NUMA_NO_NODE, true);
@@ -482,14 +550,430 @@ err:
 	return ERR_PTR(err);
 }
 
+/*
+ * The PMD entry of @addr's slot. The levels above the PTE tables are populated
+ * at map creation and never freed before destruction, so this neither
+ * allocates nor fails, except for the slots a failed creation left without
+ * upper levels.
+ */
+static pmd_t *arena_pmd_offset(unsigned long addr)
+{
+	pgd_t *pgd = pgd_offset_k(addr);
+	p4d_t *p4d;
+	pud_t *pud;
+
+	if (pgd_none(*pgd))
+		return NULL;
+	p4d = p4d_offset(pgd, addr);
+	if (p4d_none(*p4d))
+		return NULL;
+	pud = pud_offset(p4d, addr);
+	if (pud_none(*pud))
+		return NULL;
+	return pmd_offset(pud, addr);
+}
+
+/* Charge each PTE table to the map, like a data page. */
+static pte_t *arena_alloc_pt(struct bpf_arena *arena, bool sleepable)
+{
+	struct page *page = bpf_alloc_page(arena->map.numa_node, sleepable);
+	struct ptdesc *ptdesc;
+
+	if (!page)
+		return NULL;
+	ptdesc = page_ptdesc(page);
+	/* init_mm tables have no split ptlock, so the constructor cannot fail */
+	pagetable_pte_ctor(&init_mm, ptdesc);
+	ptdesc_set_kernel(ptdesc);
+	return ptdesc_address(ptdesc);
+}
+
+/*
+ * The region owns every PMD it spans. Populate the levels above the PTE
+ * tables and sync any new kernel mappings as apply_to_page_range() would.
+ * Drop empty tables inherited from vmalloc so we can charge and free all
+ * private tables in the same way.
+ */
+static int arena_populate_upper_levels(unsigned long start, unsigned long end)
+{
+	pgtbl_mod_mask mask = 0;
+	unsigned long addr;
+	int err = 0;
+
+	for (addr = start; addr != end; addr = pmd_addr_end(addr, end)) {
+		pgd_t *pgd = pgd_offset_k(addr);
+		p4d_t *p4d;
+		pud_t *pud;
+		pmd_t *pmdp, pmd;
+
+		if (pgd_none(*pgd)) {
+			if (__p4d_alloc(&init_mm, pgd, addr)) {
+				err = -ENOMEM;
+				break;
+			}
+			mask |= PGTBL_PGD_MODIFIED;
+		}
+		p4d = p4d_offset(pgd, addr);
+		if (p4d_none(*p4d)) {
+			if (__pud_alloc(&init_mm, p4d, addr)) {
+				err = -ENOMEM;
+				break;
+			}
+			mask |= PGTBL_P4D_MODIFIED;
+		}
+		pud = pud_offset(p4d, addr);
+		if (pud_none(*pud)) {
+			if (__pmd_alloc(&init_mm, pud, addr)) {
+				err = -ENOMEM;
+				break;
+			}
+			mask |= PGTBL_PUD_MODIFIED;
+		}
+
+		/*
+		 * vmalloc can leave an empty PTE table behind. The entire PMD
+		 * slot belongs to this region. Return inherited tables to their
+		 * architecture allocator so every table we later find belongs
+		 * to the arena and follows its accounting and teardown rules.
+		 */
+		pmdp = pmd_offset(pud, addr);
+		pmd = pmdp_get(pmdp);
+		if (!pmd_none(pmd)) {
+			pmd_clear(pmdp);
+			flush_tlb_kernel_pgtable_range(addr, addr + PMD_SIZE);
+			pte_free_kernel(&init_mm, (pte_t *)pmd_page_vaddr(pmd));
+		}
+	}
+	if (mask & ARCH_PAGE_TABLE_SYNC_MASK)
+		arch_sync_kernel_mappings(start, end);
+	return err;
+}
+
+/*
+ * The pages of a large slot are independent order-0 allocations. After
+ * unmapping, each can only be accessed through its own direct mapping.
+ * Split the sorted BTF fields into page-relative records at registration.
+ * The records borrow all references from the BTF retained by the region.
+ */
+static int typed_page_records(struct typed_region *r)
+{
+	const struct btf_record *rec = r->record;
+	unsigned int nr = typed_unit_pages(r);
+	unsigned int i = 0;
+
+	if (nr == 1)
+		return 0;
+	r->page_records = kvcalloc(nr, sizeof(*r->page_records), GFP_KERNEL_ACCOUNT);
+	if (!r->page_records)
+		return -ENOMEM;
+	r->fixed_mem += nr * sizeof(*r->page_records);
+	while (i < rec->cnt) {
+		u32 index = rec->fields[i].offset >> PAGE_SHIFT;
+		struct btf_record *sub;
+		unsigned int first = i;
+		size_t size;
+
+		if (index >= nr || r->page_records[index])
+			return -EINVAL;
+		do {
+			i++;
+		} while (i < rec->cnt && rec->fields[i].offset >> PAGE_SHIFT == index);
+
+		size = struct_size(sub, fields, i - first);
+		sub = kvzalloc(size, GFP_KERNEL_ACCOUNT);
+		if (!sub)
+			return -ENOMEM;
+		r->page_records[index] = sub;
+		r->fixed_mem += size;
+		for (; first < i; first++) {
+			struct btf_field *f = &sub->fields[sub->cnt++];
+
+			*f = rec->fields[first];
+			f->offset = offset_in_page(f->offset);
+			sub->field_mask |= f->type;
+		}
+	}
+	return 0;
+}
+
+static void typed_free_page(struct typed_region *r, struct page *page, unsigned int index)
+{
+	u32 off;
+
+	/* A kptr can own an object allocated by bpf_obj_new(). */
+	migrate_disable();
+	if (r->page_records) {
+		bpf_obj_free_fields(r->page_records[index], page_address(page));
+	} else {
+		for (off = 0; off < PAGE_SIZE; off += bpf_typed_arena_slot(&r->ta))
+			bpf_obj_free_fields(r->record, page_address(page) + off);
+	}
+	migrate_enable();
+	__free_page(page);
+	cond_resched();
+}
+
+/* Free each data page once, even if many entries map scratch. */
+static void arena_free_pte_page(struct arena_base *base, pte_t pte, unsigned int index)
+{
+	struct page *page;
+
+	if (!pte_present(pte))
+		return;
+	page = pte_page(pte);
+	/*
+	 * Skip the scratch page. The walk is page-table-driven, not range-tree-driven,
+	 * so it can visit scratch PTEs at uaddrs the BPF program never allocated.
+	 */
+	if (page == arena_scratch_page(base, index))
+		return;
+	if (arena_typed(base)) {
+		struct typed_region *r = arena_typed(base);
+
+		typed_free_page(r, page, index & (typed_unit_pages(r) - 1));
+	} else {
+		__free_page(page);
+	}
+}
+
 static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 {
-	struct arena_base *base = data;
-	pte_t pte = ptep_get(ptep);
-
-	if (pte_present(pte) && pte_page(pte) != base->scratch_page)
-		__free_page(pte_page(pte));
+	arena_free_pte_page(data, ptep_get(ptep), pte_index(addr));
 	return 0;
+}
+
+/* The table has been detached and its translations have been flushed. */
+static void arena_free_pt(struct arena_base *base, pte_t *table)
+{
+	unsigned long i;
+
+	for (i = 0; i < PTRS_PER_PTE; i++)
+		arena_free_pte_page(base, ptep_get(&table[i]), i);
+	pagetable_dtor_free(virt_to_ptdesc(table));
+}
+
+/*
+ * A typed region owns all the PMD slots it spans. After the last reader
+ * has left, detach the private tables and invalidate cached page table
+ * walks before freeing the tables or the data pages they map. Remember
+ * the tables so one flush suffices. If the array allocation fails, flush
+ * each slot separately.
+ */
+static void arena_free_pgtables(struct arena_base *base)
+{
+	unsigned long start = base->start;
+	unsigned long end = base->end;
+	unsigned long addr, i, nr = 0;
+	pte_t **tables;
+
+	tables = kvmalloc_array(DIV_ROUND_UP(end - start, PMD_SIZE) + 1, sizeof(*tables),
+				GFP_KERNEL);
+
+	for (addr = start; addr != end; addr = pmd_addr_end(addr, end)) {
+		unsigned long slot = addr & PMD_MASK;
+		pmd_t *pmdp = arena_pmd_offset(addr);
+		pte_t *table;
+		pmd_t pmd;
+
+		if (!pmdp)
+			continue;
+		pmd = pmdp_get(pmdp);
+		if (pmd_none(pmd))
+			continue;
+		table = (pte_t *)pmd_page_vaddr(pmd);
+		pmd_clear(pmdp);
+		if (tables) {
+			tables[nr++] = table;
+			continue;
+		}
+		/* no array: flush and free one table at a time */
+		flush_tlb_kernel_pgtable_range(slot, slot + PMD_SIZE);
+		arena_free_pt(base, table);
+	}
+
+	/* every slot is detached; now nothing can reach the tables */
+	flush_tlb_kernel_pgtable_range(start, ALIGN(end, PMD_SIZE));
+	for (i = 0; i < nr; i++)
+		arena_free_pt(base, tables[i]);
+	kvfree(tables);
+}
+
+static int typed_alloc_scratch(struct typed_region *r)
+{
+	unsigned int nr = typed_unit_pages(r);
+	unsigned int i;
+
+	r->scratch_pages = kvcalloc(nr, sizeof(*r->scratch_pages), GFP_KERNEL_ACCOUNT);
+	if (!r->scratch_pages)
+		return -ENOMEM;
+	for (i = 0; i < nr; i++) {
+		r->scratch_pages[i] = bpf_alloc_page(r->base.arena->map.numa_node, true);
+		if (!r->scratch_pages[i])
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+static void typed_destroy(struct typed_region *r)
+{
+	struct arena_base *base = &r->base;
+	unsigned int i;
+
+	if (r->ta.base) {
+		arena_free_pgtables(base);
+		atomic64_sub(r->fixed_mem + (base->nr_pages << PAGE_SHIFT),
+			     &base->arena->typed_arena_mem);
+	}
+	range_tree_destroy(&base->rt);
+	if (base->vm)
+		free_vm_area(base->vm);
+	if (r->scratch_pages) {
+		for (i = 0; i < typed_unit_pages(r); i++) {
+			if (r->scratch_pages[i])
+				typed_free_page(r, r->scratch_pages[i], i);
+		}
+		kvfree(r->scratch_pages);
+	}
+	if (r->page_records) {
+		for (i = 0; i < typed_unit_pages(r); i++)
+			kvfree(r->page_records[i]);
+		kvfree(r->page_records);
+	}
+	btf_put(r->ta.btf);
+	kfree(r);
+}
+
+static int typed_init(struct typed_region *r, u32 size)
+{
+	struct arena_base *base = &r->base;
+	unsigned long addr;
+	int err;
+
+	r->ta.slot_shift = order_base_2(size);
+	r->ta.chunk_shift = max_t(u8, r->ta.slot_shift, PAGE_SHIFT);
+	err = arena_base_init(base, typed_nr_units(r));
+	if (err)
+		return err;
+	r->fixed_mem = sizeof(*r) + typed_unit_pages(r) * sizeof(*r->scratch_pages) +
+		       bpf_typed_arena_chunk(&r->ta);
+	err = typed_page_records(r);
+	if (err)
+		return err;
+	err = typed_alloc_scratch(r);
+	if (err)
+		return err;
+
+	base->vm = get_vm_area_align(SZ_4G, SZ_4G, VM_SPARSE);
+	if (!base->vm)
+		return -ENOMEM;
+	base->start = (unsigned long)base->vm->addr;
+	base->end = base->start + SZ_4G;
+	err = arena_populate_upper_levels(base->start, base->end);
+	if (err)
+		return err;
+
+	/*
+	 * A fault can occur in NMI or with the arena lock held. Prepare
+	 * every table before publication so the handler only sets a PTE.
+	 * From here on the common teardown can detach all private tables.
+	 */
+	r->ta.base = base->vm->addr;
+	atomic64_add(r->fixed_mem, &base->arena->typed_arena_mem);
+	for (addr = base->start; addr < base->end; addr += PMD_SIZE) {
+		pte_t *pt = arena_alloc_pt(base->arena, true);
+
+		if (!pt)
+			return -ENOMEM;
+		smp_wmb();
+		pmd_populate_kernel(&init_mm, arena_pmd_offset(addr), pt);
+		r->fixed_mem += PAGE_SIZE;
+		atomic64_add(PAGE_SIZE, &base->arena->typed_arena_mem);
+	}
+	arena_publish(base);
+	return 0;
+}
+
+struct bpf_typed_arena *bpf_typed_arena_get(struct bpf_map *map, struct btf *btf, u32 btf_id,
+					    const struct btf_record *record)
+{
+	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+	const struct btf_type *t = btf_type_by_id(btf, btf_id);
+	struct mem_cgroup *old_memcg, *new_memcg;
+	struct typed_region *r;
+	int err = -ENOMEM;
+
+	if (!typed_arena_supported() || !(map->map_flags & BPF_F_TYPED_ARENA))
+		return ERR_PTR(-EOPNOTSUPP);
+	if (!t || !t->size || !record)
+		return ERR_PTR(-EINVAL);
+	if (t->size > PMD_SIZE)
+		return ERR_PTR(-E2BIG);
+
+	guard(mutex)(&arena->lock);
+	list_for_each_entry(r, &arena->typed_arenas, node) {
+		if (r->ta.btf == btf && r->ta.btf_id == btf_id) {
+			refcount_inc(&r->loads);
+			return &r->ta;
+		}
+	}
+
+	bpf_map_memcg_enter(map, &old_memcg, &new_memcg);
+	r = kzalloc(sizeof(*r), GFP_KERNEL_ACCOUNT);
+	if (r) {
+		r->base.arena = arena;
+		btf_get(btf);
+		r->ta.btf = btf;
+		r->ta.btf_id = btf_id;
+		r->record = record;
+		refcount_set(&r->loads, 1);
+		err = typed_init(r, t->size);
+	}
+	bpf_map_memcg_exit(old_memcg, new_memcg);
+	if (err) {
+		if (r)
+			typed_destroy(r);
+		return ERR_PTR(err);
+	}
+	list_add(&r->node, &arena->typed_arenas);
+	return &r->ta;
+}
+
+/*
+ * Transfer the first successful load's reference to the map. All other
+ * loads, successful or otherwise, drop theirs. A region seen only by
+ * failed loads can therefore be retracted as soon as the last one ends.
+ */
+void bpf_typed_arena_put(struct bpf_map *map, struct bpf_typed_arena *ta, bool success)
+{
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+
+	guard(mutex)(&arena->lock);
+	if (success && !r->pinned) {
+		r->pinned = true;
+		return;
+	}
+	if (!refcount_dec_and_test(&r->loads))
+		return;
+	list_del(&r->node);
+	arena_unpublish(&r->base);
+	synchronize_rcu();
+	typed_destroy(r);
+}
+
+static void typed_arenas_free(struct bpf_arena *arena)
+{
+	struct typed_region *r, *tmp;
+
+	if (list_empty(&arena->typed_arenas))
+		return;
+	list_for_each_entry(r, &arena->typed_arenas, node)
+		arena_unpublish(&r->base);
+	synchronize_rcu();
+	list_for_each_entry_safe(r, tmp, &arena->typed_arenas, node) {
+		list_del(&r->node);
+		typed_destroy(r);
+	}
 }
 
 static void arena_map_destroy(struct work_struct *work)
@@ -498,6 +982,7 @@ static void arena_map_destroy(struct work_struct *work)
 					     destroy_work);
 
 	/* Fault handlers that found the arena before its removal have finished. */
+	typed_arenas_free(arena);
 	/* Free the raw data pages before free_vm_area() clears their PTEs. */
 	apply_to_existing_page_range(&init_mm, arena->raw.start, arena->raw.end - arena->raw.start,
 				     existing_page_cb, &arena->raw);
@@ -548,7 +1033,8 @@ static u64 arena_map_mem_usage(const struct bpf_map *map)
 {
 	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
 
-	return (u64)READ_ONCE(arena->raw.nr_pages) << PAGE_SHIFT;
+	return (READ_ONCE(arena->raw.nr_pages) << PAGE_SHIFT) +
+	       atomic64_read(&arena->typed_arena_mem);
 }
 
 struct vma_list {
@@ -1452,6 +1938,31 @@ static void __bpf_prog_report_arena_violation(struct bpf_prog *prog, bool write,
 	}));
 }
 
+static void typed_report_fault(struct typed_region *r, struct bpf_prog *prog,
+			       unsigned long addr, bool write, unsigned long fault_ip)
+{
+	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
+	const struct btf_type *t;
+
+	if (prog && prog->aux->arena == r->base.arena) {
+		struct bpf_stream_stage ss;
+
+		prog = bpf_prog_find_main(prog);
+		t = btf_type_by_id(r->ta.btf, r->ta.btf_id);
+		bpf_stream_stage(ss, prog, BPF_STDERR, ({
+			bpf_stream_printk(ss, "ERROR: Typed arena %s access to unallocated struct %s at 0x%lx\n",
+					  write ? "WRITE" : "READ",
+					  btf_name_by_offset(r->ta.btf, t->name_off),
+					  round_down(addr, bpf_typed_arena_slot(&r->ta)));
+			bpf_stream_dump_stack(ss);
+		}));
+	} else if (__ratelimit(&rs)) {
+		printk_deferred(KERN_ERR "BPF typed arena %u: %s fault in type %u at offset 0x%lx, IP %pS\n",
+				r->base.arena->map.id, write ? "WRITE" : "READ", r->ta.btf_id,
+				addr - (unsigned long)r->ta.base, (void *)fault_ip);
+	}
+}
+
 bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned long fault_ip)
 {
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
@@ -1484,7 +1995,9 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 			    apply_range_set_scratch_cb, base);
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
-	if (prog && prog->aux->arena == arena)
+	if (arena_typed(base))
+		typed_report_fault(arena_typed(base), prog, addr, is_write, fault_ip);
+	else if (prog && prog->aux->arena == arena)
 		__bpf_prog_report_arena_violation(prog, is_write,
 						  page_addr - kbase, fault_ip, false);
 	else if (__ratelimit(&rs))
