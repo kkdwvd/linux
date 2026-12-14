@@ -76,6 +76,7 @@ struct arena_base {
 	unsigned long start;
 	unsigned long end;
 	struct page *scratch_page;
+	pte_t *scratch_pt;
 
 	/* Protects the range tree and the population count. */
 	rqspinlock_t spinlock;
@@ -283,7 +284,6 @@ struct typed_region {
 	bool pinned;
 	const struct btf_record *record;
 	struct btf_record **page_records;
-	struct page **scratch_pages;
 	u64 fixed_mem;
 };
 
@@ -307,24 +307,71 @@ static unsigned int typed_unit_pages(const struct typed_region *r)
 /* An alias of a scratch field must have exactly the same type and offset. */
 static struct page *arena_scratch_page(struct arena_base *base, unsigned int index)
 {
-	struct typed_region *r = arena_typed(base);
-
-	if (r)
-		return r->scratch_pages[index & (typed_unit_pages(r) - 1)];
+	if (arena_typed(base))
+		return pte_page(ptep_get(&base->scratch_pt[index]));
 	return base->scratch_page;
 }
 
 /*
- * Fault recovery needs a lockless PTE install. Restrict it to the JITs
- * with native kernel fault recovery and a separate PMD level.
+ * Typed fault recovery needs both lockless installers and a JIT with
+ * native kernel fault recovery.
  */
 static bool typed_arena_supported(void)
 {
-#if defined(ptep_try_set) && CONFIG_PGTABLE_LEVELS > 2
+#if defined(ptep_try_set) && defined(pmdp_try_populate_kernel)
 	return IS_ENABLED(CONFIG_X86_64) || IS_ENABLED(CONFIG_ARM64);
 #else
 	return false;
 #endif
+}
+
+/* Charge each PTE table to the map, like a data page. */
+static pte_t *arena_alloc_pt(struct bpf_arena *arena, bool sleepable)
+{
+	struct page *page = bpf_alloc_page(arena->map.numa_node, sleepable);
+	struct ptdesc *ptdesc;
+
+	if (!page)
+		return NULL;
+	ptdesc = page_ptdesc(page);
+	/* init_mm tables have no split ptlock, so the constructor cannot fail */
+	pagetable_pte_ctor(&init_mm, ptdesc);
+	ptdesc_set_kernel(ptdesc);
+	return ptdesc_address(ptdesc);
+}
+
+/*
+ * An empty PMD needs a table even when a fault interrupts an allocator
+ * with the arena lock held. Prepare one table for all such faults in a
+ * region. Its entries repeat the scratch unit in phase, so even a field
+ * in a multi-page object can only alias a field of the same type.
+ */
+static int arena_alloc_scratch_pt(struct arena_base *base)
+{
+#ifdef pmdp_try_populate_kernel
+	struct typed_region *r = arena_typed(base);
+	unsigned int nr = r ? typed_unit_pages(r) : 1;
+	unsigned int i;
+
+	base->scratch_pt = arena_alloc_pt(base->arena, true);
+	if (!base->scratch_pt)
+		return -ENOMEM;
+	for (i = 0; i < PTRS_PER_PTE; i++) {
+		struct page *page = base->scratch_page;
+
+		if (r && i < nr) {
+			page = bpf_alloc_page(base->arena->map.numa_node, true);
+			if (!page)
+				return -ENOMEM;
+		} else if (r) {
+			page = arena_scratch_page(base, i % nr);
+		}
+		set_pte(&base->scratch_pt[i], mk_pte(page, PAGE_KERNEL));
+	}
+	/* Finish the table before publishing the region to fault handlers. */
+	smp_wmb();
+#endif
+	return 0;
 }
 
 /*
@@ -354,23 +401,31 @@ static pmd_t *arena_pmd_offset(unsigned long addr)
  * The upper levels are stable and the arena keeps every PTE table until
  * teardown. Use the PMD value we read to select a table just once.
  */
-static pte_t *arena_pte_offset(pmd_t pmd, unsigned long addr)
+static pte_t *arena_private_pt(struct arena_base *base, pmd_t pmd)
 {
-	return (pte_t *)pmd_page_vaddr(pmd) + pte_index(addr);
+	pte_t *pt;
+
+	if (pmd_none(pmd))
+		return NULL;
+	pt = (pte_t *)pmd_page_vaddr(pmd);
+	return pt == base->scratch_pt ? NULL : pt;
 }
 
+/*
+ * A user fault may allocate in a scratch PMD. A scratch PTE in a
+ * private table still identifies the exact page hit by a kernel fault.
+ */
 static struct page *arena_lookup_page(struct arena_base *base, unsigned long addr)
 {
 	pmd_t *pmdp = arena_pmd_offset(addr);
-	pmd_t pmd;
-	pte_t pte;
+	pte_t *pt, pte;
 
 	if (!pmdp)
 		return NULL;
-	pmd = pmdp_get(pmdp);
-	if (pmd_none(pmd))
+	pt = arena_private_pt(base, pmdp_get(pmdp));
+	if (!pt)
 		return NULL;
-	pte = ptep_get(arena_pte_offset(pmd, addr));
+	pte = ptep_get(&pt[pte_index(addr)]);
 	return pte_present(pte) ? pte_page(pte) : NULL;
 }
 
@@ -497,9 +552,16 @@ static bool arena_install_scratch(struct arena_base *base, unsigned long addr)
 	if (!pmdp)
 		return false;
 	pmd = pmdp_get(pmdp);
-	if (pmd_none(pmd))
-		return false;
-	pte = arena_pte_offset(pmd, addr);
+	if (pmd_none(pmd)) {
+		if (!base->scratch_pt)
+			return false;
+		pmdp_try_populate_kernel(&init_mm, pmdp, base->scratch_pt);
+		return true;
+	}
+	pte = arena_private_pt(base, pmd);
+	if (!pte)
+		return true;
+	pte += pte_index(addr);
 	if (!pte_none(ptep_get(pte)))
 		return true;
 	/* A typed release can still owe a TLB flush after clearing a real PTE. */
@@ -522,20 +584,20 @@ static int arena_walk_ptes(struct apply_range_data *data, unsigned long addr, un
 
 	for (; addr < end; addr = next) {
 		pmd_t *pmdp = arena_pmd_offset(addr);
-		pmd_t pmd;
 		pte_t *pte;
 
 		next = pmd_addr_end(addr, end);
 		if (WARN_ON_ONCE(!pmdp))
 			return -EINVAL;
-		pmd = pmdp_get(pmdp);
-		if (pmd_none(pmd)) {
+		/* Never clear entries shared by other scratch PMDs. */
+		pte = arena_private_pt(data->base, pmdp_get(pmdp));
+		if (!pte) {
 			if (install)
 				return -ENOMEM;
 			continue;
 		}
 
-		pte = arena_pte_offset(pmd, addr);
+		pte += pte_index(addr);
 		do {
 			if (install)
 				err = arena_set_pte(pte, addr, data);
@@ -635,6 +697,9 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 		goto err_free_scratch;
 	mutex_init(&arena->lock);
 	mutex_init(&arena->zap_mutex);
+	err = arena_alloc_scratch_pt(&arena->raw);
+	if (err)
+		goto err_destroy_rt;
 	err = populate_pgtable_except_pte(&arena->raw);
 	if (err)
 		goto err_destroy_rt;
@@ -644,6 +709,8 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	return &arena->map;
 
 err_destroy_rt:
+	if (arena->raw.scratch_pt)
+		pagetable_dtor_free(virt_to_ptdesc(arena->raw.scratch_pt));
 	range_tree_destroy(&arena->raw.rt);
 err_free_scratch:
 	__free_page(arena->raw.scratch_page);
@@ -652,21 +719,6 @@ err_free_arena:
 err:
 	free_vm_area(kern_vm);
 	return ERR_PTR(err);
-}
-
-/* Charge each PTE table to the map, like a data page. */
-static pte_t *arena_alloc_pt(struct bpf_arena *arena, bool sleepable)
-{
-	struct page *page = bpf_alloc_page(arena->map.numa_node, sleepable);
-	struct ptdesc *ptdesc;
-
-	if (!page)
-		return NULL;
-	ptdesc = page_ptdesc(page);
-	/* init_mm tables have no split ptlock, so the constructor cannot fail */
-	pagetable_pte_ctor(&init_mm, ptdesc);
-	ptdesc_set_kernel(ptdesc);
-	return ptdesc_address(ptdesc);
 }
 
 /*
@@ -893,6 +945,9 @@ static void arena_free_pgtables(struct arena_base *base)
 		if (!radix_enabled())
 			flush_hash_table_pmd_range(&init_mm, &pmd, slot);
 #endif
+		/* A shared table is detached here and freed once after the flush. */
+		if (table == base->scratch_pt)
+			continue;
 		if (tables) {
 			tables[nr++] = table;
 			continue;
@@ -909,22 +964,6 @@ static void arena_free_pgtables(struct arena_base *base)
 	kvfree(tables);
 }
 
-static int typed_alloc_scratch(struct typed_region *r)
-{
-	unsigned int nr = typed_unit_pages(r);
-	unsigned int i;
-
-	r->scratch_pages = kvcalloc(nr, sizeof(*r->scratch_pages), GFP_KERNEL_ACCOUNT);
-	if (!r->scratch_pages)
-		return -ENOMEM;
-	for (i = 0; i < nr; i++) {
-		r->scratch_pages[i] = bpf_alloc_page(r->base.arena->map.numa_node, true);
-		if (!r->scratch_pages[i])
-			return -ENOMEM;
-	}
-	return 0;
-}
-
 static void typed_destroy(struct typed_region *r)
 {
 	struct arena_base *base = &r->base;
@@ -938,12 +977,15 @@ static void typed_destroy(struct typed_region *r)
 	range_tree_destroy(&base->rt);
 	if (base->vm)
 		free_vm_area(base->vm);
-	if (r->scratch_pages) {
+	if (base->scratch_pt) {
+		/* The remaining entries alias the first scratch unit. */
 		for (i = 0; i < typed_unit_pages(r); i++) {
-			if (r->scratch_pages[i])
-				typed_free_page(r, r->scratch_pages[i], i);
+			pte_t pte = ptep_get(&base->scratch_pt[i]);
+
+			if (pte_present(pte))
+				typed_free_page(r, pte_page(pte), i);
 		}
-		kvfree(r->scratch_pages);
+		pagetable_dtor_free(virt_to_ptdesc(base->scratch_pt));
 	}
 	if (r->page_records) {
 		for (i = 0; i < typed_unit_pages(r); i++)
@@ -966,12 +1008,11 @@ static int typed_init(struct typed_region *r, u32 size)
 	err = arena_base_init(base, typed_nr_units(r));
 	if (err)
 		return err;
-	r->fixed_mem = sizeof(*r) + typed_unit_pages(r) * sizeof(*r->scratch_pages) +
-		       bpf_typed_arena_chunk(&r->ta);
+	r->fixed_mem = sizeof(*r) + PAGE_SIZE + bpf_typed_arena_chunk(&r->ta);
 	err = typed_page_records(r);
 	if (err)
 		return err;
-	err = typed_alloc_scratch(r);
+	err = arena_alloc_scratch_pt(base);
 	if (err)
 		return err;
 
@@ -1097,6 +1138,8 @@ static void arena_map_destroy(struct work_struct *work)
 	typed_arenas_free(arena);
 	arena_free_pgtables(&arena->raw);
 	free_vm_area(arena->raw.vm);
+	if (arena->raw.scratch_pt)
+		pagetable_dtor_free(virt_to_ptdesc(arena->raw.scratch_pt));
 	range_tree_destroy(&arena->raw.rt);
 	__free_page(arena->raw.scratch_page);
 	free_percpu(arena->stacks);
@@ -1965,7 +2008,7 @@ static bool typed_live(struct typed_region *r, unsigned long addr)
 {
 	struct page *page = typed_head_page(r, addr);
 
-	return page && page != r->scratch_pages[0] && page_private(page);
+	return page && page != arena_scratch_page(&r->base, 0) && page_private(page);
 }
 
 /*
