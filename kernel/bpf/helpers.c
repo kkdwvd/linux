@@ -1142,6 +1142,8 @@ const struct bpf_func_proto bpf_snprintf_proto = {
 
 static void *map_key_from_value(struct bpf_map *map, void *value, u32 *arr_idx)
 {
+	if (map->map_type == BPF_MAP_TYPE_ARENA)
+		return NULL;
 	if (map->map_type == BPF_MAP_TYPE_ARRAY) {
 		struct bpf_array *array = container_of(map, struct bpf_array, map);
 
@@ -1154,9 +1156,13 @@ static void *map_key_from_value(struct bpf_map *map, void *value, u32 *arr_idx)
 /* Is the element that holds this value still in the map? */
 static bool bpf_map_value_is_linked(struct bpf_map *map, void *value)
 {
+	void *key;
 	u32 idx;
-	void *key = map_key_from_value(map, value, &idx);
 
+	if (map->map_type == BPF_MAP_TYPE_ARENA)
+		return bpf_typed_arena_get_live(value);
+
+	key = map_key_from_value(map, value, &idx);
 	/* It's not a use of the element. Don't set the ref bit of LRU node. */
 	if (map->ops->map_lookup_elem_sys_only)
 		return map->ops->map_lookup_elem_sys_only(map, key) == value;
@@ -1186,7 +1192,7 @@ struct bpf_async_cb {
 	void __rcu *callback_fn;
 	void *value;
 	struct rcu_head rcu;
-	u64 flags;
+	bool in_arena;
 	struct irq_work worker;
 	refcount_t refcnt;
 	enum bpf_async_type type;
@@ -1387,10 +1393,36 @@ static void bpf_async_refcount_put(struct bpf_async_cb *cb)
 static void bpf_async_cancel_and_free(struct bpf_async_kern *async);
 static void bpf_async_irq_worker(struct irq_work *work);
 
+/*
+ * A cast can name any slot, including one backed by scratch. Admit an
+ * operation only on a committed unit. The caller stays under RCU or RCU
+ * Tasks Trace until it has finished using the field. Once admission
+ * closes, the release worker waits for both before detaching callbacks.
+ */
+static void *bpf_async_arena_value(void *field)
+{
+	const struct bpf_typed_arena *ta = bpf_typed_arena_get_live(field);
+
+	if (!ta)
+		return NULL;
+	return (void *)round_down((unsigned long)field, bpf_typed_arena_slot(ta));
+}
+
+/*
+ * After initialization, a single load of the handle suffices to find
+ * the callback. Scratch never holds a handle. The callback itself is
+ * RCU protected even when the unit is being released.
+ */
+static bool bpf_async_is_live(struct bpf_async_cb *cb)
+{
+	return !cb->in_arena || bpf_typed_arena_get_live(cb->value);
+}
+
 static int __bpf_async_init(struct bpf_async_kern *async, struct bpf_map *map, u64 flags,
 			    enum bpf_async_type type)
 {
 	struct bpf_async_cb *cb, *old_cb;
+	void *arena_value = NULL;
 	struct bpf_hrtimer *t;
 	struct bpf_work *w;
 	clockid_t clockid;
@@ -1407,6 +1439,11 @@ static int __bpf_async_init(struct bpf_async_kern *async, struct bpf_map *map, u
 		return -EINVAL;
 	}
 
+	if (map->map_type == BPF_MAP_TYPE_ARENA) {
+		arena_value = bpf_async_arena_value(async);
+		if (!arena_value)
+			return -ENOENT;
+	}
 	old_cb = READ_ONCE(async->cb);
 	if (old_cb)
 		return -EBUSY;
@@ -1422,18 +1459,18 @@ static int __bpf_async_init(struct bpf_async_kern *async, struct bpf_map *map, u
 
 		atomic_set(&t->cancelling, 0);
 		hrtimer_setup(&t->timer, bpf_timer_cb, clockid, HRTIMER_MODE_REL_SOFT);
-		cb->value = (void *)async - map->record->timer_off;
+		cb->value = arena_value ?: (void *)async - map->record->timer_off;
 		break;
 	case BPF_ASYNC_TYPE_WQ:
 		w = (struct bpf_work *)cb;
 
 		INIT_WORK(&w->work, bpf_wq_work);
-		cb->value = (void *)async - map->record->wq_off;
+		cb->value = arena_value ?: (void *)async - map->record->wq_off;
 		break;
 	}
 	cb->map = map;
 	cb->prog = NULL;
-	cb->flags = flags;
+	cb->in_arena = !!arena_value;
 	cb->worker = IRQ_WORK_INIT(bpf_async_irq_worker);
 	init_llist_head(&cb->async_cmds);
 	refcount_set(&cb->refcnt, 1); /* map's reference */
@@ -1625,6 +1662,8 @@ BPF_CALL_3(bpf_timer_start, struct bpf_async_kern *, async, u64, nsecs, u64, fla
 	t = READ_ONCE(async->timer);
 	if (!t || !READ_ONCE(t->cb.prog))
 		return -EINVAL;
+	if (!bpf_async_is_live(&t->cb))
+		return -ENOENT;
 
 	if (flags & BPF_F_TIMER_ABS)
 		mode = HRTIMER_MODE_ABS_SOFT;
@@ -1671,6 +1710,8 @@ BPF_CALL_1(bpf_timer_cancel, struct bpf_async_kern *, async)
 	t = READ_ONCE(async->timer);
 	if (!t)
 		return -EINVAL;
+	if (!bpf_async_is_live(&t->cb))
+		return -ENOENT;
 
 	cur_t = this_cpu_read(hrtimer_running);
 	if (cur_t == t) {
@@ -3556,6 +3597,8 @@ __bpf_kfunc int bpf_wq_start(struct bpf_wq *wq, unsigned int flags)
 	w = READ_ONCE(async->work);
 	if (!w || !READ_ONCE(w->cb.prog))
 		return -EINVAL;
+	if (!bpf_async_is_live(&w->cb))
+		return -ENOENT;
 
 	if (!refcount_inc_not_zero(&w->cb.refcnt))
 		return -ENOENT;
@@ -5206,6 +5249,8 @@ __bpf_kfunc int bpf_timer_cancel_async(struct bpf_timer *timer)
 	cb = READ_ONCE(async->cb);
 	if (!cb)
 		return -EINVAL;
+	if (!bpf_async_is_live(cb))
+		return -ENOENT;
 
 	/*
 	 * Unlike hrtimer_start() it's ok to synchronously call

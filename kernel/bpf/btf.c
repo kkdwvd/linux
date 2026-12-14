@@ -6460,10 +6460,10 @@ struct btf_struct_meta *btf_find_struct_meta(const struct btf *btf, u32 btf_id)
 }
 
 /*
- * A struct becomes typed if it holds a kptr, embeds a typed struct or
- * has a pointer to one. Walk the reverse edges once so a long chain of
- * pointers does not need one scan of the BTF per link. A cycle with no
- * special field is just ordinary memory.
+ * A kptr or an asynchronous field makes its enclosing struct typed. So
+ * does embedding or pointing to a typed struct. Walk the reverse edges
+ * once so a long chain of pointers does not need one scan of the BTF
+ * per link. A cycle with no special field is just ordinary memory.
  */
 static int btf_build_typed_structs(struct btf *btf)
 {
@@ -6503,6 +6503,17 @@ static int btf_build_typed_structs(struct btf *btf)
 			if (btf_type_is_volatile(member)) {
 				id = member->type;
 				member = btf_type_by_id(btf, id);
+			}
+			if (__btf_type_is_struct(member)) {
+				int align, size;
+				u32 seen = 0;
+
+				if (btf_get_field_type(btf, member, BPF_TIMER | BPF_WORKQUEUE,
+						       &seen, &align, &size) > 0) {
+					types[i].typed = true;
+					queue[tail++] = i;
+					break;
+				}
 			}
 			if (btf_type_is_ptr(member)) {
 				ret = btf_find_kptr(btf, member, 0, 0, &info, BPF_KPTR | BPF_UPTR);

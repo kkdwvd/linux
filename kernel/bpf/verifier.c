@@ -9119,13 +9119,19 @@ static int process_spin_lock(struct bpf_verifier_env *env, struct bpf_reg_state 
 	return 0;
 }
 
-/* Check if @regno is a pointer to a specific field in a map value */
+/*
+ * An async field in a map value uses the map's BTF record. Each region
+ * of an arena has its own record, but the same map owns all of them.
+ * Check any map argument against that owner in process_map_ptr_arg().
+ */
 static int check_map_field_pointer(struct bpf_verifier_env *env, struct bpf_reg_state *reg, argno_t argno,
 				   enum btf_field_type field_type,
 				   struct bpf_map_desc *map_desc)
 {
 	bool is_const = tnum_is_const(reg->var_off);
-	struct bpf_map *map = reg->map_ptr;
+	bool typed = type_is_typed_arena_obj(reg->type);
+	struct bpf_map *map = typed ? bpf_prog_arena(env->prog) : reg->map_ptr;
+	const struct btf_record *rec;
 	u64 val = reg->var_off.value;
 	const char *struct_name = btf_field_type_name(field_type);
 	int field_off = -1;
@@ -9136,27 +9142,31 @@ static int check_map_field_pointer(struct bpf_verifier_env *env, struct bpf_reg_
 			reg_arg_name(env, argno), struct_name);
 		return -EINVAL;
 	}
-	if (!map->btf) {
+	if (!typed && !map->btf) {
 		verbose(env, "map '%s' has to have BTF in order to use %s\n", map->name,
 			struct_name);
 		return -EINVAL;
 	}
-	if (!btf_record_has_field(map->record, field_type)) {
-		verbose(env, "map '%s' has no valid %s\n", map->name, struct_name);
+	rec = typed ? reg_btf_record(reg) : map->record;
+	if (!btf_record_has_field(rec, field_type)) {
+		if (typed)
+			verbose(env, "typed arena object has no valid %s\n", struct_name);
+		else
+			verbose(env, "map '%s' has no valid %s\n", map->name, struct_name);
 		return -EINVAL;
 	}
 	switch (field_type) {
 	case BPF_TIMER:
-		field_off = map->record->timer_off;
+		field_off = rec->timer_off;
 		break;
 	case BPF_TASK_WORK:
-		field_off = map->record->task_work_off;
+		field_off = rec->task_work_off;
 		break;
 	case BPF_RCU_HEAD:
-		field_off = map->record->rcu_head_off;
+		field_off = rec->rcu_head_off;
 		break;
 	case BPF_WORKQUEUE:
-		field_off = map->record->wq_off;
+		field_off = rec->wq_off;
 		break;
 	default:
 		verifier_bug(env, "unsupported BTF field type: %s\n", struct_name);
@@ -9171,7 +9181,7 @@ static int check_map_field_pointer(struct bpf_verifier_env *env, struct bpf_reg_
 		verifier_bug(env, "Two map pointers in a %s helper", struct_name);
 		return -EFAULT;
 	}
-	map_desc->uid = reg->map_uid;
+	map_desc->uid = typed ? 0 : reg->map_uid;
 	map_desc->ptr = map;
 	return 0;
 }
@@ -9834,6 +9844,12 @@ static const struct bpf_reg_types func_ptr_types = { .types = { PTR_TO_FUNC } };
 static const struct bpf_reg_types stack_ptr_types = { .types = { PTR_TO_STACK } };
 static const struct bpf_reg_types const_str_ptr_types = { .types = { PTR_TO_MAP_VALUE } };
 static const struct bpf_reg_types map_value_types = { .types = { PTR_TO_MAP_VALUE } };
+static const struct bpf_reg_types async_field_types = {
+	.types = {
+		PTR_TO_MAP_VALUE,
+		PTR_TO_BTF_ID | MEM_ARENA,
+	}
+};
 static const struct bpf_reg_types arena_types = {
 	.types = {
 		PTR_TO_ARENA,
@@ -9898,7 +9914,7 @@ static const struct bpf_reg_types *compatible_reg_types[__BPF_ARG_TYPE_MAX] = {
 	[ARG_PTR_TO_FUNC]		= &func_ptr_types,
 	[ARG_PTR_TO_STACK]		= &stack_ptr_types,
 	[ARG_PTR_TO_CONST_STR]		= &const_str_ptr_types,
-	[ARG_PTR_TO_TIMER]		= &map_value_types,
+	[ARG_PTR_TO_TIMER]		= &async_field_types,
 	[ARG_KPTR_XCHG_DEST]		= &kptr_xchg_dest_types,
 	[ARG_PTR_TO_DYNPTR]		= &dynptr_types,
 	[ARG_CONST_SCALAR]		= &scalar_types,
@@ -9911,7 +9927,7 @@ static const struct bpf_reg_types *compatible_reg_types[__BPF_ARG_TYPE_MAX] = {
 	[ARG_PTR_TO_RB_ROOT]		= &map_value_or_alloc_obj_types,
 	[ARG_PTR_TO_RB_NODE]		= &alloc_obj_types,
 	[ARG_PTR_TO_RES_SPIN_LOCK]	= &map_value_or_alloc_obj_types,
-	[ARG_PTR_TO_WORKQUEUE]		= &map_value_types,
+	[ARG_PTR_TO_WORKQUEUE]		= &async_field_types,
 	[ARG_PTR_TO_TASK_WORK]		= &map_value_types,
 	[ARG_PTR_TO_RCU_HEAD]		= &map_value_types,
 	[ARG_PTR_TO_IRQ_FLAG]		= &stack_ptr_types,
@@ -10367,7 +10383,9 @@ static int process_map_ptr_arg(struct bpf_verifier_env *env, struct bpf_reg_stat
 		struct btf_record *rec = meta->map.ptr->record;
 		const char *obj_name = "workqueue";
 
-		if (rec->timer_off >= 0)
+		if (meta->map.ptr->map_type == BPF_MAP_TYPE_ARENA)
+			obj_name = "typed arena";
+		else if (rec->timer_off >= 0)
 			obj_name = "timer";
 		else if (rec->task_work_off >= 0)
 			obj_name = "bpf_task_work";
@@ -13160,20 +13178,39 @@ static int set_loop_callback_state(struct bpf_verifier_env *env,
 	return 0;
 }
 
+/*
+ * An async callback gets (map, key, value). An arena has no key, and
+ * the value is the start of the slot containing the registered field.
+ */
+static void set_async_callback_regs(struct bpf_verifier_env *env, struct bpf_func_state *callee,
+				    const struct bpf_reg_state *field)
+{
+	struct bpf_reg_state *regs = callee->regs;
+
+	if (type_is_typed_arena_obj(field->type)) {
+		__mark_reg_known_zero(&regs[BPF_REG_1]);
+		regs[BPF_REG_1].type = CONST_PTR_TO_MAP;
+		regs[BPF_REG_1].map_ptr = bpf_prog_arena(env->prog);
+		__mark_reg_const_zero(&regs[BPF_REG_2]);
+		__mark_reg_known_zero(&regs[BPF_REG_3]);
+		regs[BPF_REG_3].type = PTR_TO_BTF_ID | MEM_ARENA;
+		regs[BPF_REG_3].btf = field->btf;
+		regs[BPF_REG_3].btf_id = field->btf_id;
+	} else {
+		mark_map_callback_reg(&regs[BPF_REG_1], field, CONST_PTR_TO_MAP);
+		mark_map_callback_reg(&regs[BPF_REG_2], field, PTR_TO_MAP_KEY);
+		mark_map_callback_reg(&regs[BPF_REG_3], field, PTR_TO_MAP_VALUE);
+		regs[BPF_REG_3].id = bpf_new_id(env);
+	}
+	callee->in_async_callback_fn = true;
+}
+
 static int set_timer_callback_state(struct bpf_verifier_env *env,
 				    struct bpf_func_state *caller,
 				    struct bpf_func_state *callee,
 				    int insn_idx)
 {
-	/* bpf_timer_set_callback(struct bpf_timer *timer, void *callback_fn);
-	 * callback_fn(struct bpf_map *map, void *key, void *value);
-	 */
-	mark_map_callback_reg(&callee->regs[BPF_REG_1], &caller->regs[BPF_REG_1], CONST_PTR_TO_MAP);
-	mark_map_callback_reg(&callee->regs[BPF_REG_2], &caller->regs[BPF_REG_1], PTR_TO_MAP_KEY);
-	mark_map_callback_reg(&callee->regs[BPF_REG_3], &caller->regs[BPF_REG_1], PTR_TO_MAP_VALUE);
-	callee->regs[BPF_REG_3].id = bpf_new_id(env);
-
-	callee->in_async_callback_fn = true;
+	set_async_callback_regs(env, callee, &caller->regs[BPF_REG_1]);
 	return 0;
 }
 
@@ -19393,16 +19430,27 @@ static struct bpf_typed_arena *typed_arena_register(struct bpf_verifier_env *env
 		return ERR_PTR(-EINVAL);
 	}
 	for (i = 0; i < record->cnt; i++) {
+		const struct btf_field *field = &record->fields[i];
+
 		/* Check the final offset, including any enclosing struct. */
-		if (!IS_ALIGNED(record->fields[i].offset, sizeof(u64))) {
+		if (!IS_ALIGNED(field->offset, sizeof(u64))) {
 			verbose(env, "struct %s has a misaligned special field at offset %u\n",
-				tname, record->fields[i].offset);
+				tname, field->offset);
 			return ERR_PTR(-EINVAL);
 		}
-		if (record->fields[i].type & (BPF_KPTR | BPF_TYPED_PTR))
+		if (field->type & (BPF_KPTR | BPF_TYPED_PTR))
 			continue;
+		if (field->type & (BPF_TIMER | BPF_WORKQUEUE)) {
+			/* Destruction may see only the direct mapping of this page. */
+			if (offset_in_page(field->offset) + field->size > PAGE_SIZE) {
+				verbose(env, "struct %s field %s crosses a page boundary\n",
+					tname, btf_field_type_name(field->type));
+				return ERR_PTR(-EINVAL);
+			}
+			continue;
+		}
 		verbose(env, "struct %s field %s is not supported in a typed arena\n", tname,
-			btf_field_type_name(record->fields[i].type));
+			btf_field_type_name(field->type));
 		return ERR_PTR(-EOPNOTSUPP);
 	}
 
