@@ -14,6 +14,7 @@
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
 #include <linux/rbtree_latch.h>
+#include <linux/rcupdate_wait.h>
 #include <linux/pgalloc.h>
 #include <asm/tlbflush.h>
 #include <xen/xen.h>
@@ -126,7 +127,7 @@ static void arena_free_irq(struct irq_work *iw);
 
 struct arena_free_span {
 	struct llist_node node;
-	unsigned long uaddr;
+	unsigned long addr;
 	u32 page_cnt;
 };
 
@@ -360,6 +361,9 @@ static int apply_range_set_cb(pte_t *pte, unsigned long addr, void *data)
 
 		if (pte_none(old))
 			continue;
+		/* Typed scratch stays mapped for the lifetime of the region. */
+		if (arena_typed(d->base))
+			return -EBUSY;
 		if (WARN_ON_ONCE(pte_page(old) != d->base->scratch_page))
 			return -EBUSY;
 #ifndef flush_tlb_before_set
@@ -381,6 +385,9 @@ static int apply_range_set_cb(pte_t *pte, unsigned long addr, void *data)
 		return -EBUSY;
 	set_pte_at(&init_mm, addr, pte, pteval);
 #endif
+	/* Only a fully installed range may acquire live unit descriptors. */
+	if (arena_typed(d->base))
+		set_page_private(page, 0);
 	WARN_ON_ONCE(llist_del_first(d->pages) != node);
 	d->i++;
 	WRITE_ONCE(d->base->nr_pages, d->base->nr_pages + 1);
@@ -415,8 +422,14 @@ static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
 	 * scratches its PTE. A later bpf_arena_free_pages() over that range walks
 	 * here. Without the skip, scratch_page would be freed.
 	 */
-	if (page == d->base->scratch_page)
+	if (arena_typed(d->base)) {
+		struct typed_region *r = arena_typed(d->base);
+
+		/* The typed caller passes only the prefix it actually mapped. */
+		set_page_private(page, pte_index(addr) & (typed_unit_pages(r) - 1));
+	} else if (page == d->base->scratch_page) {
 		return 0;
+	}
 
 	__llist_add(&page->pcp_llist, d->free_pages);
 	WRITE_ONCE(d->base->nr_pages, d->base->nr_pages - 1);
@@ -730,6 +743,11 @@ static void arena_free_pte_page(struct arena_base *base, pte_t pte, unsigned int
 	if (arena_typed(base)) {
 		struct typed_region *r = arena_typed(base);
 
+		/* A live unit still owns its unused range node at map teardown. */
+		if (page_private(page)) {
+			kfree_nolock((void *)page_private(page));
+			set_page_private(page, 0);
+		}
 		typed_free_page(r, page, index & (typed_unit_pages(r) - 1));
 	} else {
 		__free_page(page);
@@ -1642,7 +1660,7 @@ defer:
 		return;
 
 	s->page_cnt = page_cnt;
-	s->uaddr = uaddr;
+	s->addr = uaddr;
 	arena_defer_free(&arena->raw, &s->node);
 }
 
@@ -1799,19 +1817,180 @@ out:
 	return ret;
 }
 
+/*
+ * A unit can be returned on its own even if it was allocated in a larger
+ * range. Reserve a range node for it before publishing any PTEs. While
+ * live, the first page owns that node through page_private(). On release
+ * the same storage describes the deferred work, then the free interval.
+ * A scratch page never owns a node.
+ */
+union typed_unit {
+	struct range_node range;
+	struct arena_free_span span;
+};
+
+static union typed_unit *typed_take_unit(struct llist_head *units)
+{
+	return llist_entry(llist_del_first(units), union typed_unit, span.node);
+}
+
+/* Under base->spinlock, which also serializes removal of real PTEs. */
+static struct page *typed_head_page(struct typed_region *r, unsigned long addr)
+{
+	unsigned long start = round_down(addr, bpf_typed_arena_chunk(&r->ta));
+
+	return vmalloc_to_page((void *)start);
+}
+
+static bool typed_live(struct typed_region *r, unsigned long addr)
+{
+	struct page *page = typed_head_page(r, addr);
+
+	return page && page != r->scratch_pages[0] && page_private(page);
+}
+
+static void typed_queue_free(struct typed_region *r, union typed_unit *unit,
+			     unsigned long start, u32 pages)
+{
+	unit->span.addr = start;
+	unit->span.page_cnt = pages;
+	arena_defer_free(&r->base, &unit->span.node);
+}
+
+/*
+ * A fault can populate a free address without taking the lock. The tree
+ * is a set of candidates. A collision removes the entire affected unit,
+ * even if only the last page of that unit now maps scratch.
+ */
+static unsigned long typed_map_pages(struct typed_region *r, unsigned long hint,
+				     long count, struct llist_head *pages)
+{
+	struct arena_base *base = &r->base;
+	struct apply_range_data data = { .base = base, .pages = pages };
+	long first = (hint - base->start) >> r->ta.chunk_shift;
+	unsigned int n = typed_unit_pages(r);
+	unsigned long start, flags, addr;
+	LLIST_HEAD(spares);
+	union typed_unit *unit;
+	long i = 0, used;
+	int err, retries = 8;
+
+retry:
+	for (; i < count; i++) {
+		unit = kmalloc_nolock(sizeof(*unit), __GFP_ACCOUNT, NUMA_NO_NODE);
+		if (!unit)
+			goto discard;
+		__llist_add(&unit->span.node, &spares);
+	}
+	if (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		goto discard;
+	if (arena_adjust_tree(base, hint != 0, count, &first)) {
+		raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+		goto discard;
+	}
+
+	start = base->start + (first << r->ta.chunk_shift);
+	err = arena_install_pages(&data, start, count * n);
+	atomic64_add((u64)data.i << PAGE_SHIFT, &base->arena->typed_arena_mem);
+	if (!err) {
+		/* Commit the entire range before releasing the lock. */
+		for (i = 0, addr = start; i < count; i++, addr += bpf_typed_arena_chunk(&r->ta)) {
+			struct page *page = typed_head_page(r, addr);
+
+			set_page_private(page, (unsigned long)typed_take_unit(&spares));
+		}
+		raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+		return start;
+	}
+
+	/*
+	 * Only the visible prefix needs a grace period. Return any untouched
+	 * suffix immediately. The worker returns only complete units, leaving
+	 * the one that collided with scratch reserved.
+	 */
+	used = err == -EBUSY ? data.i / n + 1 : DIV_ROUND_UP(data.i, n);
+	if (used < count)
+		range_tree_return(&base->rt, first + used, count - used,
+				  &typed_take_unit(&spares)->range);
+	if (data.i)
+		typed_queue_free(r, typed_take_unit(&spares), start, data.i);
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+
+	/* Bound the search through scratch mappings even under a BPF spin lock. */
+	if (!hint && !data.i && err == -EBUSY && retries--) {
+		/* A returned suffix consumed one spare. */
+		if (used < count)
+			i--;
+		goto retry;
+	}
+discard:
+	while (!llist_empty(&spares))
+		kfree_nolock(typed_take_unit(&spares));
+	return 0;
+}
+
+static void typed_free_range(struct typed_region *r, struct arena_free_span *span)
+{
+	union typed_unit *unit = container_of(span, union typed_unit, span);
+	struct arena_base *base = &r->base;
+	unsigned long start = span->addr, flags;
+	unsigned long end = start + ((unsigned long)span->page_cnt << PAGE_SHIFT);
+	unsigned long first = (start - base->start) >> r->ta.chunk_shift;
+	u32 count = span->page_cnt / typed_unit_pages(r);
+	struct page *page, *tmp;
+	LLIST_HEAD(pages);
+
+	flush_cache_vunmap(start, end);
+	while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		cond_resched();
+	arena_remove_pages(base, start, span->page_cnt, &pages);
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+	flush_tlb_kernel_range(start, end);
+
+	llist_for_each_entry_safe(page, tmp, pages.first, pcp_llist) {
+		unsigned int index = page_private(page);
+
+		set_page_private(page, 0);
+		typed_free_page(r, page, index);
+	}
+	atomic64_sub(end - start, &base->arena->typed_arena_mem);
+	if (!count) {
+		kfree_nolock(unit);
+		return;
+	}
+	while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		cond_resched();
+	range_tree_return(&base->rt, first, count, &unit->range);
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+}
+
 static void arena_free_worker(struct work_struct *work)
 {
 	struct arena_base *base = container_of(work, struct arena_base, free_work);
 	struct bpf_arena *arena = base->arena;
 	struct mem_cgroup *new_memcg, *old_memcg;
-	struct llist_node *pos, *t;
+	struct typed_region *r = arena_typed(base);
+	struct llist_node *pos, *t, *batch;
 	struct arena_free_span *s;
 
-	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	/* Later arrivals need their own grace periods. */
+	batch = llist_del_all(&base->free_spans);
+	if (!batch)
+		return;
+	if (r) {
+		synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+		llist_for_each_safe(pos, t, batch) {
+			s = llist_entry(pos, struct arena_free_span, node);
+			typed_free_range(r, s);
+		}
+		return;
+	}
 
-	llist_for_each_safe(pos, t, llist_del_all(&base->free_spans)) {
+	/* Only raw frees can need a new range node. */
+	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
+	llist_for_each_safe(pos, t, batch) {
 		s = llist_entry(pos, struct arena_free_span, node);
-		while (arena_free_range(arena, s->uaddr, s->page_cnt))
+		while (arena_free_range(arena, s->addr, s->page_cnt))
 			cond_resched();
 		kfree_nolock(s);
 	}
@@ -1826,7 +2005,94 @@ static void arena_free_irq(struct irq_work *iw)
 	schedule_work(&base->free_work);
 }
 
+/*
+ * The hint names any object of the first unit. Count from the beginning
+ * of that unit on both allocation and release, so releasing one page via
+ * the second object on it never releases the following page too.
+ */
+static unsigned long typed_units(struct typed_region *r, unsigned long addr, u32 pages)
+{
+	unsigned long count = DIV_ROUND_UP((unsigned long)pages, typed_unit_pages(r));
+	unsigned long off = addr - (unsigned long)r->ta.base;
+
+	if (!pages || off >= bpf_typed_arena_size(&r->ta) ||
+	    count > typed_nr_units(r) - (off >> r->ta.chunk_shift))
+		return 0;
+	return count;
+}
+
 __bpf_kfunc_start_defs();
+
+/*
+ * The verifier substitutes the registered typed arena for the program-local
+ * type ID at the call. page_cnt receives the granted number of pages, rounded
+ * up to a whole number of units.
+ */
+__bpf_kfunc void *bpf_typed_arena_alloc_pages(void *p__map, u64 local_type_id__k, void *addr__ign,
+					      u32 *page_cnt, int node_id)
+{
+	struct bpf_typed_arena *ta = (struct bpf_typed_arena *)local_type_id__k;
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	struct mem_cgroup *old_memcg, *new_memcg;
+	unsigned long units, start = 0;
+	LLIST_HEAD(pages);
+
+	if (&r->base.arena->map != p__map)
+		return NULL;
+	if (node_id != NUMA_NO_NODE &&
+	    ((unsigned int)node_id >= nr_node_ids || !node_online(node_id)))
+		return NULL;
+	units = typed_units(r, (unsigned long)(addr__ign ?: ta->base), READ_ONCE(*page_cnt));
+	if (!units)
+		return NULL;
+	bpf_map_memcg_enter(&r->base.arena->map, &old_memcg, &new_memcg);
+	if (bpf_alloc_pages(node_id, units * typed_unit_pages(r), &pages, false))
+		goto out;
+	start = typed_map_pages(r, (unsigned long)addr__ign, units, &pages);
+	bpf_free_pages(&pages);
+out:
+	bpf_map_memcg_exit(old_memcg, new_memcg);
+	if (start)
+		WRITE_ONCE(*page_cnt, units * typed_unit_pages(r));
+	return (void *)start;
+}
+
+__bpf_kfunc void bpf_typed_arena_free_pages(void *p__map, u64 local_type_id__k, void *ptr__ign,
+					    u32 page_cnt)
+{
+	struct bpf_typed_arena *ta = (struct bpf_typed_arena *)local_type_id__k;
+	struct typed_region *r = container_of(ta, struct typed_region, ta);
+	struct arena_base *base = &r->base;
+	unsigned long flags, units, i, addr = (unsigned long)ptr__ign;
+	unsigned long size = bpf_typed_arena_chunk(ta);
+	union typed_unit *span = NULL;
+
+	if (&base->arena->map != p__map)
+		return;
+	units = typed_units(r, addr, page_cnt);
+	if (!units || raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		return;
+	addr = round_down(addr, size);
+
+	/* Reject an overlap with a previous release before changing any unit. */
+	for (i = 0; i < units; i++)
+		if (!typed_live(r, addr + i * size))
+			goto out;
+
+	for (i = 0; i < units; i++) {
+		struct page *page = typed_head_page(r, addr + i * size);
+		union typed_unit *unit = (void *)page_private(page);
+
+		set_page_private(page, 0);
+		if (!span)
+			span = unit;
+		else
+			kfree_nolock(unit);
+	}
+	typed_queue_free(r, span, addr, units * typed_unit_pages(r));
+out:
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+}
 
 __bpf_kfunc void *bpf_arena_alloc_pages(void *p__map, void *addr__ign, u32 page_cnt,
 					int node_id, u64 flags)
@@ -1904,6 +2170,8 @@ BTF_ID_FLAGS(func, bpf_arena_alloc_pages,
 	     KF_ARENA_RET | KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_arena_free_pages, KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_ID_FLAGS(func, bpf_arena_reserve_pages, KF_ARENA_ARG2 | KF_SPINLOCK_SAFE | KF_PERFMON)
+BTF_ID_FLAGS(func, bpf_typed_arena_alloc_pages, KF_RET_NULL | KF_SPINLOCK_SAFE | KF_PERFMON)
+BTF_ID_FLAGS(func, bpf_typed_arena_free_pages, KF_SPINLOCK_SAFE | KF_PERFMON)
 BTF_KFUNCS_END(arena_kfuncs)
 
 static const struct btf_kfunc_id_set common_kfunc_set = {

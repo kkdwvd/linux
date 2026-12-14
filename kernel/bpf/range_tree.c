@@ -33,14 +33,6 @@
  *   range_tree_set(rt, start, len);
  * to mark as unallocated after use.
  */
-struct range_node {
-	struct rb_node rn_rbnode;
-	struct rb_node rb_range_size;
-	u32 rn_start;
-	u32 rn_last; /* inclusive */
-	u32 __rn_subtree_last;
-};
-
 static struct range_node *rb_to_range_node(struct rb_node *rb)
 {
 	return rb_entry(rb, struct range_node, rb_range_size);
@@ -195,6 +187,54 @@ int is_range_tree_set(struct range_tree *rt, u32 start, u32 len)
 	return -ESRCH;
 }
 
+static void range_tree_merge(struct range_tree *rt, u32 start, u32 last,
+			     struct range_node *left, struct range_node *right,
+			     struct range_node *new_rn)
+{
+	if (left && right) {
+		/* Combine left and right adjacent ranges */
+		range_it_remove(left, rt);
+		range_it_remove(right, rt);
+		left->rn_last = right->rn_last;
+		range_it_insert(left, rt);
+		kfree_nolock(right);
+	} else if (left) {
+		/* Combine with the left range */
+		range_it_remove(left, rt);
+		left->rn_last = last;
+		range_it_insert(left, rt);
+	} else if (right) {
+		/* Combine with the right range */
+		range_it_remove(right, rt);
+		right->rn_start = start;
+		range_it_insert(right, rt);
+	} else {
+		/* No adjacent ranges; use the pre-allocated node */
+		new_rn->rn_start = start;
+		new_rn->rn_last = last;
+		range_it_insert(new_rn, rt);
+	}
+}
+
+/*
+ * Return a range the caller owns in full. It cannot overlap a free
+ * interval, so merging with either neighbor or inserting the supplied
+ * node is enough. Consume the spare in all cases.
+ */
+void range_tree_return(struct range_tree *rt, u32 start, u32 len, struct range_node *spare)
+{
+	u32 last = start + len - 1;
+	struct range_node *left, *right;
+
+	left = range_it_iter_first(rt, start - 1, start - 1);
+	right = range_it_iter_first(rt, last + 1, last + 1);
+	if (left || right) {
+		kfree_nolock(spare);
+		spare = NULL;
+	}
+	range_tree_merge(rt, start, last, left, right, spare);
+}
+
 /* Set the range in this range tree */
 int range_tree_set(struct range_tree *rt, u32 start, u32 len)
 {
@@ -223,29 +263,7 @@ int range_tree_set(struct range_tree *rt, u32 start, u32 len)
 	if (err)
 		goto out_free_new;
 
-	if (left && right) {
-		/* Combine left and right adjacent ranges */
-		range_it_remove(left, rt);
-		range_it_remove(right, rt);
-		left->rn_last = right->rn_last;
-		range_it_insert(left, rt);
-		kfree_nolock(right);
-	} else if (left) {
-		/* Combine with the left range */
-		range_it_remove(left, rt);
-		left->rn_last = last;
-		range_it_insert(left, rt);
-	} else if (right) {
-		/* Combine with the right range */
-		range_it_remove(right, rt);
-		right->rn_start = start;
-		range_it_insert(right, rt);
-	} else {
-		/* No adjacent ranges; use the pre-allocated node */
-		new_rn->rn_start = start;
-		new_rn->rn_last = last;
-		range_it_insert(new_rn, rt);
-	}
+	range_tree_merge(rt, start, last, left, right, new_rn);
 	return 0;
 
 out_free_new:
