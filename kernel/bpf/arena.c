@@ -59,6 +59,17 @@
 #define GUARD_SZ round_up(1ull << sizeof_field(struct bpf_insn, off) * 8, PAGE_SIZE << 1)
 /* 4G + guards, plus the slack to make the band's PMD slots exclusive, see above */
 #define KERN_VM_SZ (SZ_4G + GUARD_SZ + 2 * PMD_SIZE)
+#define RECOVERY_SZ (SZ_4G + GUARD_SZ / 2)
+
+/*
+ * Only the lockless kernel fault handler needs an atomic PMD install.
+ * With ptep_try_set() alone, keep all tables populated at creation.
+ */
+#if defined(pmdp_try_populate_kernel) || !defined(ptep_try_set)
+#define ARENA_LAZY_PT 1
+#else
+#define ARENA_LAZY_PT 0
+#endif
 
 static struct latch_tree_root arena_tree;
 static DEFINE_SPINLOCK(arena_tree_lock);
@@ -78,10 +89,11 @@ struct arena_base {
 	struct page *scratch_page;
 	pte_t *scratch_pt;
 
-	/* Protects the range tree and the population count. */
+	/* Protects the range tree and the population counts. */
 	rqspinlock_t spinlock;
 	struct range_tree rt;
 	u64 nr_pages;
+	u64 nr_pt_pages;	/* private tables only */
 
 	struct irq_work free_irq;
 	struct work_struct free_work;
@@ -104,6 +116,8 @@ struct bpf_arena {
 	u64 zap_gen;
 	struct mutex zap_mutex;
 	struct arena_stacks __percpu *stacks;
+	/* Raw scratch PMDs awaiting a TLB flush. PMD_SIZE can vary at boot. */
+	unsigned long stale_pts[];
 };
 
 /*
@@ -330,6 +344,7 @@ static pte_t *arena_alloc_pt(struct bpf_arena *arena, bool sleepable)
 {
 	struct page *page = bpf_alloc_page(arena->map.numa_node, sleepable);
 	struct ptdesc *ptdesc;
+	pte_t *pt;
 
 	if (!page)
 		return NULL;
@@ -337,7 +352,30 @@ static pte_t *arena_alloc_pt(struct bpf_arena *arena, bool sleepable)
 	/* init_mm tables have no split ptlock, so the constructor cannot fail */
 	pagetable_pte_ctor(&init_mm, ptdesc);
 	ptdesc_set_kernel(ptdesc);
-	return ptdesc_address(ptdesc);
+	pt = ptdesc_address(ptdesc);
+	/*
+	 * A zeroed page is an empty table only where the none encoding is zero.
+	 * On s390 it is _PAGE_INVALID, and a zero entry is a valid translation
+	 * of page frame 0, which is why that architecture's own allocator fills
+	 * a new table. The loop is compiled out everywhere else.
+	 */
+	if (!pte_none(__pte(0))) {
+		unsigned long i;
+
+		for (i = 0; i < PTRS_PER_PTE; i++)
+			pte_clear(&init_mm, 0, &pt[i]);
+	}
+	return pt;
+}
+
+/* Only used for unpublished tables. The caller can hold the arena lock. */
+static void arena_discard_pt(pte_t *pt)
+{
+	struct ptdesc *ptdesc = virt_to_ptdesc(pt);
+
+	pagetable_dtor(ptdesc);
+	ptdesc_clear_kernel(ptdesc);
+	free_pages_nolock(ptdesc_page(ptdesc), 0);
 }
 
 /*
@@ -432,6 +470,7 @@ static struct page *arena_lookup_page(struct arena_base *base, unsigned long add
 struct apply_range_data {
 	struct arena_base *base;
 	struct llist_head *pages;
+	struct llist_head tables;
 	int i;
 	bool can_flush;	/* the caller can flush TLB of all cpus after it drops the lock */
 	bool flush;
@@ -572,29 +611,142 @@ static bool arena_install_scratch(struct arena_base *base, unsigned long addr)
 }
 
 /*
- * The arena owns the PMD slots containing [addr, end). Never let a page
- * table walk allocate a missing table under the arena lock. An install
- * must report the first missing page so the caller can undo its prefix.
+ * Sleepable callers can reclaim before taking the lock. The range may
+ * change before we reserve it, so fall back to a non-blocking allocation
+ * during the walk and free any unused tables afterwards.
+ */
+static void arena_prealloc_pts(struct apply_range_data *data, unsigned long start, unsigned long end)
+{
+	unsigned long addr;
+
+	for (addr = start; addr < end; addr = pmd_addr_end(addr, end)) {
+		pmd_t *pmdp = arena_pmd_offset(addr);
+		pte_t *pt;
+
+		if (!pmdp || arena_private_pt(data->base, pmdp_get(pmdp)))
+			continue;
+		pt = arena_alloc_pt(data->base->arena, true);
+		if (!pt)
+			break;
+		__llist_add(&virt_to_page(pt)->pcp_llist, &data->tables);
+	}
+}
+
+static void arena_free_pts(struct apply_range_data *data)
+{
+	struct page *page, *tmp;
+
+	llist_for_each_entry_safe(page, tmp, data->tables.first, pcp_llist)
+		arena_discard_pt(page_address(page));
+}
+
+static unsigned long arena_slot_index(struct bpf_arena *arena, unsigned long addr)
+{
+	return (addr - arena->raw.start) >> PMD_SHIFT;
+}
+
+/*
+ * On x86 a PMD replacement needs an IPI, which must wait until after
+ * unlocking. A second mapper of a different page in that slot can get
+ * here first. Either can flush the entire slot and clear the bit because
+ * a real table stays installed for the rest of the map's lifetime.
+ */
+static void arena_flush_stale_pts(struct bpf_arena *arena, unsigned long start, unsigned long end)
+{
+	unsigned long addr;
+
+	for (addr = start & PMD_MASK; addr < end; addr += PMD_SIZE) {
+		unsigned long i = arena_slot_index(arena, addr);
+
+		if (test_bit(i, arena->stale_pts)) {
+			flush_tlb_kernel_pgtable_range(addr, addr + PMD_SIZE);
+			clear_bit_unlock(i, arena->stale_pts);
+		}
+	}
+}
+
+/*
+ * Only the allocator installs private tables, under base->spinlock.
+ * A fault can install scratch in a none entry even between the clear
+ * and the new install. Retry the swap if it wins that race.
+ */
+static pte_t *arena_create_pt(struct apply_range_data *data, pmd_t *pmdp, pmd_t pmd,
+			      unsigned long addr)
+{
+	struct arena_base *base = data->base;
+	struct bpf_arena *arena = base->arena;
+	unsigned long slot = addr & PMD_MASK;
+	bool replaced = false;
+	struct llist_node *node;
+	pte_t *pt;
+
+	/* Typed regions already have a private table in every PMD. */
+	if (WARN_ON_ONCE(arena_typed(base)))
+		return ERR_PTR(-EINVAL);
+	node = llist_del_first(&data->tables);
+	if (node) {
+		pt = page_address(llist_entry(node, struct page, pcp_llist));
+	} else {
+		pt = arena_alloc_pt(arena, false);
+		if (!pt)
+			return ERR_PTR(-ENOMEM);
+	}
+
+	for (;;) {
+		if (pmd_none(pmd)) {
+			if (pmdp_try_populate_kernel(&init_mm, pmdp, pt))
+				break;
+		} else if (WARN_ON_ONCE(arena_private_pt(base, pmd))) {
+			arena_discard_pt(pt);
+			return ERR_PTR(-EINVAL);
+		} else if (pmdp_try_clear(pmdp, pmd)) {
+			flush_tlb_before_set_range(slot, slot + PMD_SIZE);
+#ifndef flush_tlb_before_set_range
+			replaced = true;
+#endif
+		}
+		pmd = pmdp_get(pmdp);
+	}
+	if (replaced)
+		set_bit(arena_slot_index(arena, addr), arena->stale_pts);
+	WRITE_ONCE(base->nr_pt_pages, base->nr_pt_pages + 1);
+	return pt;
+}
+
+/*
+ * Visit only private PTE tables of [addr, end). Install one on demand
+ * when mapping pages. Never clear entries shared by other scratch PMDs.
  */
 static int arena_walk_ptes(struct apply_range_data *data, unsigned long addr, unsigned long end,
 			   bool install)
 {
+	struct arena_base *base = data->base;
+	struct bpf_arena *arena = base->arena;
 	unsigned long next;
 	int err;
 
 	for (; addr < end; addr = next) {
 		pmd_t *pmdp = arena_pmd_offset(addr);
+		pmd_t pmd;
 		pte_t *pte;
 
 		next = pmd_addr_end(addr, end);
 		if (WARN_ON_ONCE(!pmdp))
 			return -EINVAL;
-		/* Never clear entries shared by other scratch PMDs. */
-		pte = arena_private_pt(data->base, pmdp_get(pmdp));
+		pmd = pmdp_get(pmdp);
+		pte = arena_private_pt(base, pmd);
 		if (!pte) {
-			if (install)
-				return -ENOMEM;
-			continue;
+			if (!install)
+				continue;
+			pte = arena_create_pt(data, pmdp, pmd, addr);
+			if (IS_ERR(pte))
+				return PTR_ERR(pte);
+		}
+		if (install && !arena_typed(base) &&
+		    test_bit_acquire(arena_slot_index(arena, addr), arena->stale_pts)) {
+			if (!data->can_flush)
+				return -EBUSY;
+			data->flush = true;
 		}
 
 		pte += pte_index(addr);
@@ -628,15 +780,12 @@ static void arena_remove_pages(struct arena_base *base, unsigned long addr, u32 
 	arena_walk_ptes(&data, addr, addr + ((unsigned long)nr << PAGE_SHIFT), false);
 }
 
-static int populate_pgtable_except_pte(struct arena_base *base)
-{
-	return apply_to_page_range(&init_mm, base->start, base->end - base->start, NULL, NULL);
-}
-
+static int arena_populate_pgtables(struct arena_base *base);
 static void arena_cancel_work(struct work_struct *work);
 
 static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 {
+	unsigned long slots = DIV_ROUND_UP(RECOVERY_SZ, PMD_SIZE);
 	struct vm_struct *kern_vm;
 	int numa_node = bpf_map_attr_numa_node(attr);
 	struct bpf_arena *arena;
@@ -671,14 +820,14 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	if (!kern_vm)
 		return ERR_PTR(-ENOMEM);
 
-	arena = bpf_map_area_alloc(sizeof(*arena), numa_node);
+	arena = bpf_map_area_alloc(struct_size(arena, stale_pts, BITS_TO_LONGS(slots)), numa_node);
 	if (!arena)
 		goto err;
 
 	arena->raw.arena = arena;
 	arena->raw.vm = kern_vm;
 	arena->raw.start = ALIGN((unsigned long)kern_vm->addr + GUARD_SZ / 2, PMD_SIZE);
-	arena->raw.end = arena->raw.start + SZ_4G + GUARD_SZ / 2;
+	arena->raw.end = arena->raw.start + RECOVERY_SZ;
 	arena->user_vm_start = attr->map_extra;
 	if (arena->user_vm_start)
 		arena->user_vm_end = arena->user_vm_start + vm_range;
@@ -700,7 +849,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	err = arena_alloc_scratch_pt(&arena->raw);
 	if (err)
 		goto err_destroy_rt;
-	err = populate_pgtable_except_pte(&arena->raw);
+	err = arena_populate_pgtables(&arena->raw);
 	if (err)
 		goto err_destroy_rt;
 
@@ -881,10 +1030,7 @@ static void arena_free_pt(struct arena_base *base, pte_t *table)
 
 	for (i = 0; i < PTRS_PER_PTE; i++)
 		arena_free_pte_page(base, ptep_get(&table[i]), i);
-	if (arena_typed(base))
-		pagetable_dtor_free(virt_to_ptdesc(table));
-	else
-		pte_free_kernel(&init_mm, table);
+	pagetable_dtor_free(virt_to_ptdesc(table));
 }
 
 /*
@@ -896,11 +1042,8 @@ static void arena_free_pt(struct arena_base *base, pte_t *table)
  * walk-cache entry can reach a freed data page or a freed table. The flush
  * must cover the walk-cache entries that name the detached tables, which a
  * plain range flush does not on arm64 (a last-level invalidation), hence
- * flush_tlb_kernel_pgtable_range(). The tables are remembered in an array
- * rather than through their struct pages, whose list fields belong to the
- * architecture's table allocator where tables are fragments of a page (s390).
- * Without the array each table is flushed and freed on its own, slower but
- * correct.
+ * flush_tlb_kernel_pgtable_range(). Each private table now has its own
+ * page descriptor, so we can link them directly while waiting for the flush.
  */
 static void arena_free_pgtables(struct arena_base *base)
 {
@@ -908,11 +1051,9 @@ static void arena_free_pgtables(struct arena_base *base)
 	unsigned long end = base->end;
 	unsigned long area_start = (unsigned long)base->vm->addr;
 	unsigned long area_end = area_start + get_vm_area_size(base->vm);
-	unsigned long addr, i, nr = 0;
-	pte_t **tables;
-
-	tables = kvmalloc_array(DIV_ROUND_UP(end - start, PMD_SIZE) + 1, sizeof(*tables),
-				GFP_KERNEL);
+	struct ptdesc *pt, *tmp;
+	unsigned long addr;
+	LIST_HEAD(tables);
 
 	for (addr = start; addr != end; addr = pmd_addr_end(addr, end)) {
 		unsigned long slot = addr & PMD_MASK;
@@ -948,20 +1089,38 @@ static void arena_free_pgtables(struct arena_base *base)
 		/* A shared table is detached here and freed once after the flush. */
 		if (table == base->scratch_pt)
 			continue;
-		if (tables) {
-			tables[nr++] = table;
-			continue;
-		}
-		/* no array: flush and free one table at a time */
-		flush_tlb_kernel_pgtable_range(slot, slot + PMD_SIZE);
-		arena_free_pt(base, table);
+		list_add(&virt_to_ptdesc(table)->pt_list, &tables);
 	}
 
-	/* every slot is detached; now nothing can reach the tables */
 	flush_tlb_kernel_pgtable_range(start, ALIGN(end, PMD_SIZE));
-	for (i = 0; i < nr; i++)
-		arena_free_pt(base, tables[i]);
-	kvfree(tables);
+	list_for_each_entry_safe(pt, tmp, &tables, pt_list) {
+		list_del_init(&pt->pt_list);
+		arena_free_pt(base, ptdesc_address(pt));
+	}
+}
+
+/* The upper levels are always present, even when no page has been mapped. */
+static int arena_populate_pgtables(struct arena_base *base)
+{
+	unsigned long addr;
+	int err;
+
+	err = arena_populate_upper_levels(base->start, base->end);
+	if (err || (ARENA_LAZY_PT && !arena_typed(base)))
+		return err;
+
+	for (addr = base->start; addr < base->end; addr += PMD_SIZE) {
+		pte_t *pt = arena_alloc_pt(base->arena, true);
+
+		if (!pt) {
+			arena_free_pgtables(base);
+			return -ENOMEM;
+		}
+		smp_wmb();
+		pmd_populate_kernel(&init_mm, arena_pmd_offset(addr), pt);
+		base->nr_pt_pages++;
+	}
+	return 0;
 }
 
 static void typed_destroy(struct typed_region *r)
@@ -999,7 +1158,6 @@ static void typed_destroy(struct typed_region *r)
 static int typed_init(struct typed_region *r, u32 size)
 {
 	struct arena_base *base = &r->base;
-	unsigned long addr;
 	int err;
 
 	r->ta.slot_shift = order_base_2(size);
@@ -1021,27 +1179,13 @@ static int typed_init(struct typed_region *r, u32 size)
 		return -ENOMEM;
 	base->start = (unsigned long)base->vm->addr;
 	base->end = base->start + SZ_4G;
-	err = arena_populate_upper_levels(base->start, base->end);
+	err = arena_populate_pgtables(base);
 	if (err)
 		return err;
 
-	/*
-	 * A fault can occur in NMI or with the arena lock held. Prepare
-	 * every table before publication so the handler only sets a PTE.
-	 * From here on the common teardown can detach all private tables.
-	 */
 	r->ta.base = base->vm->addr;
+	r->fixed_mem += base->nr_pt_pages << PAGE_SHIFT;
 	atomic64_add(r->fixed_mem, &base->arena->typed_arena_mem);
-	for (addr = base->start; addr < base->end; addr += PMD_SIZE) {
-		pte_t *pt = arena_alloc_pt(base->arena, true);
-
-		if (!pt)
-			return -ENOMEM;
-		smp_wmb();
-		pmd_populate_kernel(&init_mm, arena_pmd_offset(addr), pt);
-		r->fixed_mem += PAGE_SIZE;
-		atomic64_add(PAGE_SIZE, &base->arena->typed_arena_mem);
-	}
 	arena_publish(base);
 	return 0;
 }
@@ -1185,9 +1329,9 @@ static int arena_map_check_btf(struct bpf_map *map, const struct btf *btf,
 static u64 arena_map_mem_usage(const struct bpf_map *map)
 {
 	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+	u64 nr = READ_ONCE(arena->raw.nr_pages) + READ_ONCE(arena->raw.nr_pt_pages);
 
-	return (READ_ONCE(arena->raw.nr_pages) << PAGE_SHIFT) +
-	       atomic64_read(&arena->typed_arena_mem);
+	return (nr << PAGE_SHIFT) + atomic64_read(&arena->typed_arena_mem);
 }
 
 struct vma_list {
@@ -1251,7 +1395,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 	struct mem_cgroup *new_memcg, *old_memcg;
 	LLIST_HEAD(pages);
 	struct page *page, *new_page = NULL;
-	struct apply_range_data data;
+	struct apply_range_data data = { .base = &arena->raw };
 	vm_fault_t fault_ret;
 	long kbase, kaddr;
 	unsigned long flags;
@@ -1271,6 +1415,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 					    GFP_KERNEL | __GFP_ZERO |
 					    __GFP_ACCOUNT | __GFP_NOWARN |
 					    __GFP_RETRY_MAYFAIL, 0);
+		arena_prealloc_pts(&data, kaddr, kaddr + PAGE_SIZE);
 		bpf_map_memcg_exit(old_memcg, new_memcg);
 	}
 
@@ -1282,6 +1427,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		 */
 		if (new_page)
 			free_pages_nolock(new_page, 0);
+		arena_free_pts(&data);
 		return VM_FAULT_SIGBUS;
 	}
 
@@ -1332,10 +1478,8 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		goto out_err_locked_memcg;
 	}
 	llist_add(&new_page->pcp_llist, &pages);
-	data.base = &arena->raw;
-	data.can_flush = false;
+	data.can_flush = true;
 	data.pages = &pages;
-	data.i = 0;
 
 	ret = arena_install_pages(&data, kaddr, 1);
 	if (ret) {
@@ -1351,6 +1495,10 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 out:
 	page_ref_add(page, 1);
 	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
+	arena_flush_stale_pts(arena, kaddr, kaddr + PAGE_SIZE);
+	if (data.flush)
+		flush_tlb_kernel_range(kaddr, kaddr + PAGE_SIZE);
+	arena_free_pts(&data);
 	if (new_page)
 		free_pages_nolock(new_page, 0);
 
@@ -1376,6 +1524,7 @@ out_err_locked:
 	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	if (new_page)
 		free_pages_nolock(new_page, 0);
+	arena_free_pts(&data);
 	return fault_ret;
 }
 
@@ -1557,7 +1706,7 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	long page_cnt_max = (arena->user_vm_end - arena->user_vm_start) >> PAGE_SHIFT;
 	u64 kern_vm_start = bpf_arena_get_kern_vm_start(arena);
 	struct mem_cgroup *new_memcg, *old_memcg;
-	struct apply_range_data data;
+	struct apply_range_data data = { .base = &arena->raw };
 	LLIST_HEAD(pages);
 	long mapped = 0;
 	unsigned long flags;
@@ -1587,11 +1736,34 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	if (ret)
 		goto out_memcg;
 
-	data.base = &arena->raw;
+	if (sleepable) {
+		/*
+		 * Preallocate the PTE tables the range may need, like the pages.
+		 * The address-less variant learns its range only under the lock:
+		 * ask the range tree where the pages would land now. The answer
+		 * can change before the walk runs, so the count is a hint; the
+		 * walk falls back to the non-blocking allocator if it runs dry.
+		 * A lock that cannot be taken for the peek is no hint either.
+		 */
+		long peek = pgoff;
+
+		if (!uaddr) {
+			if (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags)) {
+				peek = -1;
+			} else {
+				peek = range_tree_find(&arena->raw.rt, page_cnt);
+				raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
+			}
+		}
+		if (peek >= 0) {
+			u64 start = kern_vm_start + (u32)(arena->user_vm_start + peek * PAGE_SIZE);
+
+			arena_prealloc_pts(&data, start, start + (page_cnt << PAGE_SHIFT));
+		}
+	}
+
 	data.can_flush = sleepable;
-	data.flush = false;
 	data.pages = &pages;
-	data.i = 0;
 
 	if (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags))
 		goto out_free_pages;
@@ -1618,9 +1790,12 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 		goto out_unmap;
 
 	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
-	if (data.flush)
-		flush_tlb_kernel_range(kern_vm_start + uaddr32,
-				       kern_vm_start + uaddr32 + (mapped << PAGE_SHIFT));
+	if (data.flush) {
+		unsigned long start = kern_vm_start + uaddr32;
+
+		arena_flush_stale_pts(arena, start, start + (mapped << PAGE_SHIFT));
+		flush_tlb_kernel_range(start, start + (mapped << PAGE_SHIFT));
+	}
 
 	addr = clear_lo32(arena->user_vm_start) + uaddr32;
 	goto out_memcg;
@@ -1635,6 +1810,7 @@ out_free_pages:
 	bpf_free_pages(&pages);
 
 out_memcg:
+	arena_free_pts(&data);
 	bpf_map_memcg_exit(old_memcg, new_memcg);
 
 	return addr;
@@ -1745,7 +1921,8 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 		unlock_page(page);
 	}
 
-	/* ensure no stale TLB entries */
+	/* Also finish a PMD replacement a non-sleepable mapper could not flush. */
+	arena_flush_stale_pts(arena, kaddr, kaddr + (page_cnt * PAGE_SIZE));
 	flush_tlb_kernel_range(kaddr, kaddr + (page_cnt * PAGE_SIZE));
 
 	if (page_cnt > 1)
