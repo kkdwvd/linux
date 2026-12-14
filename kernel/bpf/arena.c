@@ -55,27 +55,39 @@ static DEFINE_SPINLOCK(arena_tree_lock);
 
 static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt, bool sleepable);
 
+/*
+ * The kernel mapping, its free ranges and its deferred releases belong
+ * together. User mappings, VMAs and stacks belong to the map.
+ */
+struct arena_base {
+	struct bpf_arena *arena;
+	struct latch_tree_node tnode;
+	struct vm_struct *vm;
+	unsigned long start;
+	unsigned long end;
+	struct page *scratch_page;
+
+	/* Protects the range tree and the population count. */
+	rqspinlock_t spinlock;
+	struct range_tree rt;
+	u64 nr_pages;
+
+	struct irq_work free_irq;
+	struct work_struct free_work;
+	struct llist_head free_spans;
+};
+
 struct bpf_arena {
 	struct bpf_map map;
-	struct latch_tree_node tnode;
+	struct arena_base raw;
 	struct rcu_work destroy_work;
 	u64 user_vm_start;
 	u64 user_vm_end;
-	struct vm_struct *kern_vm;
-	struct page *scratch_page;
-	struct range_tree rt;
-	/* protects rt and nr_pages */
-	rqspinlock_t spinlock;
-	/* number of pages currently populated in the arena */
-	u64 nr_pages;
 	struct list_head vma_list;
 	/* protects vma_list */
 	struct mutex lock;
 	u64 zap_gen;
 	struct mutex zap_mutex;
-	struct irq_work     free_irq;
-	struct work_struct  free_work;
-	struct llist_head   free_spans;
 	struct arena_stacks __percpu *stacks;
 };
 
@@ -116,7 +128,7 @@ struct arena_free_span {
 
 u64 bpf_arena_get_kern_vm_start(struct bpf_arena *arena)
 {
-	return arena ? (u64) (long) arena->kern_vm->addr + GUARD_SZ / 2 : 0;
+	return arena ? arena->raw.start : 0;
 }
 
 u64 bpf_arena_get_user_vm_start(struct bpf_arena *arena)
@@ -153,21 +165,20 @@ struct bpf_map *bpf_prog_arena(struct bpf_prog *prog)
 static __always_inline bool arena_tree_less(struct latch_tree_node *a,
 					   struct latch_tree_node *b)
 {
-	struct bpf_arena *arena_a = container_of(a, struct bpf_arena, tnode);
-	struct bpf_arena *arena_b = container_of(b, struct bpf_arena, tnode);
+	struct arena_base *left = container_of(a, struct arena_base, tnode);
+	struct arena_base *right = container_of(b, struct arena_base, tnode);
 
-	return bpf_arena_get_kern_vm_start(arena_a) < bpf_arena_get_kern_vm_start(arena_b);
+	return left->start < right->start;
 }
 
 static __always_inline int arena_tree_comp(void *key, struct latch_tree_node *node)
 {
-	struct bpf_arena *arena = container_of(node, struct bpf_arena, tnode);
-	unsigned long kbase = bpf_arena_get_kern_vm_start(arena);
+	struct arena_base *base = container_of(node, struct arena_base, tnode);
 	unsigned long addr = (unsigned long)key;
 
-	if (addr < kbase)
+	if (addr < base->start)
 		return -1;
-	if (addr >= kbase + SZ_4G + GUARD_SZ / 2)
+	if (addr >= base->end)
 		return 1;
 	return 0;
 }
@@ -176,6 +187,42 @@ static const struct latch_tree_ops arena_tree_ops = {
 	.less = arena_tree_less,
 	.comp = arena_tree_comp,
 };
+
+static int arena_base_init(struct arena_base *base, u32 count)
+{
+	init_llist_head(&base->free_spans);
+	init_irq_work(&base->free_irq, arena_free_irq);
+	INIT_WORK(&base->free_work, arena_free_worker);
+	raw_res_spin_lock_init(&base->spinlock);
+	range_tree_init(&base->rt);
+	return range_tree_set(&base->rt, 0, count);
+}
+
+static void arena_publish(struct arena_base *base)
+{
+	guard(spinlock)(&arena_tree_lock);
+	latch_tree_insert(&base->tnode, &arena_tree, &arena_tree_ops);
+}
+
+/* The caller waits for readers before tearing down the mapping. */
+static void arena_unpublish(struct arena_base *base)
+{
+	spin_lock(&arena_tree_lock);
+	latch_tree_erase(&base->tnode, &arena_tree, &arena_tree_ops);
+	spin_unlock(&arena_tree_lock);
+
+	irq_work_sync(&base->free_irq);
+	flush_work(&base->free_work);
+}
+
+/* Called under RCU, including from the kernel fault handler. */
+static struct arena_base *arena_find(unsigned long addr)
+{
+	struct latch_tree_node *node;
+
+	node = latch_tree_find((void *)addr, &arena_tree, &arena_tree_ops);
+	return node ? container_of(node, struct arena_base, tnode) : NULL;
+}
 
 static long arena_map_peek_elem(struct bpf_map *map, void *value)
 {
@@ -208,7 +255,7 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
 }
 
 struct apply_range_data {
-	struct bpf_arena *arena;
+	struct arena_base *base;
 	struct llist_head *pages;
 	int i;
 	bool can_flush;	/* the caller can flush TLB of all cpus after it drops the lock */
@@ -216,7 +263,7 @@ struct apply_range_data {
 };
 
 struct clear_range_data {
-	struct bpf_arena *arena;
+	struct arena_base *base;
 	struct llist_head *free_pages;
 };
 
@@ -251,7 +298,7 @@ static int apply_range_set_cb(pte_t *pte, unsigned long addr, void *data)
 
 		if (pte_none(old))
 			continue;
-		if (WARN_ON_ONCE(pte_page(old) != d->arena->scratch_page))
+		if (WARN_ON_ONCE(pte_page(old) != d->base->scratch_page))
 			return -EBUSY;
 #ifndef flush_tlb_before_set
 		/* The scratch page is in TLB, and it takes an IPI to flush it */
@@ -274,7 +321,7 @@ static int apply_range_set_cb(pte_t *pte, unsigned long addr, void *data)
 #endif
 	WARN_ON_ONCE(llist_del_first(d->pages) != node);
 	d->i++;
-	WRITE_ONCE(d->arena->nr_pages, d->arena->nr_pages + 1);
+	WRITE_ONCE(d->base->nr_pages, d->base->nr_pages + 1);
 	return 0;
 }
 
@@ -306,17 +353,17 @@ static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
 	 * scratches its PTE. A later bpf_arena_free_pages() over that range walks
 	 * here. Without the skip, scratch_page would be freed.
 	 */
-	if (page == d->arena->scratch_page)
+	if (page == d->base->scratch_page)
 		return 0;
 
 	__llist_add(&page->pcp_llist, d->free_pages);
-	WRITE_ONCE(d->arena->nr_pages, d->arena->nr_pages - 1);
+	WRITE_ONCE(d->base->nr_pages, d->base->nr_pages - 1);
 	return 0;
 }
 
 static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data)
 {
-	struct page *scratch_page = data;
+	struct arena_base *base = data;
 
 	if (!pte_none(ptep_get(pte)))
 		return 0;
@@ -328,15 +375,34 @@ static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data
 	 * No flush_tlb_kernel_range() needed. Stale "not mapped" entries just
 	 * cause one extra re-fault through this same path.
 	 */
-	ptep_try_set(pte, mk_pte(scratch_page, PAGE_KERNEL));
+	ptep_try_set(pte, mk_pte(base->scratch_page, PAGE_KERNEL));
 	return 0;
 }
 
-static int populate_pgtable_except_pte(struct bpf_arena *arena)
+static int arena_install_pages(struct apply_range_data *data, unsigned long start, u32 nr)
 {
-	/* Populate intermediates for the recovery range (4 GiB + upper half-guard). */
-	return apply_to_page_range(&init_mm, bpf_arena_get_kern_vm_start(arena),
-				   SZ_4G + GUARD_SZ / 2, apply_range_set_cb, NULL);
+	int err;
+
+	err = apply_to_page_range(&init_mm, start, (unsigned long)nr << PAGE_SHIFT,
+				  apply_range_set_cb, data);
+	if (data->i)
+		flush_vmap_cache(start, (unsigned long)data->i << PAGE_SHIFT);
+	return err;
+}
+
+static void arena_remove_pages(struct arena_base *base, unsigned long addr, u32 nr,
+			       struct llist_head *pages)
+{
+	struct clear_range_data data = { .base = base, .free_pages = pages };
+
+	apply_to_page_range(&init_mm, addr, (unsigned long)nr << PAGE_SHIFT,
+			    apply_range_clear_cb, &data);
+}
+
+static int populate_pgtable_except_pte(struct arena_base *base)
+{
+	return apply_to_page_range(&init_mm, base->start, base->end - base->start,
+				   apply_range_set_cb, NULL);
 }
 
 static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
@@ -377,42 +443,38 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 	if (!arena)
 		goto err;
 
-	arena->kern_vm = kern_vm;
+	arena->raw.arena = arena;
+	arena->raw.vm = kern_vm;
+	arena->raw.start = (unsigned long)kern_vm->addr + GUARD_SZ / 2;
+	arena->raw.end = arena->raw.start + SZ_4G + GUARD_SZ / 2;
 	arena->user_vm_start = attr->map_extra;
 	if (arena->user_vm_start)
 		arena->user_vm_end = arena->user_vm_start + vm_range;
 
 	INIT_LIST_HEAD(&arena->vma_list);
-	init_llist_head(&arena->free_spans);
-	init_irq_work(&arena->free_irq, arena_free_irq);
-	INIT_WORK(&arena->free_work, arena_free_worker);
 	bpf_map_init_from_attr(&arena->map, attr);
 
-	arena->scratch_page = bpf_alloc_page(NUMA_NO_NODE, true);
-	if (!arena->scratch_page)
+	arena->raw.scratch_page = bpf_alloc_page(NUMA_NO_NODE, true);
+	if (!arena->raw.scratch_page)
 		goto err_free_arena;
 
-	range_tree_init(&arena->rt);
-	err = range_tree_set(&arena->rt, 0, attr->max_entries);
+	err = arena_base_init(&arena->raw, attr->max_entries);
 	if (err)
 		goto err_free_scratch;
 	mutex_init(&arena->lock);
 	mutex_init(&arena->zap_mutex);
-	raw_res_spin_lock_init(&arena->spinlock);
-	err = populate_pgtable_except_pte(arena);
+	err = populate_pgtable_except_pte(&arena->raw);
 	if (err)
 		goto err_destroy_rt;
 
-	spin_lock(&arena_tree_lock);
-	latch_tree_insert(&arena->tnode, &arena_tree, &arena_tree_ops);
-	spin_unlock(&arena_tree_lock);
+	arena_publish(&arena->raw);
 
 	return &arena->map;
 
 err_destroy_rt:
-	range_tree_destroy(&arena->rt);
+	range_tree_destroy(&arena->raw.rt);
 err_free_scratch:
-	__free_page(arena->scratch_page);
+	__free_page(arena->raw.scratch_page);
 err_free_arena:
 	bpf_map_area_free(arena);
 err:
@@ -422,28 +484,11 @@ err:
 
 static int existing_page_cb(pte_t *ptep, unsigned long addr, void *data)
 {
-	struct bpf_arena *arena = data;
-	struct page *page;
-	pte_t pte;
+	struct arena_base *base = data;
+	pte_t pte = ptep_get(ptep);
 
-	pte = ptep_get(ptep);
-	if (!pte_present(pte)) /* sanity check */
-		return 0;
-	page = pte_page(pte);
-	/*
-	 * Skip the scratch page. The walk is page-table-driven, not range-tree-driven,
-	 * so it can visit scratch PTEs at uaddrs the BPF program never allocated.
-	 */
-	if (page == arena->scratch_page)
-		return 0;
-	/*
-	 * We do not update pte here:
-	 * 1. Nobody should be accessing bpf_arena's range outside of a kernel bug
-	 * 2. TLB flushing is batched or deferred. Even if we clear pte,
-	 * the TLB entries can stick around and continue to permit access to
-	 * the freed page. So it all relies on 1.
-	 */
-	__free_page(page);
+	if (pte_present(pte) && pte_page(pte) != base->scratch_page)
+		__free_page(pte_page(pte));
 	return 0;
 }
 
@@ -452,17 +497,13 @@ static void arena_map_destroy(struct work_struct *work)
 	struct bpf_arena *arena = container_of(to_rcu_work(work), struct bpf_arena,
 					     destroy_work);
 
-	/*
-	 * free_vm_area() calls remove_vm_area() that calls free_unmap_vmap_area().
-	 * It unmaps everything from vmalloc area and clears pgtables.
-	 * Call apply_to_existing_page_range() first to find populated ptes and
-	 * free those pages.
-	 */
-	apply_to_existing_page_range(&init_mm, bpf_arena_get_kern_vm_start(arena),
-				     SZ_4G + GUARD_SZ / 2, existing_page_cb, arena);
-	free_vm_area(arena->kern_vm);
-	range_tree_destroy(&arena->rt);
-	__free_page(arena->scratch_page);
+	/* Fault handlers that found the arena before its removal have finished. */
+	/* Free the raw data pages before free_vm_area() clears their PTEs. */
+	apply_to_existing_page_range(&init_mm, arena->raw.start, arena->raw.end - arena->raw.start,
+				     existing_page_cb, &arena->raw);
+	free_vm_area(arena->raw.vm);
+	range_tree_destroy(&arena->raw.rt);
+	__free_page(arena->raw.scratch_page);
 	free_percpu(arena->stacks);
 	bpf_map_area_free(arena);
 }
@@ -480,13 +521,7 @@ static void arena_map_free(struct bpf_map *map)
 	if (WARN_ON_ONCE(!list_empty(&arena->vma_list)))
 		return;
 
-	spin_lock(&arena_tree_lock);
-	latch_tree_erase(&arena->tnode, &arena_tree, &arena_tree_ops);
-	spin_unlock(&arena_tree_lock);
-
-	/* Ensure no pending deferred frees */
-	irq_work_sync(&arena->free_irq);
-	flush_work(&arena->free_work);
+	arena_unpublish(&arena->raw);
 
 	INIT_RCU_WORK(&arena->destroy_work, arena_map_destroy);
 	queue_rcu_work(system_dfl_wq, &arena->destroy_work);
@@ -513,7 +548,7 @@ static u64 arena_map_mem_usage(const struct bpf_map *map)
 {
 	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
 
-	return (u64)READ_ONCE(arena->nr_pages) << PAGE_SHIFT;
+	return (u64)READ_ONCE(arena->raw.nr_pages) << PAGE_SHIFT;
 }
 
 struct vma_list {
@@ -600,7 +635,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		bpf_map_memcg_exit(old_memcg, new_memcg);
 	}
 
-	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags)) {
+	if (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags)) {
 		/*
 		 * A failed lock means a possible deadlock was detected. Don't
 		 * return VM_FAULT_RETRY: this handler never took mmap_lock, but
@@ -613,7 +648,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 
 	page = vmalloc_to_page((void *)kaddr);
 	if (page) {
-		if (page == arena->scratch_page) {
+		if (page == arena->raw.scratch_page) {
 			/* BPF triggered scratch here; don't lazy-alloc over it */
 			fault_ret = (arena->map.map_flags & BPF_F_SEGV_ON_FAULT)
 				    ? VM_FAULT_SIGSEGV : VM_FAULT_SIGBUS;
@@ -632,7 +667,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		goto out_err_locked;
 	}
 
-	if (is_range_tree_set(&arena->rt, vmf->pgoff, 1)) {
+	if (is_range_tree_set(&arena->raw.rt, vmf->pgoff, 1)) {
 		/* Allocated without a page: reserved or being freed */
 		fault_ret = VM_FAULT_SIGBUS;
 		goto out_err_locked;
@@ -652,32 +687,31 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		}
 	}
 
-	ret = range_tree_clear(&arena->rt, vmf->pgoff, 1);
+	ret = range_tree_clear(&arena->raw.rt, vmf->pgoff, 1);
 	if (ret) {
 		fault_ret = VM_FAULT_SIGBUS;
 		goto out_err_locked_memcg;
 	}
 	llist_add(&new_page->pcp_llist, &pages);
-	data.arena = arena;
+	data.base = &arena->raw;
 	data.can_flush = false;
 	data.pages = &pages;
 	data.i = 0;
 
-	ret = apply_to_page_range(&init_mm, kaddr, PAGE_SIZE, apply_range_set_cb, &data);
+	ret = arena_install_pages(&data, kaddr, 1);
 	if (ret) {
 		llist_del_first(&pages);
-		range_tree_set(&arena->rt, vmf->pgoff, 1);
+		range_tree_set(&arena->raw.rt, vmf->pgoff, 1);
 		fault_ret = VM_FAULT_SIGBUS;
 		goto out_err_locked_memcg;
 	}
-	flush_vmap_cache(kaddr, PAGE_SIZE);
 	bpf_map_memcg_exit(old_memcg, new_memcg);
 	/* new_page was consumed */
 	page = new_page;
 	new_page = NULL;
 out:
 	page_ref_add(page, 1);
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	if (new_page)
 		free_pages_nolock(new_page, 0);
 
@@ -700,7 +734,7 @@ out:
 out_err_locked_memcg:
 	bpf_map_memcg_exit(old_memcg, new_memcg);
 out_err_locked:
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	if (new_page)
 		free_pages_nolock(new_page, 0);
 	return fault_ret;
@@ -829,25 +863,25 @@ static u64 clear_lo32(u64 val)
 	return val & ~(u64)~0U;
 }
 
-static int arena_adjust_tree(struct bpf_arena *arena, long uaddr, long page_cnt, long *pgoff)
+static int arena_adjust_tree(struct arena_base *base, bool fixed, long count, long *first)
 {
 	int ret;
 
 	/* Special case where user is requesting specific range. */
-	if (uaddr) {
-		ret = is_range_tree_set(&arena->rt, *pgoff, page_cnt);
+	if (fixed) {
+		ret = is_range_tree_set(&base->rt, *first, count);
 		if (ret)
 			return ret;
-		return range_tree_clear(&arena->rt, *pgoff, page_cnt);
+		return range_tree_clear(&base->rt, *first, count);
 	}
 
-	ret = range_tree_find(&arena->rt, page_cnt);
+	ret = range_tree_find(&base->rt, count);
 	if (ret < 0)
 		return ret;
 
-	*pgoff = ret;
+	*first = ret;
 
-	return range_tree_clear(&arena->rt, *pgoff, page_cnt);
+	return range_tree_clear(&base->rt, *first, count);
 }
 
 /*
@@ -891,18 +925,18 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	if (ret)
 		goto out_memcg;
 
-	data.arena = arena;
+	data.base = &arena->raw;
 	data.can_flush = sleepable;
 	data.flush = false;
 	data.pages = &pages;
 	data.i = 0;
 
-	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags))
+	if (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags))
 		goto out_free_pages;
 
-	ret = arena_adjust_tree(arena, uaddr, page_cnt, &pgoff);
+	ret = arena_adjust_tree(&arena->raw, uaddr != 0, page_cnt, &pgoff);
 	if (ret) {
-		raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+		raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 		goto out_free_pages;
 	}
 
@@ -916,14 +950,12 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 	 * kern_vm_start + uaddr32 + page_cnt * PAGE_SIZE - 1 can overflow
 	 * lower 32-bit and it's ok.
 	 */
-	ret = apply_to_page_range(&init_mm, kern_vm_start + uaddr32,
-				  page_cnt << PAGE_SHIFT, apply_range_set_cb, &data);
+	ret = arena_install_pages(&data, kern_vm_start + uaddr32, page_cnt);
 	mapped = data.i;
 	if (ret)
 		goto out_unmap;
 
-	flush_vmap_cache(kern_vm_start + uaddr32, mapped << PAGE_SHIFT);
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	if (data.flush)
 		flush_tlb_kernel_range(kern_vm_start + uaddr32,
 				       kern_vm_start + uaddr32 + (mapped << PAGE_SHIFT));
@@ -933,8 +965,7 @@ static long arena_alloc_pages(struct bpf_arena *arena, long uaddr, long page_cnt
 
 out_unmap:
 	/* Error handling: Undo partial mappings, unmap the scratch page. */
-	flush_vmap_cache(kern_vm_start + uaddr32, mapped << PAGE_SHIFT);
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	arena_free_pages(arena, uaddr32, page_cnt, sleepable);
 
 out_free_pages:
@@ -1019,7 +1050,6 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	u64 full_uaddr = clear_lo32(arena->user_vm_start) + uaddr;
 	long kaddr = bpf_arena_get_kern_vm_start(arena) + uaddr;
 	long pgoff = compute_pgoff(arena, uaddr);
-	struct clear_range_data cdata;
 	struct llist_node *pos, *t;
 	LLIST_HEAD(free_pages);
 	unsigned long flags;
@@ -1029,7 +1059,7 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	/* An overlapping free must not release the range before this one is done */
 	guard(mutex)(&arena->zap_mutex);
 
-	ret = raw_res_spin_lock_irqsave(&arena->spinlock, flags);
+	ret = raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags);
 	if (ret)
 		return ret;
 
@@ -1037,19 +1067,15 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	 * Take the free pages of the range too. It allocates, and can fail,
 	 * only when the whole range is free. Then there is nothing to do.
 	 */
-	if (range_tree_clear(&arena->rt, pgoff, page_cnt)) {
-		raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	if (range_tree_clear(&arena->raw.rt, pgoff, page_cnt)) {
+		raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 		return 0;
 	}
 
-	cdata.arena = arena;
-	cdata.free_pages = &free_pages;
-	/* clear ptes and collect struct pages */
-	apply_to_existing_page_range(&init_mm, kaddr, page_cnt << PAGE_SHIFT,
-				     apply_range_clear_cb, &cdata);
+	arena_remove_pages(&arena->raw, kaddr, page_cnt, &free_pages);
 
 	/* drop the lock to do the tlb flush and zap pages */
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 
 	/* wait for arena_vm_fault() that found the page before its pte was cleared */
 	llist_for_each_entry(page, free_pages.first, pcp_llist) {
@@ -1077,11 +1103,17 @@ static int arena_free_range(struct bpf_arena *arena, long uaddr, long page_cnt)
 	}
 
 	/* The callers hold no other rqspinlock, so this one can only time out */
-	while (raw_res_spin_lock_irqsave(&arena->spinlock, flags))
+	while (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags))
 		cond_resched();
-	range_tree_set(&arena->rt, pgoff, page_cnt);
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	range_tree_set(&arena->raw.rt, pgoff, page_cnt);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	return 0;
+}
+
+static void arena_defer_free(struct arena_base *base, struct llist_node *node)
+{
+	llist_add(node, &base->free_spans);
+	irq_work_queue(&base->free_irq);
 }
 
 static void arena_free_pages(struct bpf_arena *arena, long uaddr, long page_cnt, bool sleepable)
@@ -1125,8 +1157,7 @@ defer:
 
 	s->page_cnt = page_cnt;
 	s->uaddr = uaddr;
-	llist_add(&s->node, &arena->free_spans);
-	irq_work_queue(&arena->free_irq);
+	arena_defer_free(&arena->raw, &s->node);
 }
 
 /* Called when a program that uses BPF_REG_ARENA_SP is loaded */
@@ -1263,11 +1294,11 @@ static int arena_reserve_pages(struct bpf_arena *arena, long uaddr, u32 page_cnt
 	if (pgoff + page_cnt > page_cnt_max)
 		return -EINVAL;
 
-	if (raw_res_spin_lock_irqsave(&arena->spinlock, flags))
+	if (raw_res_spin_lock_irqsave(&arena->raw.spinlock, flags))
 		return -EBUSY;
 
 	/* Cannot guard already allocated pages. */
-	ret = is_range_tree_set(&arena->rt, pgoff, page_cnt);
+	ret = is_range_tree_set(&arena->raw.rt, pgoff, page_cnt);
 	if (ret) {
 		ret = -EBUSY;
 		goto out;
@@ -1275,23 +1306,24 @@ static int arena_reserve_pages(struct bpf_arena *arena, long uaddr, u32 page_cnt
 
 	/* "Allocate" the region to prevent it from being allocated. */
 	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
-	ret = range_tree_clear(&arena->rt, pgoff, page_cnt);
+	ret = range_tree_clear(&arena->raw.rt, pgoff, page_cnt);
 	bpf_map_memcg_exit(old_memcg, new_memcg);
 out:
-	raw_res_spin_unlock_irqrestore(&arena->spinlock, flags);
+	raw_res_spin_unlock_irqrestore(&arena->raw.spinlock, flags);
 	return ret;
 }
 
 static void arena_free_worker(struct work_struct *work)
 {
-	struct bpf_arena *arena = container_of(work, struct bpf_arena, free_work);
+	struct arena_base *base = container_of(work, struct arena_base, free_work);
+	struct bpf_arena *arena = base->arena;
 	struct mem_cgroup *new_memcg, *old_memcg;
 	struct llist_node *pos, *t;
 	struct arena_free_span *s;
 
 	bpf_map_memcg_enter(&arena->map, &old_memcg, &new_memcg);
 
-	llist_for_each_safe(pos, t, llist_del_all(&arena->free_spans)) {
+	llist_for_each_safe(pos, t, llist_del_all(&base->free_spans)) {
 		s = llist_entry(pos, struct arena_free_span, node);
 		while (arena_free_range(arena, s->uaddr, s->page_cnt))
 			cond_resched();
@@ -1303,9 +1335,9 @@ static void arena_free_worker(struct work_struct *work)
 
 static void arena_free_irq(struct irq_work *iw)
 {
-	struct bpf_arena *arena = container_of(iw, struct bpf_arena, free_irq);
+	struct arena_base *base = container_of(iw, struct arena_base, free_irq);
 
-	schedule_work(&arena->free_work);
+	schedule_work(&base->free_work);
 }
 
 __bpf_kfunc_start_defs();
@@ -1424,7 +1456,7 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 {
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
 				     DEFAULT_RATELIMIT_BURST);
-	struct latch_tree_node *node;
+	struct arena_base *base;
 	struct bpf_arena *arena;
 	struct bpf_prog *prog;
 	unsigned long kbase;
@@ -1439,16 +1471,17 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 	rcu_read_lock();
 	prog = bpf_prog_find_from_stack();
 	arena = prog ? prog->aux->arena : NULL;
-	if (!arena || arena_tree_comp((void *)page_addr, &arena->tnode)) {
-		node = latch_tree_find((void *)page_addr, &arena_tree, &arena_tree_ops);
-		if (!node)
+	base = arena ? &arena->raw : NULL;
+	if (!base || arena_tree_comp((void *)page_addr, &base->tnode)) {
+		base = arena_find(page_addr);
+		if (!base)
 			goto out;
-		arena = container_of(node, struct bpf_arena, tnode);
 	}
-	kbase = bpf_arena_get_kern_vm_start(arena);
+	arena = base->arena;
+	kbase = base->start;
 
 	apply_to_page_range(&init_mm, page_addr, PAGE_SIZE,
-			    apply_range_set_scratch_cb, arena->scratch_page);
+			    apply_range_set_scratch_cb, base);
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
 	if (prog && prog->aux->arena == arena)
