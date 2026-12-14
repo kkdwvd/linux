@@ -327,6 +327,53 @@ static bool typed_arena_supported(void)
 #endif
 }
 
+/*
+ * The PMD entry of @addr's slot. The levels above the PTE tables are populated
+ * at map creation and never freed before destruction, so this neither
+ * allocates nor fails, except for the slots a failed creation left without
+ * upper levels.
+ */
+static pmd_t *arena_pmd_offset(unsigned long addr)
+{
+	pgd_t *pgd = pgd_offset_k(addr);
+	p4d_t *p4d;
+	pud_t *pud;
+
+	if (pgd_none(*pgd))
+		return NULL;
+	p4d = p4d_offset(pgd, addr);
+	if (p4d_none(*p4d))
+		return NULL;
+	pud = pud_offset(p4d, addr);
+	if (pud_none(*pud))
+		return NULL;
+	return pmd_offset(pud, addr);
+}
+
+/*
+ * The upper levels are stable and the arena keeps every PTE table until
+ * teardown. Use the PMD value we read to select a table just once.
+ */
+static pte_t *arena_pte_offset(pmd_t pmd, unsigned long addr)
+{
+	return (pte_t *)pmd_page_vaddr(pmd) + pte_index(addr);
+}
+
+static struct page *arena_lookup_page(struct arena_base *base, unsigned long addr)
+{
+	pmd_t *pmdp = arena_pmd_offset(addr);
+	pmd_t pmd;
+	pte_t pte;
+
+	if (!pmdp)
+		return NULL;
+	pmd = pmdp_get(pmdp);
+	if (pmd_none(pmd))
+		return NULL;
+	pte = ptep_get(arena_pte_offset(pmd, addr));
+	return pte_present(pte) ? pte_page(pte) : NULL;
+}
+
 struct apply_range_data {
 	struct arena_base *base;
 	struct llist_head *pages;
@@ -335,20 +382,11 @@ struct apply_range_data {
 	bool flush;
 };
 
-struct clear_range_data {
-	struct arena_base *base;
-	struct llist_head *free_pages;
-};
-
-static int apply_range_set_cb(pte_t *pte, unsigned long addr, void *data)
+static int arena_set_pte(pte_t *pte, unsigned long addr, struct apply_range_data *d)
 {
-	struct apply_range_data *d = data;
 	struct llist_node *node;
 	struct page *page;
 	pte_t pteval;
-
-	if (!data)
-		return 0;
 
 	node = READ_ONCE(d->pages->first);
 	if (WARN_ON_ONCE(!node))
@@ -409,9 +447,8 @@ static void flush_vmap_cache(unsigned long start, unsigned long size)
 	flush_cache_vmap(start, start + size);
 }
 
-static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
+static int arena_clear_pte(pte_t *pte, unsigned long addr, struct apply_range_data *d)
 {
-	struct clear_range_data *d = data;
 	pte_t old_pte;
 	struct page *page;
 
@@ -441,29 +478,73 @@ static int apply_range_clear_cb(pte_t *pte, unsigned long addr, void *data)
 		return 0;
 	}
 
-	__llist_add(&page->pcp_llist, d->free_pages);
+	__llist_add(&page->pcp_llist, d->pages);
 	WRITE_ONCE(d->base->nr_pages, d->base->nr_pages - 1);
 	return 0;
 }
 
-static int apply_range_set_scratch_cb(pte_t *pte, unsigned long addr, void *data)
+/*
+ * Install a scratch page from the fault handler without allocating. A
+ * concurrent fault or a mapper may win the race. The retry then uses
+ * that mapping or faults again if a release has since cleared it.
+ */
+static bool arena_install_scratch(struct arena_base *base, unsigned long addr)
 {
-	struct arena_base *base = data;
+	pmd_t *pmdp = arena_pmd_offset(addr);
+	pmd_t pmd;
+	pte_t *pte;
 
+	if (!pmdp)
+		return false;
+	pmd = pmdp_get(pmdp);
+	if (pmd_none(pmd))
+		return false;
+	pte = arena_pte_offset(pmd, addr);
 	if (!pte_none(ptep_get(pte)))
-		return 0;
-	/*
-	 * Best-effort install. ptep_try_set() returns false only if another
-	 * installer (real allocation or concurrent fault) won the cmpxchg.
-	 * Their PTE is already valid, so the access retry succeeds.
-	 *
-	 * No flush_tlb_kernel_range() needed. Stale "not mapped" entries just
-	 * cause one extra re-fault through this same path.
-	 */
+		return true;
 	/* A typed release can still owe a TLB flush after clearing a real PTE. */
 	if (arena_typed(base))
 		flush_tlb_before_set(addr);
 	ptep_try_set(pte, mk_pte(arena_scratch_page(base, pte_index(addr)), PAGE_KERNEL));
+	return true;
+}
+
+/*
+ * The arena owns the PMD slots containing [addr, end). Never let a page
+ * table walk allocate a missing table under the arena lock. An install
+ * must report the first missing page so the caller can undo its prefix.
+ */
+static int arena_walk_ptes(struct apply_range_data *data, unsigned long addr, unsigned long end,
+			   bool install)
+{
+	unsigned long next;
+	int err;
+
+	for (; addr < end; addr = next) {
+		pmd_t *pmdp = arena_pmd_offset(addr);
+		pmd_t pmd;
+		pte_t *pte;
+
+		next = pmd_addr_end(addr, end);
+		if (WARN_ON_ONCE(!pmdp))
+			return -EINVAL;
+		pmd = pmdp_get(pmdp);
+		if (pmd_none(pmd)) {
+			if (install)
+				return -ENOMEM;
+			continue;
+		}
+
+		pte = arena_pte_offset(pmd, addr);
+		do {
+			if (install)
+				err = arena_set_pte(pte, addr, data);
+			else
+				err = arena_clear_pte(pte, addr, data);
+			if (err)
+				return err;
+		} while (pte++, addr += PAGE_SIZE, addr != next);
+	}
 	return 0;
 }
 
@@ -471,8 +552,7 @@ static int arena_install_pages(struct apply_range_data *data, unsigned long star
 {
 	int err;
 
-	err = apply_to_page_range(&init_mm, start, (unsigned long)nr << PAGE_SHIFT,
-				  apply_range_set_cb, data);
+	err = arena_walk_ptes(data, start, start + ((unsigned long)nr << PAGE_SHIFT), true);
 	if (data->i)
 		flush_vmap_cache(start, (unsigned long)data->i << PAGE_SHIFT);
 	return err;
@@ -481,16 +561,14 @@ static int arena_install_pages(struct apply_range_data *data, unsigned long star
 static void arena_remove_pages(struct arena_base *base, unsigned long addr, u32 nr,
 			       struct llist_head *pages)
 {
-	struct clear_range_data data = { .base = base, .free_pages = pages };
+	struct apply_range_data data = { .base = base, .pages = pages };
 
-	apply_to_page_range(&init_mm, addr, (unsigned long)nr << PAGE_SHIFT,
-			    apply_range_clear_cb, &data);
+	arena_walk_ptes(&data, addr, addr + ((unsigned long)nr << PAGE_SHIFT), false);
 }
 
 static int populate_pgtable_except_pte(struct arena_base *base)
 {
-	return apply_to_page_range(&init_mm, base->start, base->end - base->start,
-				   apply_range_set_cb, NULL);
+	return apply_to_page_range(&init_mm, base->start, base->end - base->start, NULL, NULL);
 }
 
 static void arena_cancel_work(struct work_struct *work);
@@ -574,29 +652,6 @@ err_free_arena:
 err:
 	free_vm_area(kern_vm);
 	return ERR_PTR(err);
-}
-
-/*
- * The PMD entry of @addr's slot. The levels above the PTE tables are populated
- * at map creation and never freed before destruction, so this neither
- * allocates nor fails, except for the slots a failed creation left without
- * upper levels.
- */
-static pmd_t *arena_pmd_offset(unsigned long addr)
-{
-	pgd_t *pgd = pgd_offset_k(addr);
-	p4d_t *p4d;
-	pud_t *pud;
-
-	if (pgd_none(*pgd))
-		return NULL;
-	p4d = p4d_offset(pgd, addr);
-	if (p4d_none(*p4d))
-		return NULL;
-	pud = pud_offset(p4d, addr);
-	if (pud_none(*pud))
-		return NULL;
-	return pmd_offset(pud, addr);
 }
 
 /* Charge each PTE table to the map, like a data page. */
@@ -1162,7 +1217,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 	kbase = bpf_arena_get_kern_vm_start(arena);
 	kaddr = kbase + (u32)(vmf->address);
 
-	page = vmalloc_to_page((void *)kaddr);
+	page = arena_lookup_page(&arena->raw, kaddr);
 	if (!page && !(arena->map.map_flags & BPF_F_SEGV_ON_FAULT)) {
 		/*
 		 * Preallocate outside the lock so the allocation can reclaim;
@@ -1187,7 +1242,7 @@ static vm_fault_t arena_vm_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 	}
 
-	page = vmalloc_to_page((void *)kaddr);
+	page = arena_lookup_page(&arena->raw, kaddr);
 	if (page) {
 		if (page == arena->raw.scratch_page) {
 			/* BPF triggered scratch here; don't lazy-alloc over it */
@@ -1262,7 +1317,7 @@ out:
 	 * the page is gone from here.
 	 */
 	lock_page(page);
-	if (vmalloc_to_page((void *)kaddr) == page && !PageHWPoison(page)) {
+	if (arena_lookup_page(&arena->raw, kaddr) == page && !PageHWPoison(page)) {
 		vmf->page = page;
 		return VM_FAULT_LOCKED;
 	}
@@ -1903,7 +1958,7 @@ static struct page *typed_head_page(struct typed_region *r, unsigned long addr)
 {
 	unsigned long start = round_down(addr, bpf_typed_arena_chunk(&r->ta));
 
-	return vmalloc_to_page((void *)start);
+	return arena_lookup_page(&r->base, start);
 }
 
 static bool typed_live(struct typed_region *r, unsigned long addr)
@@ -2449,8 +2504,8 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 	arena = base->arena;
 	kbase = base->start;
 
-	apply_to_page_range(&init_mm, page_addr, PAGE_SIZE,
-			    apply_range_set_scratch_cb, base);
+	if (!arena_install_scratch(base, page_addr))
+		goto out;
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
 	if (arena_typed(base))
