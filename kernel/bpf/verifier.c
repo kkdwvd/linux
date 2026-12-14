@@ -9928,7 +9928,7 @@ static const struct bpf_reg_types *compatible_reg_types[__BPF_ARG_TYPE_MAX] = {
 	[ARG_PTR_TO_RB_NODE]		= &alloc_obj_types,
 	[ARG_PTR_TO_RES_SPIN_LOCK]	= &map_value_or_alloc_obj_types,
 	[ARG_PTR_TO_WORKQUEUE]		= &async_field_types,
-	[ARG_PTR_TO_TASK_WORK]		= &map_value_types,
+	[ARG_PTR_TO_TASK_WORK]		= &async_field_types,
 	[ARG_PTR_TO_RCU_HEAD]		= &map_value_types,
 	[ARG_PTR_TO_IRQ_FLAG]		= &stack_ptr_types,
 	[ARG_PTR_TO_ARENA]		= &arena_types,
@@ -13293,15 +13293,7 @@ static int set_task_work_schedule_callback_state(struct bpf_verifier_env *env,
 						 struct bpf_func_state *callee,
 						 int insn_idx)
 {
-	/*
-	 * callback_fn(struct bpf_map *map, void *key, void *value);
-	 */
-	mark_map_callback_reg(&callee->regs[BPF_REG_1], &caller->regs[BPF_REG_3], CONST_PTR_TO_MAP);
-	mark_map_callback_reg(&callee->regs[BPF_REG_2], &caller->regs[BPF_REG_3], PTR_TO_MAP_KEY);
-	mark_map_callback_reg(&callee->regs[BPF_REG_3], &caller->regs[BPF_REG_3], PTR_TO_MAP_VALUE);
-	callee->regs[BPF_REG_3].id = bpf_new_id(env);
-
-	callee->in_async_callback_fn = true;
+	set_async_callback_regs(env, callee, &caller->regs[BPF_REG_2]);
 	callee->callback_ret_range = retval_range(S32_MIN, S32_MAX);
 	return 0;
 }
@@ -19440,7 +19432,7 @@ static struct bpf_typed_arena *typed_arena_register(struct bpf_verifier_env *env
 		}
 		if (field->type & (BPF_KPTR | BPF_TYPED_PTR))
 			continue;
-		if (field->type & (BPF_TIMER | BPF_WORKQUEUE)) {
+		if (field->type & (BPF_TIMER | BPF_WORKQUEUE | BPF_TASK_WORK)) {
 			/* Destruction may see only the direct mapping of this page. */
 			if (offset_in_page(field->offset) + field->size > PAGE_SIZE) {
 				verbose(env, "struct %s field %s crosses a page boundary\n",

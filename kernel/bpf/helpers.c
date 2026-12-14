@@ -4920,7 +4920,7 @@ static struct bpf_task_work_ctx *bpf_task_work_fetch_ctx(struct bpf_task_work *t
 }
 
 static struct bpf_task_work_ctx *bpf_task_work_acquire_ctx(struct bpf_task_work *tw,
-							   struct bpf_map *map)
+							   struct bpf_map *map, void *value)
 {
 	struct bpf_task_work_ctx *ctx;
 
@@ -4966,8 +4966,11 @@ static struct bpf_task_work_ctx *bpf_task_work_acquire_ctx(struct bpf_task_work 
 	 * when the element is freed. The ctx is published and PENDING at this point: either
 	 * the lookup doesn't find the element or bpf_task_work_cancel_and_free() finds the ctx.
 	 * An idle ctx stays in the element until the element is reused or freed.
+	 *
+	 * For a typed arena we already checked admission before looking up the ctx.
+	 * The unit stays mapped and cancellation waits for this caller to finish.
 	 */
-	if (!bpf_map_value_is_linked(map, (void *)tw - map->record->task_work_off)) {
+	if (map->map_type != BPF_MAP_TYPE_ARENA && !bpf_map_value_is_linked(map, value)) {
 		(void)cmpxchg(&ctx->state, BPF_TW_PENDING, BPF_TW_STANDBY);
 		bpf_task_work_ctx_put(ctx);
 		return ERR_PTR(-ENOENT);
@@ -4999,12 +5002,21 @@ static int bpf_task_work_schedule(struct task_struct *task, struct bpf_task_work
 {
 	struct bpf_prog *prog;
 	struct bpf_task_work_ctx *ctx;
+	void *value;
 	int err;
 
 	BTF_TYPE_EMIT(struct bpf_task_work);
 
 	if (task->flags & PF_KTHREAD)
 		return -EPERM;
+
+	if (map->map_type == BPF_MAP_TYPE_ARENA) {
+		value = bpf_async_arena_value(tw);
+		if (!value)
+			return -ENOENT;
+	} else {
+		value = (void *)tw - map->record->task_work_off;
+	}
 
 	prog = bpf_prog_inc_not_zero(aux->prog);
 	if (IS_ERR(prog))
@@ -5015,7 +5027,7 @@ static int bpf_task_work_schedule(struct task_struct *task, struct bpf_task_work
 		goto release_prog;
 	}
 
-	ctx = bpf_task_work_acquire_ctx(tw, map);
+	ctx = bpf_task_work_acquire_ctx(tw, map, value);
 	if (IS_ERR(ctx)) {
 		err = PTR_ERR(ctx);
 		goto release_all;
@@ -5026,7 +5038,7 @@ static int bpf_task_work_schedule(struct task_struct *task, struct bpf_task_work
 	ctx->prog = prog;
 	ctx->mode = mode;
 	ctx->map = map;
-	ctx->map_val = (void *)tw - map->record->task_work_off;
+	ctx->map_val = value;
 	init_task_work(&ctx->work, bpf_task_work_callback);
 
 	irq_work_queue(&ctx->irq_work);
@@ -5043,14 +5055,15 @@ release_prog:
  * bpf_task_work_schedule_signal - Schedule BPF callback using task_work_add with TWA_SIGNAL
  * mode
  * @task: Task struct for which callback should be scheduled
- * @tw: Pointer to struct bpf_task_work in BPF map value for internal bookkeeping
- * @map__const_map: bpf_map that embeds struct bpf_task_work in the values
+ * @tw: Pointer to struct bpf_task_work in a map value or typed arena object
+ * @map__const_map: Map owning the task work field
  * @callback: pointer to BPF subprogram to call
  * @aux: pointer to bpf_prog_aux of the caller BPF program, implicitly set by the verifier
  *
  * Return: 0 if the scheduling irq_work was queued, -ENOENT if the value is
- * no longer the current map value at the membership check, -EBUSY for a busy
- * context or zero usercnt, or another negative error code on failure.
+ * no longer the current map value or the typed arena unit is unavailable,
+ * -EBUSY for a busy context or zero usercnt, or another negative error code
+ * on failure.
  */
 __bpf_kfunc int bpf_task_work_schedule_signal(struct task_struct *task, struct bpf_task_work *tw,
 					      void *map__const_map, bpf_task_work_callback_t callback,
@@ -5063,8 +5076,8 @@ __bpf_kfunc int bpf_task_work_schedule_signal(struct task_struct *task, struct b
  * bpf_task_work_schedule_resume - Schedule BPF callback using task_work_add with TWA_RESUME
  * mode
  * @task: Task struct for which callback should be scheduled
- * @tw: Pointer to struct bpf_task_work in BPF map value for internal bookkeeping
- * @map__const_map: bpf_map that embeds struct bpf_task_work in the values
+ * @tw: Pointer to struct bpf_task_work in a map value or typed arena object
+ * @map__const_map: Map owning the task work field
  * @callback: pointer to BPF subprogram to call
  * @aux: pointer to bpf_prog_aux of the caller BPF program, implicitly set by the verifier
  *

@@ -6508,7 +6508,8 @@ static int btf_build_typed_structs(struct btf *btf)
 				int align, size;
 				u32 seen = 0;
 
-				if (btf_get_field_type(btf, member, BPF_TIMER | BPF_WORKQUEUE,
+				if (btf_get_field_type(btf, member,
+						       BPF_TIMER | BPF_WORKQUEUE | BPF_TASK_WORK,
 						       &seen, &align, &size) > 0) {
 					types[i].typed = true;
 					queue[tail++] = i;
