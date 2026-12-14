@@ -675,14 +675,15 @@ static pte_t *arena_create_pt(struct apply_range_data *data, pmd_t *pmdp, pmd_t 
 {
 	struct arena_base *base = data->base;
 	struct bpf_arena *arena = base->arena;
+	struct typed_region *r = arena_typed(base);
 	unsigned long slot = addr & PMD_MASK;
 	bool replaced = false;
 	struct llist_node *node;
 	pte_t *pt;
 
-	/* Typed regions already have a private table in every PMD. */
-	if (WARN_ON_ONCE(arena_typed(base)))
-		return ERR_PTR(-EINVAL);
+	/* Typed scratch can own references. Its table stays until teardown. */
+	if (r && !pmd_none(pmd))
+		return ERR_PTR(-EEXIST);
 	node = llist_del_first(&data->tables);
 	if (node) {
 		pt = page_address(llist_entry(node, struct page, pcp_llist));
@@ -699,6 +700,10 @@ static pte_t *arena_create_pt(struct apply_range_data *data, pmd_t *pmdp, pmd_t 
 		} else if (WARN_ON_ONCE(arena_private_pt(base, pmd))) {
 			arena_discard_pt(pt);
 			return ERR_PTR(-EINVAL);
+		} else if (r) {
+			/* The lockless fault handler installed scratch first. */
+			arena_discard_pt(pt);
+			return ERR_PTR(-EEXIST);
 		} else if (pmdp_try_clear(pmdp, pmd)) {
 			flush_tlb_before_set_range(slot, slot + PMD_SIZE);
 #ifndef flush_tlb_before_set_range
@@ -709,6 +714,8 @@ static pte_t *arena_create_pt(struct apply_range_data *data, pmd_t *pmdp, pmd_t 
 	}
 	if (replaced)
 		set_bit(arena_slot_index(arena, addr), arena->stale_pts);
+	if (r)
+		atomic64_add(PAGE_SIZE, &arena->typed_arena_mem);
 	WRITE_ONCE(base->nr_pt_pages, base->nr_pt_pages + 1);
 	return pt;
 }
@@ -1102,14 +1109,20 @@ static void arena_free_pgtables(struct arena_base *base)
 /* The upper levels are always present, even when no page has been mapped. */
 static int arena_populate_pgtables(struct arena_base *base)
 {
-	unsigned long addr;
+	unsigned long addr, end = base->end;
 	int err;
 
-	err = arena_populate_upper_levels(base->start, base->end);
-	if (err || (ARENA_LAZY_PT && !arena_typed(base)))
+	err = arena_populate_upper_levels(base->start, end);
+	if (err)
 		return err;
+	if (ARENA_LAZY_PT) {
+		if (!arena_typed(base))
+			return 0;
+		/* A NULL dereference at slot zero should only claim one page. */
+		end = base->start + PMD_SIZE;
+	}
 
-	for (addr = base->start; addr < base->end; addr += PMD_SIZE) {
+	for (addr = base->start; addr < end; addr += PMD_SIZE) {
 		pte_t *pt = arena_alloc_pt(base->arena, true);
 
 		if (!pt) {
@@ -1130,7 +1143,7 @@ static void typed_destroy(struct typed_region *r)
 
 	if (r->ta.base) {
 		arena_free_pgtables(base);
-		atomic64_sub(r->fixed_mem + (base->nr_pages << PAGE_SHIFT),
+		atomic64_sub(r->fixed_mem + ((base->nr_pages + base->nr_pt_pages) << PAGE_SHIFT),
 			     &base->arena->typed_arena_mem);
 	}
 	range_tree_destroy(&base->rt);
@@ -1184,8 +1197,8 @@ static int typed_init(struct typed_region *r, u32 size)
 		return err;
 
 	r->ta.base = base->vm->addr;
-	r->fixed_mem += base->nr_pt_pages << PAGE_SHIFT;
-	atomic64_add(r->fixed_mem, &base->arena->typed_arena_mem);
+	atomic64_add(r->fixed_mem + (base->nr_pt_pages << PAGE_SHIFT),
+		     &base->arena->typed_arena_mem);
 	arena_publish(base);
 	return 0;
 }
@@ -2345,7 +2358,21 @@ retry:
 	 * suffix immediately. The worker returns only complete units, leaving
 	 * the one that collided with scratch reserved.
 	 */
-	used = err == -EBUSY ? data.i / n + 1 : DIV_ROUND_UP(data.i, n);
+	if (err == -EEXIST) {
+		unsigned long units = PMD_SIZE >> r->ta.chunk_shift;
+		unsigned long slot = round_down(first + data.i / n, units);
+
+		/*
+		 * A scratch PMD covers the whole slot. At least one unit in
+		 * it belongs to this reservation, so clearing the rest cannot
+		 * split a free range and does not need an allocation.
+		 */
+		WARN_ON_ONCE(range_tree_clear(&base->rt, slot, units));
+		used = min_t(long, count, slot + units - first);
+		err = -EBUSY;
+	} else {
+		used = err == -EBUSY ? data.i / n + 1 : DIV_ROUND_UP(data.i, n);
+	}
 	if (used < count)
 		range_tree_return(&base->rt, first + used, count - used,
 				  &typed_take_unit(&spares)->range);
