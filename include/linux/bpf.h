@@ -811,12 +811,18 @@ int bpf_dynptr_from_file_sleepable(struct file *file, u32 flags,
 				   struct bpf_dynptr *ptr__uninit);
 
 #if defined(CONFIG_MMU) && defined(CONFIG_64BIT)
+const struct bpf_typed_arena *bpf_typed_arena_get_live(const void *ptr);
 void *bpf_arena_alloc_pages_non_sleepable(void *p__map, void *addr__ign, u32 page_cnt, int node_id,
 					  u64 flags);
 void bpf_arena_free_pages_non_sleepable(void *p__map, void *ptr__ign, u32 page_cnt);
 void *bpf_arena_alloc_pages_sleepable(void *p__map, void *addr__ign, u32 page_cnt, int node_id,
 				      u64 flags);
 #else
+static inline const struct bpf_typed_arena *bpf_typed_arena_get_live(const void *ptr)
+{
+	return NULL;
+}
+
 static inline void *bpf_arena_alloc_pages_non_sleepable(void *p__map, void *addr__ign, u32 page_cnt,
 							int node_id, u64 flags)
 {

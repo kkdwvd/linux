@@ -984,7 +984,20 @@ EXPORT_SYMBOL_GPL(bpf_map_put);
 
 void bpf_map_put_with_uref(struct bpf_map *map)
 {
-	bpf_map_put_uref(map);
+	/*
+	 * An arena defers cancellation of its callbacks. Exclude a lookup
+	 * by ID from the transition to zero until map_release_uref() has
+	 * closed admission. Otherwise a new user could arm a timer that
+	 * the pending walk would cancel. Only the last put needs the lock.
+	 */
+	if (map->map_type == BPF_MAP_TYPE_ARENA && (map->map_flags & BPF_F_TYPED_ARENA)) {
+		if (!atomic64_add_unless(&map->usercnt, -1, 1)) {
+			guard(spinlock_irqsave)(&map_idr_lock);
+			bpf_map_put_uref(map);
+		}
+	} else {
+		bpf_map_put_uref(map);
+	}
 	bpf_map_put(map);
 }
 

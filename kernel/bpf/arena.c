@@ -88,6 +88,8 @@ struct bpf_arena {
 	u64 user_vm_end;
 	struct list_head vma_list;
 	struct list_head typed_arenas;
+	struct work_struct cancel_work;
+	atomic_t cancel_pending;
 	atomic64_t typed_arena_mem;
 	/* protects vma_list and typed_arenas */
 	struct mutex lock;
@@ -267,6 +269,7 @@ static long compute_pgoff(struct bpf_arena *arena, long uaddr)
 struct typed_region {
 	struct arena_base base;
 	struct bpf_typed_arena ta;
+	struct list_head live;
 	struct list_head node;
 	/* Protected by arena->lock. One pin suffices for all successful loads. */
 	refcount_t loads;
@@ -483,6 +486,8 @@ static int populate_pgtable_except_pte(struct arena_base *base)
 				   apply_range_set_cb, NULL);
 }
 
+static void arena_cancel_work(struct work_struct *work);
+
 static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 {
 	struct vm_struct *kern_vm;
@@ -533,6 +538,7 @@ static struct bpf_map *arena_map_alloc(union bpf_attr *attr)
 
 	INIT_LIST_HEAD(&arena->vma_list);
 	INIT_LIST_HEAD(&arena->typed_arenas);
+	INIT_WORK(&arena->cancel_work, arena_cancel_work);
 	bpf_map_init_from_attr(&arena->map, attr);
 
 	arena->raw.scratch_page = bpf_alloc_page(NUMA_NO_NODE, true);
@@ -869,6 +875,7 @@ static int typed_init(struct typed_region *r, u32 size)
 
 	r->ta.slot_shift = order_base_2(size);
 	r->ta.chunk_shift = max_t(u8, r->ta.slot_shift, PAGE_SHIFT);
+	INIT_LIST_HEAD(&r->live);
 	err = arena_base_init(base, typed_nr_units(r));
 	if (err)
 		return err;
@@ -1343,7 +1350,30 @@ static int arena_map_direct_value_addr(const struct bpf_map *map, u64 *imm, u32 
 }
 
 BTF_ID_LIST_SINGLE(bpf_arena_map_btf_ids, struct, bpf_arena)
+
+/* An installed callback holds its program, which in turn holds this map. */
+static void arena_release_uref(struct bpf_map *map)
+{
+	struct bpf_arena *arena = container_of(map, struct bpf_arena, map);
+
+	if (!(map->map_flags & BPF_F_TYPED_ARENA))
+		return;
+
+	/*
+	 * The map can be reopened by ID before the worker runs. Close
+	 * admission until every queued walk has finished, including a
+	 * second last put while the first walk is running.
+	 */
+	atomic_inc(&arena->cancel_pending);
+	bpf_map_inc(map);
+	if (!schedule_work(&arena->cancel_work)) {
+		atomic_dec_return_release(&arena->cancel_pending);
+		bpf_map_put(map);
+	}
+}
+
 const struct bpf_map_ops arena_map_ops = {
+	.map_release_uref = arena_release_uref,
 	.map_meta_equal = bpf_map_meta_equal,
 	.map_alloc = arena_map_alloc,
 	.map_free = arena_map_free,
@@ -1825,6 +1855,10 @@ out:
  * A scratch page never owns a node.
  */
 union typed_unit {
+	struct {
+		struct list_head node;
+		unsigned long addr;
+	} live;
 	struct range_node range;
 	struct arena_free_span span;
 };
@@ -1847,6 +1881,99 @@ static bool typed_live(struct typed_region *r, unsigned long addr)
 	struct page *page = typed_head_page(r, addr);
 
 	return page && page != r->scratch_pages[0] && page_private(page);
+}
+
+/*
+ * The caller holds RCU or Tasks Trace across the operation. Check the
+ * head page under the same lock that commits an allocation, closes it
+ * to new users, and unmaps its PTEs. Do not fault in an absent object.
+ */
+const struct bpf_typed_arena *bpf_typed_arena_get_live(const void *ptr)
+{
+	unsigned long addr = (unsigned long)ptr, flags;
+	const struct bpf_typed_arena *ta = NULL;
+	struct typed_region *r;
+	struct arena_base *base;
+
+	guard(rcu)();
+	base = arena_find(addr);
+	if (!base)
+		return NULL;
+	r = arena_typed(base);
+	if (!r || raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		return NULL;
+	if (!atomic_read_acquire(&base->arena->cancel_pending) && typed_live(r, addr))
+		ta = &r->ta;
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+	return ta;
+}
+
+static bool typed_has_async(struct typed_region *r)
+{
+	return btf_record_has_field(r->record, BPF_TIMER | BPF_WORKQUEUE | BPF_TASK_WORK);
+}
+
+static void typed_cancel_unit(struct typed_region *r, unsigned long start)
+{
+	unsigned long end = start + bpf_typed_arena_chunk(&r->ta);
+	const struct btf_record *rec = r->record;
+	unsigned long addr;
+
+	for (addr = start; addr < end; addr += bpf_typed_arena_slot(&r->ta)) {
+		if (btf_record_has_field(rec, BPF_TIMER))
+			bpf_obj_free_timer(rec, (void *)addr);
+		if (btf_record_has_field(rec, BPF_WORKQUEUE))
+			bpf_obj_free_workqueue(rec, (void *)addr);
+		if (btf_record_has_field(rec, BPF_TASK_WORK))
+			bpf_obj_free_task_work(rec, (void *)addr);
+	}
+}
+
+/*
+ * Visit the units live at last user put. A concurrent release can take
+ * a unit off either list. Once we have its address, RCU keeps the PTEs
+ * in place until cancellation finishes. Later allocations start empty
+ * and cannot arm callbacks while cancel_pending is set.
+ */
+static void typed_cancel_live(struct typed_region *r)
+{
+	struct arena_base *base = &r->base;
+	unsigned long addr, flags;
+	union typed_unit *unit;
+	LIST_HEAD(batch);
+
+	while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+		cond_resched();
+	list_splice_init(&r->live, &batch);
+	while (!list_empty(&batch)) {
+		unit = list_first_entry(&batch, union typed_unit, live.node);
+		addr = unit->live.addr;
+		list_move(&unit->live.node, &r->live);
+		rcu_read_lock();
+		raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+		typed_cancel_unit(r, addr);
+		rcu_read_unlock();
+		cond_resched();
+		while (raw_res_spin_lock_irqsave(&base->spinlock, flags))
+			cond_resched();
+	}
+	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
+}
+
+static void arena_cancel_work(struct work_struct *work)
+{
+	struct bpf_arena *arena = container_of(work, struct bpf_arena, cancel_work);
+	struct typed_region *r;
+
+	/* An admitted helper may still be about to publish a handle. */
+	synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+	mutex_lock(&arena->lock);
+	list_for_each_entry(r, &arena->typed_arenas, node)
+		if (typed_has_async(r))
+			typed_cancel_live(r);
+	mutex_unlock(&arena->lock);
+	atomic_dec_return_release(&arena->cancel_pending);
+	bpf_map_put(&arena->map);
 }
 
 static void typed_queue_free(struct typed_region *r, union typed_unit *unit,
@@ -1897,7 +2024,12 @@ retry:
 		for (i = 0, addr = start; i < count; i++, addr += bpf_typed_arena_chunk(&r->ta)) {
 			struct page *page = typed_head_page(r, addr);
 
-			set_page_private(page, (unsigned long)typed_take_unit(&spares));
+			unit = typed_take_unit(&spares);
+			if (typed_has_async(r)) {
+				unit->live.addr = addr;
+				list_add(&unit->live.node, &r->live);
+			}
+			set_page_private(page, (unsigned long)unit);
 		}
 		raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
 		return start;
@@ -1964,6 +2096,32 @@ static void typed_free_range(struct typed_region *r, struct arena_free_span *spa
 	raw_res_spin_unlock_irqrestore(&base->spinlock, flags);
 }
 
+/*
+ * Wait for helpers that got in before the release, including an init
+ * that has yet to publish its handle. Detach callbacks while the whole
+ * unit is mapped. A callback that already took its arguments can still
+ * be running, so wait again before the address can change owners.
+ */
+static void typed_drain(struct typed_region *r, struct llist_node *batch)
+{
+	unsigned long size = bpf_typed_arena_chunk(&r->ta);
+	struct arena_free_span *span;
+
+	synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+	if (!typed_has_async(r))
+		return;
+	llist_for_each_entry(span, batch, node) {
+		u32 i, count = span->page_cnt / typed_unit_pages(r);
+
+		/* A partially installed last unit was never live. */
+		for (i = 0; i < count; i++) {
+			typed_cancel_unit(r, span->addr + i * size);
+			cond_resched();
+		}
+	}
+	synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+}
+
 static void arena_free_worker(struct work_struct *work)
 {
 	struct arena_base *base = container_of(work, struct arena_base, free_work);
@@ -1978,7 +2136,7 @@ static void arena_free_worker(struct work_struct *work)
 	if (!batch)
 		return;
 	if (r) {
-		synchronize_rcu_mult(call_rcu_hurry, call_rcu_tasks_trace);
+		typed_drain(r, batch);
 		llist_for_each_safe(pos, t, batch) {
 			s = llist_entry(pos, struct arena_free_span, node);
 			typed_free_range(r, s);
@@ -2084,6 +2242,8 @@ __bpf_kfunc void bpf_typed_arena_free_pages(void *p__map, u64 local_type_id__k, 
 		union typed_unit *unit = (void *)page_private(page);
 
 		set_page_private(page, 0);
+		if (typed_has_async(r))
+			list_del(&unit->live.node);
 		if (!span)
 			span = unit;
 		else
