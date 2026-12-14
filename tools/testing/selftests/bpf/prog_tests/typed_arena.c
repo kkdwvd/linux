@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "typed_arena.skel.h"
+#include "typed_arena_async.skel.h"
 
 /*
  * See bpf_typed_arena_cast() in bpf_experimental.h. Find the typedef that
@@ -679,6 +680,108 @@ out:
 	typed_arena__destroy(skel);
 }
 
+static void test_async(void)
+{
+	struct typed_arena_async *skel;
+	int i, ret = -1;
+	void *ptr;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	/* Check the actual callback arguments outside the verifier's NULL-key assumption. */
+	skel->bss->timer_key = skel->bss->wq_key = skel->bss->tw_key = ~0ULL;
+	if (run(skel->progs.on_scratch, "on_scratch") ||
+	    run(skel->progs.alloc_init, "alloc_init") ||
+	    run(skel->progs.start_callbacks, "start_callbacks"))
+		goto out;
+	for (i = 0; i < 500; i++) {
+		if (READ_ONCE(skel->bss->timer_fired) == 2 && READ_ONCE(skel->bss->wq_fired) &&
+		    READ_ONCE(skel->bss->tw_fired))
+			break;
+		usleep(10000);
+	}
+	ASSERT_EQ(skel->bss->timer_fired, 2, "timer_rearmed");
+	ASSERT_EQ(skel->bss->wq_fired, 1, "workqueue");
+	ASSERT_EQ(skel->bss->tw_fired, 1, "task_work");
+	ASSERT_EQ(skel->bss->timer_key, 0, "timer_key");
+	ASSERT_EQ(skel->bss->wq_key, 0, "wq_key");
+	ASSERT_EQ(skel->bss->tw_key, 0, "tw_key");
+
+	ptr = skel->bss->ptr;
+	if (run(skel->progs.release_pending, "release_pending"))
+		goto out;
+	for (i = 0; i < 500; i++) {
+		ret = run_ret(skel->progs.alloc_init, "reclaim");
+		if (ret != 1)
+			break;
+		usleep(10000);
+	}
+	if (!ASSERT_OK(ret, "reinitialized"))
+		goto out;
+	ASSERT_EQ(skel->bss->ptr, ptr, "same_slot");
+
+	skel->bss->wq_fired = 0;
+	if (run(skel->progs.release_from_wq, "release_from_wq"))
+		goto out;
+	for (i = 0; i < 500 && !READ_ONCE(skel->bss->wq_fired); i++)
+		usleep(10000);
+	ASSERT_EQ(skel->bss->wq_fired, 1, "released_in_callback");
+out:
+	typed_arena_async__destroy(skel);
+}
+
+/* Dropping the last user reference must break the arena -> callback -> program -> arena cycle. */
+static void test_async_uref(void)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts);
+	struct typed_arena_async *skel;
+	struct bpf_map_info info = {};
+	__u32 len = sizeof(info), id;
+	int prog_fd, map_fd, i, err;
+
+	skel = typed_arena_async__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	err = bpf_map_get_info_by_fd(bpf_map__fd(skel->maps.arena), &info, &len);
+	if (!ASSERT_OK(err, "map_info") || run(skel->progs.alloc_init, "alloc_init") ||
+	    run(skel->progs.arm_pending, "arm_pending")) {
+		typed_arena_async__destroy(skel);
+		return;
+	}
+	/* Keep the arena alive without retaining a user reference to it. */
+	prog_fd = dup(bpf_program__fd(skel->progs.reopen_timer));
+	typed_arena_async__destroy(skel);
+	if (!ASSERT_OK_FD(prog_fd, "dup_prog"))
+		return;
+	map_fd = bpf_map_get_fd_by_id(info.id);
+	if (!ASSERT_OK_FD(map_fd, "reopen_arena")) {
+		close(prog_fd);
+		return;
+	}
+	for (i = 0; i < 500; i++) {
+		err = bpf_prog_test_run_opts(prog_fd, &opts);
+		if (err || (int)opts.retval != -ENOENT)
+			break;
+		usleep(10000);
+	}
+	if (ASSERT_OK(err, "run_reopen_timer"))
+		ASSERT_OK((int)opts.retval, "reopen_timer");
+	close(prog_fd);
+	close(map_fd);
+
+	/* Opening the map by ID here would give it another user reference. */
+	for (i = 0; i < 500; i++) {
+		err = bpf_map_get_next_id(info.id - 1, &id);
+		if (err == -ENOENT || (!err && id != info.id))
+			return;
+		if (!ASSERT_OK(err, "get_next_id"))
+			return;
+		usleep(10000);
+	}
+	ASSERT_NEQ(id, info.id, "arena_released");
+}
+
 void serial_test_typed_arena(void)
 {
 #if !defined(__x86_64__) && !defined(__aarch64__)
@@ -711,4 +814,8 @@ void serial_test_typed_arena(void)
 		test_fields();
 	if (test__start_subtest("untyped_map"))
 		test_untyped_map();
+	if (test__start_subtest("async"))
+		test_async();
+	if (test__start_subtest("async_uref"))
+		test_async_uref();
 }
