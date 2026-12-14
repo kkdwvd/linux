@@ -511,10 +511,10 @@ out:
 	typed_arena__destroy(skel);
 }
 
-/* A single allocation can span several page tables. */
+/* Newly allocated tables remain after the data pages are released. */
 static void test_wide_alloc(void)
 {
-	long ps = getpagesize(), base, nr = WIDE_ALLOC_SIZE / ps;
+	long ps = getpagesize(), base, tables, nr = WIDE_ALLOC_SIZE / ps;
 	struct typed_arena *skel;
 	void *p;
 	int fd;
@@ -530,7 +530,9 @@ static void test_wide_alloc(void)
 		goto out;
 	ASSERT_EQ(skel->data->page_cnt, nr, "granted");
 	p = skel->bss->ptr;
-	ASSERT_EQ(map_memlock(fd), base + nr * ps, "allocated_pages");
+	tables = map_memlock(fd) - base - nr * ps;
+	/* Section zero already has a table at registration. */
+	ASSERT_EQ(tables, (nr - 1) / (ps / 8) * ps, "one_table_per_section");
 
 	/* The last page of the range is usable. */
 	skel->bss->ptr = p + (nr - 1) * ps;
@@ -541,7 +543,52 @@ static void test_wide_alloc(void)
 	skel->bss->ptr = p;
 	if (run(skel->progs.wide_free, "wide_free"))
 		goto out;
-	ASSERT_EQ(wait_memlock(fd, base), base, "released");
+	ASSERT_EQ(wait_memlock(fd, base + tables), base + tables, "released");
+out:
+	typed_arena__destroy(skel);
+}
+
+/* A fault in an empty PMD must keep the entire scratch table reserved. */
+static void test_pmd_rollback(void)
+{
+	long ps = getpagesize(), slot = ps * (ps / 8), base;
+	struct typed_arena *skel;
+	int fd;
+
+	skel = typed_arena__open_and_load();
+	if (!ASSERT_OK_PTR(skel, "open_load"))
+		return;
+	fd = bpf_map__fd(skel->maps.arena);
+	base = map_memlock(fd);
+
+	skel->bss->ptr = (void *)(slot + ps);
+	skel->bss->value = 42;
+	if (run(skel->progs.write_value, "fault_section"))
+		goto out;
+
+	/* Install the last page of the first PMD, then collide with scratch. */
+	skel->bss->ptr = (void *)(slot - ps);
+	skel->data->page_cnt = 3;
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_across_pmd"), 1, "collision");
+	ASSERT_EQ(wait_memlock(fd, base), base, "prefix_released");
+	skel->data->page_cnt = 1;
+	if (!ASSERT_OK(wait_alloc_at(skel), "prefix_reusable"))
+		goto out;
+
+	skel->bss->ptr = (void *)(2 * slot - ps);
+	ASSERT_EQ(run_ret(skel->progs.alloc_at, "alloc_neighbor"), 1, "scratch_section");
+	ASSERT_EQ(map_memlock(fd), base + ps, "shared_scratch_table");
+	skel->bss->ptr = (void *)(slot + ps);
+	skel->bss->value = 0;
+	if (run(skel->progs.read_value, "read_scratch"))
+		goto out;
+	ASSERT_EQ(skel->bss->value, 42, "scratch_preserved");
+
+	/* The PMD immediately after scratch still accepts a private table. */
+	skel->bss->ptr = (void *)(2 * slot);
+	if (run(skel->progs.alloc_at, "alloc_next_section"))
+		goto out;
+	ASSERT_EQ(map_memlock(fd), base + 3 * ps, "new_private_table");
 out:
 	typed_arena__destroy(skel);
 }
@@ -808,6 +855,8 @@ void serial_test_typed_arena(void)
 		test_wide_alloc();
 	if (test__start_subtest("rollback"))
 		test_rollback();
+	if (test__start_subtest("pmd_rollback"))
+		test_pmd_rollback();
 	if (test__start_subtest("multipage"))
 		test_multipage();
 	if (test__start_subtest("fields"))
