@@ -1813,8 +1813,10 @@ void bpf_pad_note_entry(struct bpf_verifier_env *env, const struct bpf_verifier_
  * The current insn acquired the youngest of refs[]. Record it for the hidden slots. @reg holds the
  * pointer that the release takes: R0, or the argument with the address of the lock or of the object
  * in the stack. The function gets no slots for the group if the argument is in the stack, if the
- * reference was made from another one, which has to be released after it, or if the insn calls
- * bpf_map_lookup_elem(), which acquires only if the map has sockets.
+ * reference was made from another one, which has to be released after it, or if the insn can
+ * acquire on some paths only, while the store that fills the slot runs on all of them:
+ * bpf_map_lookup_elem() acquires only if the map has sockets, and the atomic exchange insn only
+ * where it accesses a kptr field, see check_kptr_xchg().
  */
 void bpf_pad_note_acquire(struct bpf_verifier_env *env, const struct bpf_reg_state *reg)
 {
@@ -1828,6 +1830,7 @@ void bpf_pad_note_acquire(struct bpf_verifier_env *env, const struct bpf_reg_sta
 
 	if (reg < &frame->regs[BPF_REG_0] || reg > &frame->regs[BPF_REG_5] ||
 	    (ref->type == REF_TYPE_PTR && ref->parent_id) ||
+	    insn->code != (BPF_JMP | BPF_CALL) ||
 	    (bpf_helper_call(insn) && insn->imm == BPF_FUNC_map_lookup_elem) ||
 	    !slot_ent(env, &ent, st, ref, reg, false) ||
 	    !can_release_under_lock(env, st, frame, &ent))
@@ -1918,6 +1921,16 @@ void bpf_pad_note_release(struct bpf_verifier_env *env, int idx)
 			bpf_pad_no_slots(env, group);
 		}
 		released_arg_of_caller(env, idx);
+		return;
+	}
+	/*
+	 * The insns in front of a call that releases a reference clear its slot, with R0 for a
+	 * temporary register, which the call clobbers anyway. The atomic exchange insn of a kptr
+	 * releases without a call, see check_kptr_xchg(), and the program may still need R0 there.
+	 * So the function gets no hidden slots for references.
+	 */
+	if (env->prog->insnsi[env->insn_idx].code != (BPF_JMP | BPF_CALL)) {
+		sub->no_slots |= BIT(group);
 		return;
 	}
 	obj = find_obj(st, ref, &addr);
