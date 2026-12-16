@@ -1868,23 +1868,34 @@ static int __init kfunc_init(void)
 }
 late_initcall(kfunc_init);
 
+/* The name of the struct of the typed arena @r, or "" for the raw arena. */
+static const char *typed_struct_name(const struct typed_region *r)
+{
+	if (!r)
+		return "";
+	return btf_name_by_offset(r->ta.btf, btf_type_by_id(r->ta.btf, r->ta.btf_id)->name_off);
+}
+
 /*
+ * @addr is the offset of the access in @r, or in the raw arena when @r is
+ * NULL. The program knows an address in the raw arena as a user address.
  * With @caller, kernel code that the program called faulted: cancel the
  * call if it can be, after the dump of the stack, which shows the call only
  * until then.
  */
-static void __bpf_prog_report_arena_violation(struct bpf_prog *prog, bool write,
-					      unsigned long addr, unsigned long fault_ip,
-					      bool unwound, const struct bpf_arena_caller *caller)
+static void __bpf_prog_report_arena_violation(struct bpf_prog *prog, struct typed_region *r,
+					      bool write, unsigned long addr,
+					      unsigned long fault_ip, bool unwound,
+					      const struct bpf_arena_caller *caller)
 {
 	struct bpf_stream_stage ss, dump;
-	u64 user_vm_start;
+	const char *name = typed_struct_name(r);
 
 	/* Use main prog for stream access */
 	prog = bpf_prog_find_main(prog);
 
-	user_vm_start = bpf_arena_get_user_vm_start(prog->aux->arena);
-	addr += clear_lo32(user_vm_start);
+	if (!r)
+		addr += clear_lo32(bpf_arena_get_user_vm_start(prog->aux->arena));
 
 	bpf_stream_stage_init(&dump);
 	if (bpf_stream_has_room(prog, BPF_STDERR))
@@ -1893,8 +1904,9 @@ static void __bpf_prog_report_arena_violation(struct bpf_prog *prog, bool write,
 		unwound = bpf_prog_cancel_arena_caller(caller);
 
 	bpf_stream_stage(ss, prog, BPF_STDERR, ({
-		bpf_stream_printk(ss, "ERROR: Arena %s access at unmapped address 0x%lx%s\n",
-				  write ? "WRITE" : "READ", addr,
+		bpf_stream_printk(ss, "ERROR: Arena %s access%s%s at unmapped %s 0x%lx%s\n",
+				  write ? "WRITE" : "READ", r ? " to struct " : "", name,
+				  r ? "offset" : "address", addr,
 				  unwound ? ". The program is unwound" : "");
 		bpf_stream_stage_append(&ss, &dump);
 	}));
@@ -1940,12 +1952,13 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 	 */
 	prog = bpf_prog_find_arena_caller(arena, &caller);
 	if (prog)
-		__bpf_prog_report_arena_violation(prog, is_write,
+		__bpf_prog_report_arena_violation(prog, arena_typed(base), is_write,
 						  page_addr - kbase, fault_ip, false, &caller);
 	else if (__ratelimit(&rs))
-		printk_deferred(KERN_ERR "BPF arena %u: %s fault at offset 0x%lx, IP %pS\n",
-				arena->map.id, is_write ? "WRITE" : "READ",
-				page_addr - kbase, (void *)fault_ip);
+		printk_deferred(KERN_ERR "BPF arena %u: %s fault at offset 0x%lx%s%s, IP %pS\n",
+				arena->map.id, is_write ? "WRITE" : "READ", page_addr - kbase,
+				arena_typed(base) ? " in the typed arena of struct " : "",
+				typed_struct_name(arena_typed(base)), (void *)fault_ip);
 	handled = true;
 out:
 	rcu_read_unlock();
@@ -1975,6 +1988,6 @@ unsigned long bpf_arena_fault(bool write, unsigned long addr, unsigned long faul
 	if (prog && unwinds)
 		pad = prog->aux->fault_pad;
 	if (prog)
-		__bpf_prog_report_arena_violation(prog, write, addr, fault_ip, pad != end, NULL);
+		__bpf_prog_report_arena_violation(prog, NULL, write, addr, fault_ip, pad != end, NULL);
 	return pad;
 }
