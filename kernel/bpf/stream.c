@@ -592,6 +592,20 @@ int bpf_stream_stage_commit(struct bpf_stream_stage *ss, struct bpf_prog *prog,
 	return 0;
 }
 
+/* Move the text of @src to the end of @ss */
+void bpf_stream_stage_append(struct bpf_stream_stage *ss, struct bpf_stream_stage *src)
+{
+	struct llist_node *head = llist_del_all(&src->log), *tail = head;
+
+	if (!head)
+		return;
+	while (llist_next(tail))
+		tail = llist_next(tail);
+	llist_add_batch(head, tail, &ss->log);
+	ss->len += src->len;
+	src->len = 0;
+}
+
 struct dump_stack_ctx {
 	struct bpf_stream_stage *ss;
 	int err;

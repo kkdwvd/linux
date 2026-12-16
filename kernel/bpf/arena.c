@@ -1399,11 +1399,16 @@ static int __init kfunc_init(void)
 }
 late_initcall(kfunc_init);
 
+/*
+ * With @caller, kernel code that the program called faulted: cancel the
+ * call if it can be, after the dump of the stack, which shows the call only
+ * until then.
+ */
 static void __bpf_prog_report_arena_violation(struct bpf_prog *prog, bool write,
 					      unsigned long addr, unsigned long fault_ip,
-					      bool unwound)
+					      bool unwound, const struct bpf_arena_caller *caller)
 {
-	struct bpf_stream_stage ss;
+	struct bpf_stream_stage ss, dump;
 	u64 user_vm_start;
 
 	/* Use main prog for stream access */
@@ -1412,18 +1417,26 @@ static void __bpf_prog_report_arena_violation(struct bpf_prog *prog, bool write,
 	user_vm_start = bpf_arena_get_user_vm_start(prog->aux->arena);
 	addr += clear_lo32(user_vm_start);
 
+	bpf_stream_stage_init(&dump);
+	if (bpf_stream_has_room(prog, BPF_STDERR))
+		bpf_stream_dump_stack(dump);
+	if (caller)
+		unwound = bpf_prog_cancel_arena_caller(caller);
+
 	bpf_stream_stage(ss, prog, BPF_STDERR, ({
 		bpf_stream_printk(ss, "ERROR: Arena %s access at unmapped address 0x%lx%s\n",
 				  write ? "WRITE" : "READ", addr,
 				  unwound ? ". The program is unwound" : "");
-		bpf_stream_dump_stack(ss);
+		bpf_stream_stage_append(&ss, &dump);
 	}));
+	bpf_stream_stage_free(&dump);
 }
 
 bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned long fault_ip)
 {
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
 				     DEFAULT_RATELIMIT_BURST);
+	struct bpf_arena_caller caller;
 	struct latch_tree_node *node;
 	struct bpf_arena *arena;
 	struct bpf_prog *prog;
@@ -1451,9 +1464,14 @@ bool bpf_arena_handle_page_fault(unsigned long addr, bool is_write, unsigned lon
 			    apply_range_set_scratch_cb, arena->scratch_page);
 	flush_vmap_cache(page_addr, PAGE_SIZE);
 
-	if (prog && prog->aux->arena == arena)
+	/*
+	 * Kernel code now works on scratch memory. Cancel the program that it
+	 * runs for when the code returns, if the program can be cancelled there.
+	 */
+	prog = bpf_prog_find_arena_caller(arena, &caller);
+	if (prog)
 		__bpf_prog_report_arena_violation(prog, is_write,
-						  page_addr - kbase, fault_ip, false);
+						  page_addr - kbase, fault_ip, false, &caller);
 	else if (__ratelimit(&rs))
 		printk_deferred(KERN_ERR "BPF arena %u: %s fault at offset 0x%lx, IP %pS\n",
 				arena->map.id, is_write ? "WRITE" : "READ",
@@ -1487,6 +1505,6 @@ unsigned long bpf_arena_fault(bool write, unsigned long addr, unsigned long faul
 	if (prog && unwinds)
 		pad = prog->aux->fault_pad;
 	if (prog)
-		__bpf_prog_report_arena_violation(prog, write, addr, fault_ip, pad != end);
+		__bpf_prog_report_arena_violation(prog, write, addr, fault_ip, pad != end, NULL);
 	return pad;
 }

@@ -4186,6 +4186,19 @@ bool __weak bpf_jit_supports_timed_may_goto(void)
 	return false;
 }
 
+/*
+ * Kernel code faulted in arena, and arch_bpf_stack_walk() reported @ret_addr, @sp and @bp for a
+ * frame of a program that uses the arena. If the program made a call with an arena pointer there,
+ * whose cancel_goto has BPF_CANCEL_GOTO_ARENA, make the call return to its landing pad, the target
+ * of the cancel_goto, and return true. Otherwise change nothing and return false, also if the
+ * program was interrupted there instead of making a call. The default refuses, and the fault is
+ * then only reported.
+ */
+bool __weak bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp)
+{
+	return false;
+}
+
 bool __weak bpf_jit_supports_may_goto_insn(void)
 {
 	return false;
@@ -4509,6 +4522,49 @@ static struct bpf_prog *find_from_stack(struct bpf_prog *prog)
 struct bpf_prog *bpf_prog_find_from_stack(void)
 {
 	return find_from_stack(NULL);
+}
+
+static bool arena_caller_cb(void *cookie, u64 ip, u64 sp, u64 bp)
+{
+	struct bpf_arena_caller *caller = cookie;
+	struct bpf_prog *prog;
+
+	if (ip >= (u64)__softirqentry_text_start && ip < (u64)__softirqentry_text_end)
+		caller->softirq = true;
+	scoped_guard(rcu)
+		prog = bpf_prog_ksym_find(ip);
+	/* kernel code, a trampoline, or a program that has nothing to do with the arena */
+	if (!prog || prog->aux->arena != caller->arena)
+		return true;
+	*caller = (struct bpf_arena_caller){ caller->arena, prog, ip, sp, bp, caller->softirq };
+	return false;
+}
+
+/*
+ * Kernel code faulted in @arena. Find the program it runs for: the innermost one in the stack that
+ * uses the arena. There may be none, and other programs may be in the stack, since kernel code also
+ * follows pointers into arena that it has stored. @caller records the frame of the program for
+ * bpf_prog_cancel_arena_caller().
+ */
+struct bpf_prog *bpf_prog_find_arena_caller(struct bpf_arena *arena,
+					    struct bpf_arena_caller *caller)
+{
+	*caller = (struct bpf_arena_caller){ arena };
+	arch_bpf_stack_walk(arena_caller_cb, caller);
+	return caller->prog;
+}
+
+/*
+ * Cancel the program that bpf_prog_find_arena_caller() found when the kernel code returns to it, if
+ * the call can be cancelled, and return whether it is. The frame must not change in between.
+ *
+ * The code that faulted does not run for the program if it runs in a softirq that kernel code
+ * under the program let run, with local_bh_enable() for example. On PREEMPT_RT such a softirq runs
+ * on the stack of the task, right above the call.
+ */
+bool bpf_prog_cancel_arena_caller(const struct bpf_arena_caller *caller)
+{
+	return !caller->softirq && bpf_arch_cancel_caller(caller->ip, caller->sp, caller->bp);
 }
 
 /* The code of @prog runs. For which entry? It's the owner if there is none in the stack */

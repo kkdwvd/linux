@@ -4573,6 +4573,7 @@ int bpf_stream_stage_printk(struct bpf_stream_stage *ss, const char *fmt, ...);
 int bpf_stream_stage_commit(struct bpf_stream_stage *ss, struct bpf_prog *prog,
 			    enum bpf_stream_id stream_id);
 int bpf_stream_stage_dump_stack(struct bpf_stream_stage *ss);
+void bpf_stream_stage_append(struct bpf_stream_stage *ss, struct bpf_stream_stage *src);
 
 #define bpf_stream_printk(ss, ...) bpf_stream_stage_printk(&ss, __VA_ARGS__)
 #define bpf_stream_dump_stack(ss) bpf_stream_stage_dump_stack(&ss)
@@ -4625,6 +4626,17 @@ void bpf_get_linfo_source(struct btf *btf, const struct bpf_line_info *linfo,
 int bpf_prog_get_file_line(struct bpf_prog *prog, unsigned long ip, const char **filep,
 			   const char **linep, int *nump);
 struct bpf_prog *bpf_prog_find_from_stack(void);
+
+struct bpf_arena_caller {
+	struct bpf_arena *arena;
+	struct bpf_prog *prog;
+	u64 ip, sp, bp;
+	bool softirq;	/* the walk passed the entry of a softirq before the program */
+};
+
+struct bpf_prog *bpf_prog_find_arena_caller(struct bpf_arena *arena,
+					    struct bpf_arena_caller *caller);
+bool bpf_prog_cancel_arena_caller(const struct bpf_arena_caller *caller);
 struct bpf_prog *bpf_prog_find_main(const struct bpf_prog *prog);
 
 int bpf_insn_array_init(struct bpf_map *map, const struct bpf_prog *prog);
