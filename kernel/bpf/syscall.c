@@ -494,10 +494,9 @@ static void bpf_map_save_memcg(struct bpf_map *map)
 		map->objcg = get_obj_cgroup_from_current();
 }
 
-static void bpf_map_release_memcg(struct bpf_map *map)
+static struct obj_cgroup *bpf_map_objcg(const struct bpf_map *map)
 {
-	if (map->objcg)
-		obj_cgroup_put(map->objcg);
+	return map->objcg;
 }
 
 static struct mem_cgroup *bpf_map_get_memcg(const struct bpf_map *map)
@@ -591,8 +590,9 @@ static void bpf_map_save_memcg(struct bpf_map *map)
 {
 }
 
-static void bpf_map_release_memcg(struct bpf_map *map)
+static struct obj_cgroup *bpf_map_objcg(const struct bpf_map *map)
 {
+	return NULL;
 }
 #endif
 
@@ -926,11 +926,14 @@ static void bpf_map_free(struct bpf_map *map)
 static void bpf_map_free_deferred(struct work_struct *work)
 {
 	struct bpf_map *map = container_of(work, struct bpf_map, work);
+	struct obj_cgroup *objcg = bpf_map_objcg(map);
 
 	security_bpf_map_free(map);
-	bpf_map_release_memcg(map);
 	bpf_map_owner_free(map);
+	/* map_free() can wait for work that charges allocations to the map's memcg. */
 	bpf_map_free(map);
+	if (objcg)
+		obj_cgroup_put(objcg);
 }
 
 static void bpf_map_put_uref(struct bpf_map *map)
