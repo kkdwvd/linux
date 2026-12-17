@@ -16,13 +16,16 @@
 #include <linux/filter.h>
 #include <linux/memory.h>
 #include <linux/printk.h>
+#include <linux/scs.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include <asm/asm-extable.h>
 #include <asm/byteorder.h>
 #include <asm/cpufeature.h>
 #include <asm/debug-monitors.h>
 #include <asm/insn.h>
+#include <asm/stacktrace.h>
 #include <asm/text-patching.h>
 
 #include "bpf_jit.h"
@@ -104,6 +107,7 @@ struct jit_ctx {
 	bool priv_sp_used;
 	bool write;
 	unsigned long *tb;
+	unsigned long *thunk;	/* calls through bpf_arena_call_thunk, see emit_func_call() */
 };
 
 struct bpf_plt {
@@ -1170,6 +1174,20 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf, void *cfi_st
 	return 0;
 }
 
+/*
+ * How far A64_SP is below A64_FP in the body, where the calls are, see the
+ * stack layout in build_prologue(). In a short frame both point to the frame
+ * record.
+ */
+static int call_sp_off(const struct jit_ctx *ctx)
+{
+	if (ctx->short_frame)
+		return 0;
+	/* the tail call counter, the callee saved registers, the stack, the stack arguments */
+	return 16 + round_up(ctx->nr_used_callee_reg, 2) * 8 +
+	       (ctx->priv_sp_used ? 0 : ctx->stack_size) + ctx->stack_arg_size;
+}
+
 static int emit_bpf_tail_call(struct jit_ctx *ctx)
 {
 	/* bpf_tail_call(void *prog_ctx, struct bpf_array *array, u64 index) */
@@ -1991,13 +2009,18 @@ static bool goto_has_landing(const struct bpf_prog *prog, const struct bpf_insn 
  *
  * The cancel_goto after a call with an arena pointer, BPF_CANCEL_GOTO_ARENA,
  * has its entry at ret_addr - 3, so that only bpf_arch_cancel_caller() finds
- * it.
+ * it. Its entry also holds in .data how far SP is below FP at the call, which
+ * the kernel needs to sign a new return address for the call, see
+ * bpf_arch_cancel_caller(). That is a multiple of 16, and ARENA_THUNK is set
+ * in it when the call goes through bpf_arena_call_thunk().
  */
 #define UNWIND_EXKEY	1
 #define CANCEL_EXKEY	2
 #define ARENA_EXKEY	3
 
-static int add_unwind_exentry(struct jit_ctx *ctx, int ret_addr, int target, int key)
+#define ARENA_THUNK	1
+
+static int add_unwind_exentry(struct jit_ctx *ctx, int ret_addr, int target, int key, int data)
 {
 	struct exception_table_entry *ex;
 	off_t ins_offset;
@@ -2020,6 +2043,7 @@ static int add_unwind_exentry(struct jit_ctx *ctx, int ret_addr, int target, int
 	ex->insn = ins_offset;
 	ex->fixup = (target - ret_addr) * AARCH64_INSN_SIZE;
 	ex->type = EX_TYPE_BPF;
+	ex->data = data;
 
 	ctx->exentry_idx++;
 	return 0;
@@ -2037,12 +2061,16 @@ static int add_goto_exentry(struct jit_ctx *ctx, const struct bpf_insn *insn, in
 	int target = ctx->offset[i + 1 + bpf_jmp_offset(insn)];
 	int key = !bpf_is_cancel_goto(insn) ? UNWIND_EXKEY :
 		  insn->off == BPF_CANCEL_GOTO_ARENA ? ARENA_EXKEY : CANCEL_EXKEY;
+	int data = 0;
 
 	if (goto_has_landing(ctx->prog, insn)) {
 		*landing = ctx->exentry_idx;
 		target = ret_addr;
 	}
-	return add_unwind_exentry(ctx, ret_addr, target, key);
+	if (key == ARENA_EXKEY)
+		data = call_sp_off(ctx) |
+		       (test_bit(pad_goto_call(insn) - ctx->prog->insnsi, ctx->thunk) ? ARENA_THUNK : 0);
+	return add_unwind_exentry(ctx, ret_addr, target, key, data);
 }
 
 /*
@@ -2167,6 +2195,23 @@ u64 bpf_fault_unwind_target(u64 end)
 	return e ? end + e->fixup : end;
 }
 
+/* The top of the stack of the task or of this CPU that @addr is on, or 0 */
+static unsigned long stack_top(unsigned long addr)
+{
+	struct stack_info stacks[] = {
+		stackinfo_get_task(current),
+		stackinfo_get_irq(),
+		stackinfo_get_sdei_normal(),
+		stackinfo_get_sdei_critical(),
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(stacks); i++)
+		if (stackinfo_on_stack(&stacks[i], addr, sizeof(long)))
+			return stacks[i].high;
+	return 0;
+}
+
 /*
  * unwind_exit calls this with the signed LR of its frame. Return the offset
  * that the epilogue adds to LR after it has authenticated it.
@@ -2187,6 +2232,221 @@ static notrace long bpf_cancel_fixup(u64 lr)
 	return unwind_target(ret_addr, CANCEL_EXKEY, _RET_IP_) - ret_addr;
 }
 NOKPROBE_SYMBOL(bpf_cancel_fixup);
+
+/*
+ * BPF code called a kernel function, and the exception that is being handled
+ * interrupted that function or a function it called. The return address of
+ * the call is in one of these places:
+ *
+ *  - in the frame record of the called function, signed, or in that of
+ *    bpf_arena_call_thunk(), see emit_func_call().
+ *  - in x30, which the exception saved, while the called function has not
+ *    saved it in its frame record, which a leaf function never does.
+ *
+ * A tracer of the function may have put its trampoline there and saved the
+ * address in a tracer entry, see bpf_ret_addr_word(). arch_bpf_stack_walk()
+ * reports the frames from the exception outwards, each with where its pc was
+ * read from.
+ */
+struct arena_ret_walk {
+	u64 ret_addr;
+	struct pt_regs *regs;	/* registers saved by the exception */
+	unsigned long stack;	/* the top of the stack that @regs are on */
+	int frames;		/* frames reported since the exception */
+	unsigned long *word;	/* word that @ret_addr was read from */
+	u64 fp;			/* frame pointer reported with @ret_addr */
+};
+
+static bool arena_ret_walk(void *cookie, u64 ip, u64 sp, u64 bp)
+{
+	struct arena_ret_walk *w = cookie;
+	unsigned long *word = (unsigned long *)(sp & ~1UL);
+
+	/* Skip the fault handler. BPF code that the fault interrupted made no call. */
+	if (!w->regs) {
+		if (!(sp & 1))
+			return true;
+		w->regs = container_of((u64 *)word, struct pt_regs, pc);
+		w->stack = stack_top((unsigned long)w->regs);
+		return w->stack && !is_bpf_text_address(ip);
+	}
+	/*
+	 * Another exception came in between, or the walk leaves the stack of the
+	 * fault without one. An SDEI event does that: it pushes a plain frame
+	 * record on its own stack, and the code that it interrupted can run on
+	 * any other.
+	 */
+	if (!word || (sp & 1) || stack_top((unsigned long)word) != w->stack)
+		return false;
+	w->frames++;
+	if (ip == w->ret_addr) {
+		w->word = word;
+		w->fp = bp;
+		return false;
+	}
+	/* stop at other BPF code */
+	return !is_bpf_text_address(ip);
+}
+
+/*
+ * With the shadow call stack, a function that saves x30 in its frame record
+ * also pushes it there, signed like the frame record or not, see
+ * bpf_ret_scs_new(). Return the address of the copy of @old, the return
+ * address in the frame record of the called function, or NULL. The copy is
+ * among the words below the x18 that the exception saved, one for each frame
+ * at most, since assembly functions push nothing. No function in between
+ * returns to BPF code, so the first match is the copy. The words are read with
+ * get_kernel_nofault(), since KASAN poisons the shadow call stack.
+ */
+static unsigned long *scs_ret_addr_copy(const struct arena_ret_walk *w, unsigned long old)
+{
+	unsigned long *scs = (unsigned long *)w->regs->regs[18], copy;
+	int i;
+
+	for (i = 1; i <= w->frames; i++)
+		if (!get_kernel_nofault(copy, scs - i) &&
+		    (copy == old || copy == ptrauth_strip_kernel_insn_pac(old)))
+			return scs - i;
+	return NULL;
+}
+
+/*
+ * The called function signed the return address @old in its frame record and
+ * pushed a copy of it, @copy, to the shadow call stack. When the frame record
+ * gets @new, which is @target signed, return what the copy has to get, or 0 if
+ * that is not certain.
+ *
+ * gcc and clang from 21.1 on sign x30 before they push it, so the copy is the
+ * signed word of the frame record. Older clang pushes x30 first and returns to
+ * the unsigned copy. A clang 21.0 snapshot can do either: there the old copy
+ * shows which, unless signing left the address unchanged.
+ */
+static unsigned long bpf_ret_scs_new(unsigned long copy, unsigned long old,
+				     unsigned long new, unsigned long target)
+{
+	unsigned long plain = ptrauth_strip_kernel_insn_pac(old);
+	bool signs_first = IS_ENABLED(CONFIG_CC_IS_GCC) || CONFIG_CLANG_VERSION >= 210100;
+
+	if (IS_ENABLED(CONFIG_CC_IS_CLANG) && CONFIG_CLANG_VERSION / 100 == 2100) {
+		if (old == plain && new != target)
+			return 0;
+		signs_first = copy == old;
+	}
+	if (copy != (signs_first ? old : plain))
+		return 0;
+	return signs_first ? new : target;
+}
+
+/* Sign @addr like paciasp at the entry of a function, where SP is @sp */
+static unsigned long bpf_ret_sign(unsigned long addr, unsigned long sp)
+{
+#ifdef CONFIG_ARM64_PTR_AUTH_KERNEL
+	register unsigned long x17 asm("x17") = addr;
+	register unsigned long x16 asm("x16") = sp;
+
+	/* a hint, which does nothing without pointer authentication */
+	asm("pacia1716" : "+r"(x17) : "r"(x16));
+	return x17;
+#else
+	return addr;
+#endif
+}
+
+/*
+ * Is @addr the landing pad of an ARENA_EXKEY entry of its program? Then an
+ * earlier fault in the call has made the call return there already. Only these
+ * entries are 3 bytes before an insn.
+ */
+static bool is_arena_landing(unsigned long addr)
+{
+	const struct exception_table_entry *e;
+	struct bpf_prog *prog;
+	unsigned long insn;
+	int i;
+
+	guard(rcu)();
+	prog = bpf_prog_ksym_find(addr);
+	for (i = 0; prog && i < prog->aux->num_exentries; i++) {
+		e = &prog->aux->extable[i];
+		insn = (unsigned long)&e->insn + e->insn;
+		if (insn % AARCH64_INSN_SIZE == AARCH64_INSN_SIZE - ARENA_EXKEY &&
+		    insn + ARENA_EXKEY + e->fixup == addr)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Kernel code faulted in arena, and arch_bpf_stack_walk() found a frame of a
+ * program that uses the arena, with the return address @ret_addr and the frame
+ * pointer @bp. If the program made a call with an arena pointer there, make the
+ * call return to its landing pad and return true. Return true too if the call
+ * returns to its landing pad already.
+ *
+ * Return false and change nothing if the code that faulted does not run under
+ * that call, see arena_ret_walk(), if the return address is in the x30 that
+ * the exception saved, or if it is not certain where the called code keeps its
+ * return address.
+ */
+bool bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp)
+{
+	const struct exception_table_entry *e = search_bpf_extables(ret_addr - ARENA_EXKEY);
+	bool again = !e && is_arena_landing(ret_addr);
+	struct arena_ret_walk w = { .ret_addr = ret_addr };
+	unsigned long target, old, new, copy, call_sp, *scs, *word;
+
+	if (!e && !again)
+		return false;
+	arch_bpf_stack_walk(arena_ret_walk, &w);
+	/*
+	 * x30, which the exception saved, is read to find the innermost program,
+	 * and never written: a function that has a frame may keep anything in x30.
+	 */
+	if (!w.word || w.fp != bp || w.word == (unsigned long *)&w.regs->regs[30])
+		return false;
+	if (again)
+		return true;
+	target = ret_addr + e->fixup;
+
+	/*
+	 * Where a tracer has put its trampoline, write its tracer entry, which
+	 * holds the address unsigned, and leave the frame record and the shadow
+	 * call stack alone.
+	 */
+	old = READ_ONCE_NOCHECK(*w.word);
+	word = bpf_ret_addr_word(w.word, ptrauth_strip_kernel_insn_pac(old), bp, ret_addr);
+	if (!word)
+		return false;
+	if (word != w.word) {
+		WRITE_ONCE(*word, target);
+		return true;
+	}
+
+	/*
+	 * paciasp signed the saved address with SP at the entry of the called
+	 * function, or of bpf_arena_call_thunk(), which is SP of the BPF code at
+	 * the call, e->data below the frame record of the BPF code. Sign the new
+	 * one the same way, after checking that the old one matches that SP.
+	 */
+	call_sp = bp - (e->data & ~ARENA_THUNK);
+	if (old != bpf_ret_sign(ret_addr, call_sp))
+		return false;
+	new = bpf_ret_sign(target, call_sp);
+
+	/* The epilogue returns to the copy on the shadow call stack. The thunk pushes none. */
+	if (scs_is_enabled() && !(e->data & ARENA_THUNK)) {
+		scs = scs_ret_addr_copy(&w, old);
+		if (!scs || get_kernel_nofault(copy, scs))
+			return false;
+		copy = bpf_ret_scs_new(copy, old, new, target);
+		if (!copy)
+			return false;
+		/* written in assembly, because KASAN poisons the shadow call stack */
+		asm volatile("str %0, [%1]" : : "r"(copy), "r"(scs) : "memory");
+	}
+	WRITE_ONCE(*w.word, new);
+	return true;
+}
 
 /*
  * unwind_exit, cancel_exit: return to the pad. LR in the frame record is
@@ -2332,6 +2592,104 @@ static void emit_kfunc_arg_moves(struct jit_ctx *ctx, const struct btf_func_mode
 		else if (reg != dst)
 			emit(A64_MOV(1, dst, reg), ctx);
 	}
+}
+
+void bpf_arena_call_thunk(void);
+
+/* Whether @call is a call with an arena pointer, see BPF_CANCEL_GOTO_ARENA */
+static bool is_arena_call(const struct bpf_prog *prog, const struct bpf_insn *call)
+{
+	const struct bpf_insn *insn = call + 1, *end = prog->insnsi + prog->len;
+
+	if (insn < end && bpf_is_unwind_goto(insn))
+		insn++;
+	return insn < end && bpf_is_cancel_goto(insn) && insn->off == BPF_CANCEL_GOTO_ARENA;
+}
+
+/* Whether a call of a function with the model @fm passes arguments on the stack */
+static bool has_stack_args(const struct btf_func_model *fm)
+{
+	u8 pos_of_slot[MAX_BPF_FUNC_ARG_SLOTS];
+	u32 i, n = bpf_jit_place_args(&arm64_arg_abi, fm, pos_of_slot);
+
+	for (i = 0; i < n; i++)
+		if (a64_arg_on_stack(pos_of_slot[i]))
+			return true;
+	return false;
+}
+
+/*
+ * Whether @insn, which follows @prev at the entry of a function, can come
+ * before the function saves x30 in its frame record: it cannot fault in arena,
+ * and x30 still holds the return address after it.
+ */
+static bool insn_before_frame(u32 insn, u32 prev)
+{
+	if (aarch64_insn_is_bti(insn) || aarch64_insn_is_nop(insn) ||
+	    insn == aarch64_insn_gen_hint(AARCH64_INSN_HINT_PACIASP) ||
+	    insn == aarch64_insn_gen_hint(AARCH64_INSN_HINT_PACIBSP))
+		return true;
+	/* the patch site of ftrace: mov x9, x30; bl <tracer> */
+	if (insn == 0xaa1e03e9 || (prev == 0xaa1e03e9 && aarch64_insn_is_bl(insn)))
+		return true;
+	/* sub sp, sp, #imm, and the push to the shadow call stack: str x30, [x18], #8 */
+	return (insn & ~GENMASK(22, 10)) == 0xd10003ff || insn == 0xf800865e;
+}
+
+/*
+ * Whether the function at @addr saves x30 in its frame record before it can
+ * fault in arena, judged by its first insns. This only decides how the JIT
+ * calls the function, see emit_func_call().
+ */
+static bool saves_lr_first(unsigned long addr)
+{
+	u32 insn, prev = 0;
+	int i;
+
+	if (!core_kernel_text(addr) && !is_module_text_address(addr))
+		return false;
+	for (i = 0; i < 8; i++, prev = insn) {
+		if (aarch64_insn_read((void *)addr + i * AARCH64_INSN_SIZE, &insn))
+			return false;
+		/* stp x29, x30, [sp, #imm]! or stp x29, x30, [sp, #imm] */
+		if ((insn & ~(GENMASK(21, 15) | BIT(23))) == 0xa9007bfd)
+			return true;
+		if (!insn_before_frame(insn, prev))
+			return false;
+	}
+	return false;
+}
+
+/*
+ * Call the function at @func_addr for @insn, with the model @fm for a kfunc.
+ * bpf_arch_cancel_caller() cancels a call with an arena pointer through
+ * a frame record that holds its return address, and never through x30, which
+ * a function that has saved it can use for anything. So if the callee may fault
+ * before it saves x30 in its own frame record, call it through
+ * bpf_arena_call_thunk(), whose frame record holds the return address, with the
+ * callee in x16:
+ *
+ *   movn x16, ...; movk x16, ..., lsl #16; movk x16, ..., lsl #32
+ *   bl bpf_arena_call_thunk		or 'mov x10, #bpf_arena_call_thunk; blr x10'
+ *
+ * The frame of the thunk would move arguments on the stack, so such a call is
+ * made directly, and it can be cancelled only if the callee has saved x30 by
+ * the time it faults. The first pass decides for all passes, since the insns of
+ * the callee can change in between, under a kprobe for example.
+ */
+static void emit_func_call(const struct bpf_insn *insn, const struct btf_func_model *fm,
+			   u64 func_addr, struct jit_ctx *ctx)
+{
+	int i = insn - ctx->prog->insnsi;
+
+	if (!ctx->image && is_arena_call(ctx->prog, insn) && !(fm && has_stack_args(fm)) &&
+	    !saves_lr_first(func_addr))
+		__set_bit(i, ctx->thunk);
+	if (test_bit(i, ctx->thunk)) {
+		emit_addr_mov_i64(A64_R(16), func_addr, ctx);
+		func_addr = (u64)bpf_arena_call_thunk;
+	}
+	emit_call(func_addr, ctx);
 }
 
 /* JITs an eBPF instruction.
@@ -2763,6 +3121,7 @@ emit_cond_jmp:
 	/* function call */
 	case BPF_JMP | BPF_CALL:
 	{
+		const struct btf_func_model *fm = NULL;
 		const u8 r0 = bpf2a64[BPF_REG_0];
 		bool func_addr_fixed;
 		u64 func_addr;
@@ -2794,8 +3153,6 @@ emit_cond_jmp:
 		if (ret < 0)
 			return ret;
 		if (insn->src_reg == BPF_PSEUDO_KFUNC_CALL) {
-			const struct btf_func_model *fm;
-
 			fm = bpf_jit_find_kfunc_model(ctx->prog, insn);
 			if (!fm)
 				return -EINVAL;
@@ -2804,7 +3161,7 @@ emit_cond_jmp:
 				return ret;
 			emit_kfunc_arg_moves(ctx, fm);
 		}
-		emit_call(func_addr, ctx);
+		emit_func_call(insn, fm, func_addr, ctx);
 		emit_after_call(insn, ctx);
 		break;
 	}
@@ -3237,6 +3594,9 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
 	ctx.tb = kvzalloc_objs(unsigned long, BITS_TO_LONGS(prog->len));
 	if (ctx.tb == NULL)
 		goto out_off;
+	ctx.thunk = kvzalloc_objs(unsigned long, BITS_TO_LONGS(prog->len));
+	if (ctx.thunk == NULL)
+		goto out_off;
 
 	for (i = 1; i < prog->len; i++)
 		if (bpf_is_pad_goto(&prog->insnsi[i]) &&
@@ -3409,6 +3769,7 @@ out_off:
 		}
 		kvfree(ctx.offset);
 		kvfree(ctx.tb);
+		kvfree(ctx.thunk);
 		kvfree(ctx.landing_ex);
 out_priv_stack:
 		kfree(jit_data);
@@ -4508,6 +4869,7 @@ void bpf_jit_free(struct bpf_prog *prog)
 			bpf_jit_binary_pack_finalize(jit_data->ro_header, jit_data->header);
 			kvfree(jit_data->ctx.offset);
 			kvfree(jit_data->ctx.tb);
+			kvfree(jit_data->ctx.thunk);
 			kvfree(jit_data->ctx.landing_ex);
 			kfree(jit_data);
 		}
