@@ -2234,6 +2234,23 @@ static notrace long bpf_cancel_fixup(u64 lr)
 NOKPROBE_SYMBOL(bpf_cancel_fixup);
 
 /*
+ * A trampoline that runs for a traced function first pushes a frame record for
+ * the caller of the function, with the return address that the patched entry
+ * of the function passed in x9, and then one for the function itself. Its
+ * epilogue returns to the address in the first record. The function had not
+ * signed anything yet, so the address is unsigned.
+ *
+ * Return where that address is, given the frame pointer of the trampoline.
+ */
+static unsigned long *tramp_ret_addr_ptr(unsigned long fp)
+{
+	struct frame_record *record = (struct frame_record *)fp;
+
+	/* the frame pointer points to the second record, the first is right above */
+	return (unsigned long *)&record[1].lr;
+}
+
+/*
  * BPF code called a kernel function, and the exception that is being handled
  * interrupted that function or a function it called. The return address of
  * the call is in one of these places:
@@ -2242,6 +2259,8 @@ NOKPROBE_SYMBOL(bpf_cancel_fixup);
  *    bpf_arena_call_thunk(), see emit_func_call().
  *  - in x30, which the exception saved, while the called function has not
  *    saved it in its frame record, which a leaf function never does.
+ *  - in the first frame record of an fexit or fmod_ret trampoline of the
+ *    function, see tramp_ret_addr_ptr().
  *
  * A tracer of the function may have put its trampoline there and saved the
  * address in a tracer entry, see bpf_ret_addr_word(). arch_bpf_stack_walk()
@@ -2253,9 +2272,17 @@ struct arena_ret_walk {
 	struct pt_regs *regs;	/* registers saved by the exception */
 	unsigned long stack;	/* the top of the stack that @regs are on */
 	int frames;		/* frames reported since the exception */
+	unsigned long *tramp;	/* where the last trampoline keeps its return address */
 	unsigned long *word;	/* word that @ret_addr was read from */
 	u64 fp;			/* frame pointer reported with @ret_addr */
 };
+
+/* Is @pc in a BPF program, rather than in a trampoline? */
+static bool in_bpf_prog(unsigned long pc)
+{
+	guard(rcu)();
+	return bpf_prog_ksym_find(pc);
+}
 
 static bool arena_ret_walk(void *cookie, u64 ip, u64 sp, u64 bp)
 {
@@ -2284,8 +2311,13 @@ static bool arena_ret_walk(void *cookie, u64 ip, u64 sp, u64 bp)
 		w->fp = bp;
 		return false;
 	}
-	/* stop at other BPF code */
-	return !is_bpf_text_address(ip);
+	if (!is_bpf_text_address(ip))
+		return true;
+	/* stop at a BPF program, go on through a trampoline */
+	if (in_bpf_prog(ip))
+		return false;
+	w->tramp = tramp_ret_addr_ptr(bp);
+	return true;
 }
 
 /*
@@ -2294,9 +2326,10 @@ static bool arena_ret_walk(void *cookie, u64 ip, u64 sp, u64 bp)
  * bpf_ret_scs_new(). Return the address of the copy of @old, the return
  * address in the frame record of the called function, or NULL. The copy is
  * among the words below the x18 that the exception saved, one for each frame
- * at most, since assembly functions push nothing. No function in between
- * returns to BPF code, so the first match is the copy. The words are read with
- * get_kernel_nofault(), since KASAN poisons the shadow call stack.
+ * at most, since assembly functions and trampolines push nothing. No function
+ * in between returns to BPF code, so the first match is the copy. The words
+ * are read with get_kernel_nofault(), since KASAN poisons the shadow call
+ * stack.
  */
 static unsigned long *scs_ret_addr_copy(const struct arena_ret_walk *w, unsigned long old)
 {
@@ -2394,6 +2427,7 @@ bool bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp)
 	bool again = !e && is_arena_landing(ret_addr);
 	struct arena_ret_walk w = { .ret_addr = ret_addr };
 	unsigned long target, old, new, copy, call_sp, *scs, *word;
+	bool plain;
 
 	if (!e && !again)
 		return false;
@@ -2409,15 +2443,17 @@ bool bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp)
 	target = ret_addr + e->fixup;
 
 	/*
-	 * Where a tracer has put its trampoline, write its tracer entry, which
-	 * holds the address unsigned, and leave the frame record and the shadow
-	 * call stack alone.
+	 * The word of a trampoline holds the address unsigned. Where a tracer
+	 * has put its trampoline, write its tracer entry, which is unsigned too,
+	 * and leave the frame record and the shadow call stack alone.
 	 */
+	plain = w.word == w.tramp;
 	old = READ_ONCE_NOCHECK(*w.word);
-	word = bpf_ret_addr_word(w.word, ptrauth_strip_kernel_insn_pac(old), bp, ret_addr);
+	word = bpf_ret_addr_word(w.word, plain ? old : ptrauth_strip_kernel_insn_pac(old), bp,
+				 ret_addr);
 	if (!word)
 		return false;
-	if (word != w.word) {
+	if (plain || word != w.word) {
 		WRITE_ONCE(*word, target);
 		return true;
 	}
@@ -4321,7 +4357,7 @@ static int prepare_trampoline(struct jit_ctx *ctx, struct bpf_tramp_image *im,
 
 	/* x9 is not set for struct_ops */
 	if (!is_struct_ops) {
-		/* frame for parent function */
+		/* frame for parent function, see tramp_ret_addr_ptr() */
 		emit(A64_PUSH(A64_FP, A64_R(9), A64_SP), ctx);
 		emit(A64_MOV(1, A64_FP, A64_SP), ctx);
 	}
