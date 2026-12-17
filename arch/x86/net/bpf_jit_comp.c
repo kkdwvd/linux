@@ -2462,6 +2462,9 @@ static void adjust_cmp_imm(u32 *op, s32 *imm)
  * The cancel_goto after a call with an arena pointer, BPF_CANCEL_GOTO_ARENA,
  * has its entry at ret_addr - 3, so that only bpf_arch_cancel_caller() finds
  * it. Such a call is a direct call of 5 bytes.
+ *
+ * The data field of each of these entries has the key in its imm bits, see
+ * is_arena_landing().
  */
 #define UNWIND_EXKEY	1
 #define CANCEL_EXKEY	2
@@ -2503,7 +2506,7 @@ static int add_unwind_exentry(struct bpf_prog *prog, u8 *image, u8 *rw_image, in
 	}
 	rw->insn = delta;
 	rw->fixup = target - ret_addr;
-	rw->data = EX_TYPE_BPF;
+	rw->data = EX_TYPE_BPF | EX_DATA_IMM(key);
 	return 0;
 }
 
@@ -5906,6 +5909,42 @@ bool bpf_jit_supports_local_atomics(void)
 	return true;
 }
 
+#if defined(CONFIG_UNWINDER_ORC)
+/*
+ * Return the return address of the current frame of @state, or 0. The unwinder recovers an
+ * address that tracers replaced only for some orders of the tracers, and otherwise stops at a
+ * trampoline. Recover it with bpf_ret_addr_recover(), and point the unwinder at it, so that it
+ * finds the next frame.
+ */
+static unsigned long bpf_unwind_ret_addr(struct unwind_state *state)
+{
+	unsigned long addr = unwind_get_return_address(state);
+
+	if (addr && !state->regs) {
+		addr = bpf_ret_addr_recover(addr, (unsigned long)unwind_get_return_address_ptr(state));
+		state->ip = addr;
+	}
+	return addr;
+}
+
+/* Is @addr in a BPF program, rather than in a trampoline or the kernel? */
+static bool in_bpf_prog(unsigned long addr)
+{
+	guard(rcu)();
+	return bpf_prog_ksym_find(addr);
+}
+
+/*
+ * Write a return address without KASAN checks, as the unwinder reads one with
+ * READ_ONCE_NOCHECK(): the call insn wrote the slot, which can lie under stale
+ * stack poison.
+ */
+static noinline __no_sanitize_address void write_ret_addr(unsigned long *word, unsigned long val)
+{
+	WRITE_ONCE(*word, val);
+}
+#endif
+
 void arch_bpf_stack_walk(bool (*consume_fn)(void *cookie, u64 ip, u64 sp, u64 bp), void *cookie)
 {
 #if defined(CONFIG_UNWINDER_ORC)
@@ -5914,12 +5953,105 @@ void arch_bpf_stack_walk(bool (*consume_fn)(void *cookie, u64 ip, u64 sp, u64 bp
 
 	for (unwind_start(&state, current, NULL, NULL); !unwind_done(&state);
 	     unwind_next_frame(&state)) {
-		addr = unwind_get_return_address(&state);
+		addr = bpf_unwind_ret_addr(&state);
 		if (!addr || !consume_fn(cookie, (u64)addr, (u64)state.sp, (u64)state.bp))
 			break;
 	}
 	return;
 #endif
+}
+
+/*
+ * Is @addr the landing pad of an ARENA_EXKEY entry of its program? Then an
+ * earlier fault in the call has made the call return there already.
+ */
+static bool is_arena_landing(unsigned long addr)
+{
+	const struct exception_table_entry *e;
+	struct bpf_prog *prog;
+	int i;
+
+	guard(rcu)();
+	prog = bpf_prog_ksym_find(addr);
+	for (i = 0; prog && i < prog->aux->num_exentries; i++) {
+		e = &prog->aux->extable[i];
+		if (e->data == (EX_TYPE_BPF | EX_DATA_IMM(ARENA_EXKEY)) &&
+		    (unsigned long)&e->insn + e->insn + ARENA_EXKEY + e->fixup == addr)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Kernel code faulted in arena, and arch_bpf_stack_walk() found a frame of a
+ * program that uses the arena, with the return address @ret_addr and the stack
+ * pointer @sp. If the program made a call with an arena pointer there, which
+ * has an ARENA_EXKEY entry, make the call return to its landing pad. Where a
+ * tracer has replaced the return address, change the address in its tracer
+ * entry. An fexit or fmod_ret trampoline of the called function returns
+ * through the same return address slot and needs nothing. If the call returns
+ * to its landing pad already, change nothing but return true.
+ *
+ * Return false and change nothing if the program did not call the code that
+ * faulted. The walk starts at the exception frame of the fault. Then:
+ *  - if the frame of the program is an exception frame, the program was
+ *    interrupted at @ret_addr;
+ *  - if another exception frame comes before the program, an interrupt of
+ *    the call faulted;
+ *  - if a frame of another BPF program comes before the program, that
+ *    program faulted, as an fexit program of the called function does;
+ *  - if the stack changes before the program without an exception frame, a
+ *    softirq that local_bh_enable() ran on the IRQ stack faulted.
+ */
+bool bpf_arch_cancel_caller(u64 ret_addr, u64 sp, u64 bp)
+{
+#if defined(CONFIG_UNWINDER_ORC)
+	const struct exception_table_entry *e = search_bpf_extables(ret_addr - ARENA_EXKEY);
+	enum stack_type stack = STACK_TYPE_UNKNOWN;
+	struct unwind_state state;
+	unsigned long *slot, addr;
+	bool again;
+
+	/*
+	 * A landing pad can start two bytes after a call or three bytes after
+	 * the start of a load, whose entry is not the one of this call.
+	 */
+	if (e && e->data != (EX_TYPE_BPF | EX_DATA_IMM(ARENA_EXKEY)))
+		e = NULL;
+	again = !e && is_arena_landing(ret_addr);
+	if (!e && !again)
+		return false;
+	for (unwind_start(&state, current, NULL, NULL); !unwind_done(&state);
+	     unwind_next_frame(&state)) {
+		if (state.regs) {
+			if (stack != STACK_TYPE_UNKNOWN)
+				return false;
+			stack = state.stack_info.type;
+		} else if (stack != STACK_TYPE_UNKNOWN && state.stack_info.type != stack) {
+			return false;
+		}
+		addr = bpf_unwind_ret_addr(&state);
+		if (!addr)
+			return false;
+		if (addr != ret_addr || state.sp != sp) {
+			if (stack != STACK_TYPE_UNKNOWN && in_bpf_prog(addr))
+				return false;
+			continue;
+		}
+		if (state.regs)
+			return false;
+		/* tracer entries are keyed by the address of the return address slot */
+		slot = unwind_get_return_address_ptr(&state);
+		slot = bpf_ret_addr_word(slot, READ_ONCE_NOCHECK(*slot), (unsigned long)slot,
+					 ret_addr);
+		if (!slot)
+			return false;
+		if (!again)
+			write_ret_addr(slot, ret_addr + e->fixup);
+		return true;
+	}
+#endif
+	return false;
 }
 
 void bpf_arch_poke_desc_update(struct bpf_jit_poke_descriptor *poke,
