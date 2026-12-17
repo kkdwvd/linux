@@ -4022,9 +4022,13 @@ static int btf_find_field(const struct btf *btf, const struct btf_type *t,
 		} else {
 			member = btf_type_member(s->t) + i;
 			off = __btf_member_bit_offset(s->t, member);
+			/*
+			 * Only a bitfield of an integer or an enum can start inside a
+			 * byte, see the check_member callbacks, and it cannot be a
+			 * special field.
+			 */
 			if (off % 8)
-				/* valid C code cannot generate such BTF */
-				return -EINVAL;
+				continue;
 			err = btf_find_field_one(btf, s->t, btf_type_by_id(btf, member->type), i,
 						 s->off, off / 8, 0, w);
 		}
