@@ -465,6 +465,64 @@ int __kasan_populate_vmalloc(unsigned long addr, unsigned long size, gfp_t gfp_m
 	return 0;
 }
 
+#define KASAN_ZERO_PFN	PFN_DOWN(__pa_symbol(kasan_early_shadow_page))
+
+#if defined(CONFIG_KASAN_GENERIC) && !defined(CONFIG_UML)
+static int kasan_populate_vmalloc_zero_pte(pte_t *ptep, unsigned long addr,
+					   void *unused)
+{
+	lazy_mmu_mode_pause();
+
+	/*
+	 * No neighbour shares this page of shadow, hence no lock. An earlier
+	 * area that ended in the middle of it left it mapped and poisoned.
+	 */
+	if (pte_none(ptep_get(ptep)))
+		set_pte_at(&init_mm, addr, ptep,
+			   pte_wrprotect(pfn_pte(KASAN_ZERO_PFN, PAGE_KERNEL)));
+	else
+		__memset((void *)addr, 0, PAGE_SIZE);
+
+	lazy_mmu_mode_resume();
+
+	return 0;
+}
+
+/*
+ * Map kasan_early_shadow_page as the shadow of [addr, addr + size): all of it
+ * is accessible and nothing can poison it. Both addr and size are multiples of
+ * KASAN_VMALLOC_ZERO_ALIGN. kasan_release_vmalloc() undoes it.
+ */
+int __kasan_populate_vmalloc_zero(unsigned long addr, unsigned long size,
+				  gfp_t gfp_mask)
+{
+	unsigned long shadow_start, shadow_size;
+	unsigned int flags;
+	int ret;
+
+	if (!is_vmalloc_or_module_addr((void *)addr))
+		return 0;
+
+	shadow_start = (unsigned long)kasan_mem_to_shadow((void *)addr);
+	shadow_size = size >> KASAN_SHADOW_SCALE_SHIFT;
+
+	flags = memalloc_apply_gfp_scope(gfp_mask);
+	ret = apply_to_page_range(&init_mm, shadow_start, shadow_size,
+				  kasan_populate_vmalloc_zero_pte, NULL);
+	memalloc_restore_scope(flags);
+
+	/* The next area at this address writes to the shadow that it finds. */
+	if (ret)
+		__kasan_release_vmalloc(addr, addr + size, addr, addr + size,
+					KASAN_VMALLOC_PAGE_RANGE |
+					KASAN_VMALLOC_TLB_FLUSH);
+	else
+		flush_cache_vmap(shadow_start, shadow_start + shadow_size);
+
+	return ret;
+}
+#endif
+
 static int kasan_depopulate_vmalloc_pte(pte_t *ptep, unsigned long addr,
 					void *unused)
 {
@@ -480,7 +538,7 @@ static int kasan_depopulate_vmalloc_pte(pte_t *ptep, unsigned long addr,
 		pte_clear(&init_mm, addr, ptep);
 	spin_unlock(&init_mm.page_table_lock);
 
-	if (likely(!none))
+	if (likely(!none) && pte_pfn(pte) != KASAN_ZERO_PFN)
 		__free_page(pfn_to_page(pte_pfn(pte)));
 
 	lazy_mmu_mode_resume();

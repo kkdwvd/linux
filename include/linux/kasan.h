@@ -693,6 +693,34 @@ static inline void kasan_vrealloc(const void *start, unsigned long old_size,
 
 #endif /* CONFIG_KASAN_VMALLOC */
 
+#if defined(CONFIG_KASAN_VMALLOC) && defined(CONFIG_KASAN_GENERIC) && \
+		!defined(CONFIG_UML)
+
+/* One page of shadow covers that much of vmalloc space. */
+#define KASAN_VMALLOC_ZERO_ALIGN	(PAGE_SIZE << KASAN_SHADOW_SCALE_SHIFT)
+
+int __kasan_populate_vmalloc_zero(unsigned long addr, unsigned long size,
+				  gfp_t gfp_mask);
+static inline int kasan_populate_vmalloc_zero(unsigned long addr,
+					      unsigned long size, gfp_t gfp_mask)
+{
+	if (kasan_enabled())
+		return __kasan_populate_vmalloc_zero(addr, size, gfp_mask);
+	return 0;
+}
+
+#else /* CONFIG_KASAN_VMALLOC && CONFIG_KASAN_GENERIC && !CONFIG_UML */
+
+#define KASAN_VMALLOC_ZERO_ALIGN	0UL
+
+static inline int kasan_populate_vmalloc_zero(unsigned long addr,
+					      unsigned long size, gfp_t gfp_mask)
+{
+	return 0;
+}
+
+#endif /* CONFIG_KASAN_VMALLOC && CONFIG_KASAN_GENERIC && !CONFIG_UML */
+
 #if (defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)) && \
 		!defined(CONFIG_KASAN_VMALLOC)
 

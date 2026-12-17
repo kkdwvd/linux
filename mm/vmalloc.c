@@ -2048,6 +2048,15 @@ static inline void setup_vmalloc_vm(struct vm_struct *vm,
 }
 
 /*
+ * Nothing poisons a part of a VM_SPARSE area. Its KASAN shadow is all zeroes
+ * from get_vm_area() to free_vm_area(), and kasan_early_shadow_page backs it.
+ */
+static bool vm_zero_shadow(const struct vm_struct *vm)
+{
+	return KASAN_VMALLOC_ZERO_ALIGN && vm && (vm->flags & VM_SPARSE);
+}
+
+/*
  * Allocate a region of KVA of the specified size and alignment, within the
  * vstart and vend. If vm is passed in, the two will also be bound.
  */
@@ -2151,7 +2160,10 @@ retry:
 	BUG_ON(va->va_start < vstart);
 	BUG_ON(va->va_end > vend);
 
-	ret = kasan_populate_vmalloc(addr, size, gfp_mask);
+	if (vm_zero_shadow(vm))
+		ret = kasan_populate_vmalloc_zero(addr, size, gfp_mask);
+	else
+		ret = kasan_populate_vmalloc(addr, size, gfp_mask);
 	if (ret) {
 		free_vmap_area(va);
 		return ERR_PTR(ret);
@@ -3286,6 +3298,12 @@ struct vm_struct *__get_vm_area_node(unsigned long size,
 	area->caller = caller;
 	area->requested_size = requested_size;
 
+	/* Like MODULE_ALIGN: don't share a page of shadow with a neighbour. */
+	if (vm_zero_shadow(area)) {
+		align = max(align, KASAN_VMALLOC_ZERO_ALIGN);
+		size = ALIGN(size, KASAN_VMALLOC_ZERO_ALIGN);
+	}
+
 	va = alloc_vmap_area(size, align, start, end, node, gfp_mask, 0, area);
 	if (IS_ERR(va)) {
 		kfree(area);
@@ -3300,7 +3318,7 @@ struct vm_struct *__get_vm_area_node(unsigned long size,
 	 * With hardware tag-based KASAN, marking is skipped for
 	 * non-VM_ALLOC mappings, see __kasan_unpoison_vmalloc().
 	 */
-	if (!(flags & VM_ALLOC))
+	if (!(flags & VM_ALLOC) && !vm_zero_shadow(area))
 		area->addr = kasan_unpoison_vmalloc(area->addr, requested_size,
 						    KASAN_VMALLOC_PROT_NORMAL);
 
@@ -3392,7 +3410,8 @@ struct vm_struct *remove_vm_area(const void *addr)
 	debug_check_no_locks_freed(vm->addr, get_vm_area_size(vm));
 	debug_check_no_obj_freed(vm->addr, get_vm_area_size(vm));
 	kasan_free_module_shadow(vm);
-	kasan_poison_vmalloc(vm->addr, get_vm_area_size(vm));
+	if (!vm_zero_shadow(vm))
+		kasan_poison_vmalloc(vm->addr, get_vm_area_size(vm));
 
 	free_unmap_vmap_area(va);
 	return vm;
