@@ -12,6 +12,34 @@ Byte swap instructions
 
 ``BPF_FROM_LE`` and ``BPF_FROM_BE`` exist as aliases for ``BPF_TO_LE`` and ``BPF_TO_BE`` respectively.
 
+Arena type cast
+===============
+
+``BPF_ALU64 | BPF_MOV | BPF_X`` (0xbf) with ``offset`` 2
+(``BPF_ARENA_TYPE_CAST``) is::
+
+  dst = arena_type_cast(src, imm)
+
+``imm`` is a type ID in the program's BTF; typedefs and modifiers are skipped.
+If it names a struct with special fields, the program must have an arena map,
+and ``dst`` becomes a pointer to an object of the struct in its typed arena,
+see :doc:`map_arena_typed`::
+
+  dst = base + ((u32)src & ~(slot - 1))
+
+``base`` is the start of the typed arena and ``slot`` its slot size. ``dst`` is
+the start of an object for any ``src`` and is never NULL; a NULL ``src`` gives
+the first object. A cast of a pointer to the start of an object of the same
+struct emits no code. For any other type, ``dst = src``.
+
+``src`` must be a scalar, a pointer into the arena, or a pointer to an object in
+a typed arena. A pointer to the stack, to a map value or to an object of
+``bpf_obj_new()`` is rejected.
+
+In C, ``bpf_arena_type_cast(value, type)`` of ``bpf_helpers.h`` emits it, with
+a compiler that defines ``__BPF_FEATURE_ARENA_TYPE_CAST``. libbpf relocates
+``imm`` as a local type ID.
+
 Jump instructions
 =================
 
