@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-#ifndef _GEN_CNA_LOCK_SLOWPATH
+#if !defined(_GEN_CNA_LOCK_SLOWPATH) && !defined(_GEN_RQ_CNA_LOCK_SLOWPATH)
 #error "do not include this file"
 #endif
 
@@ -65,8 +65,12 @@ struct cna_node {
 	u64			start_time;
 };
 
-static ulong numa_spinlock_threshold_ns = 1000000;   /* 1ms, by default */
+#ifdef _GEN_RQ_CNA_LOCK_SLOWPATH
+extern unsigned long numa_spinlock_threshold_ns;
+#else
+unsigned long numa_spinlock_threshold_ns = 1000000;   /* 1ms, by default */
 module_param(numa_spinlock_threshold_ns, ulong, 0644);
+#endif
 
 static inline bool intra_node_threshold_reached(struct cna_node *cn)
 {
@@ -105,6 +109,7 @@ static bool probably(unsigned int num_bits)
 	return s & ((1 << num_bits) - 1);
 }
 
+#ifndef _GEN_RQ_CNA_LOCK_SLOWPATH
 static void __init cna_init_nodes_per_cpu(unsigned int cpu)
 {
 	struct mcs_spinlock *base = per_cpu_ptr(&qnodes[0].mcs, cpu);
@@ -142,6 +147,8 @@ static int __init cna_init_nodes(void)
 	return 0;
 }
 
+#endif
+
 static __always_inline void cna_init_node(struct mcs_spinlock *node)
 {
 	bool priority = !in_task() || irqs_disabled() || rt_task(current);
@@ -155,11 +162,12 @@ static __always_inline void cna_init_node(struct mcs_spinlock *node)
  * cna_splice_head -- splice the entire secondary queue onto the head of the
  * primary queue.
  *
- * Returns the new primary head node or NULL on failure.
+ * Returns the new primary head node or NULL on failure. When replacing the
+ * primary tail, lock_state supplies the new locked and pending bits.
  */
 static struct mcs_spinlock *
-cna_splice_head(struct qspinlock *lock, u32 val,
-		struct mcs_spinlock *node, struct mcs_spinlock *next)
+__cna_splice_head(struct qspinlock *lock, u32 val,
+		  struct mcs_spinlock *node, struct mcs_spinlock *next, u32 lock_state)
 {
 	struct mcs_spinlock *head_2nd, *tail_2nd;
 	u32 new;
@@ -195,8 +203,7 @@ cna_splice_head(struct qspinlock *lock, u32 val,
 		 * If the following cmpxchg() succeeds, our stores will not
 		 * collide.
 		 */
-		new = ((struct cna_node *)tail_2nd)->encoded_tail |
-			_Q_LOCKED_VAL;
+		new = ((struct cna_node *)tail_2nd)->encoded_tail | lock_state;
 		if (!atomic_try_cmpxchg_release(&lock->val, &val, new)) {
 			/* Restore the secondary queue's circular link. */
 			tail_2nd->next = head_2nd;
@@ -208,6 +215,14 @@ cna_splice_head(struct qspinlock *lock, u32 val,
 	return head_2nd;
 }
 
+static inline struct mcs_spinlock *
+cna_splice_head(struct qspinlock *lock, u32 val,
+		struct mcs_spinlock *node, struct mcs_spinlock *next)
+{
+	return __cna_splice_head(lock, val, node, next, _Q_LOCKED_VAL);
+}
+
+#ifndef _GEN_RQ_CNA_LOCK_SLOWPATH
 static inline bool cna_try_clear_tail(struct qspinlock *lock, u32 val,
 				      struct mcs_spinlock *node)
 {
@@ -234,6 +249,8 @@ static inline bool cna_try_clear_tail(struct qspinlock *lock, u32 val,
 	/* Both queues are empty. Do what MCS does. */
 	return __try_clear_tail(lock, val, node);
 }
+
+#endif
 
 /*
  * cna_splice_next -- splice the next node from the primary queue onto
@@ -299,9 +316,8 @@ static int cna_order_queue(struct mcs_spinlock *node)
 
 #define LOCK_IS_BUSY(lock) (atomic_read(&(lock)->val) & _Q_LOCKED_PENDING_MASK)
 
-/* Abuse the pv_wait_head_or_lock() hook to get some work done */
-static __always_inline u32 cna_wait_head_or_lock(struct qspinlock *lock,
-						 struct mcs_spinlock *node)
+/* Decide whether this queue head should reorder or flush its waiters. */
+static __always_inline bool cna_prepare_queue(struct mcs_spinlock *node)
 {
 	struct cna_node *cn = (struct cna_node *)node;
 
@@ -312,7 +328,7 @@ static __always_inline u32 cna_wait_head_or_lock(struct qspinlock *lock,
 		 * reduces the overhead of unnecessary shuffling of threads
 		 * between waiting queues when the lock is only lightly contended.
 		 */
-		return 0;
+		return false;
 	}
 
 	if (!cn->start_time || !intra_node_threshold_reached(cn)) {
@@ -323,18 +339,27 @@ static __always_inline u32 cna_wait_head_or_lock(struct qspinlock *lock,
 		if (cn->numa_node == CNA_PRIORITY_NODE)
 			cn->numa_node = cn->real_numa_node;
 
-		/*
-		 * Try and put the time otherwise spent spin waiting on
-		 * _Q_LOCKED_PENDING_MASK to use by sorting our lists.
-		 */
-		while (LOCK_IS_BUSY(lock) && !cna_order_queue(node))
-			cpu_relax();
+		return true;
 	} else {
 		cn->start_time = FLUSH_SECONDARY_QUEUE;
+		return false;
 	}
 
-	return 0; /* we lied; we didn't wait, go do so now */
 }
+
+#ifndef _GEN_RQ_CNA_LOCK_SLOWPATH
+/* Abuse the pv_wait_head_or_lock() hook to get some work done. */
+static __always_inline u32 cna_wait_head_or_lock(struct qspinlock *lock,
+					       struct mcs_spinlock *node)
+{
+	if (cna_prepare_queue(node)) {
+		while (LOCK_IS_BUSY(lock) && !cna_order_queue(node))
+			cpu_relax();
+	}
+
+	return 0;
+}
+#endif
 
 static inline void cna_lock_handoff(struct mcs_spinlock *node,
 				 struct mcs_spinlock *next)
@@ -376,6 +401,7 @@ static inline void cna_lock_handoff(struct mcs_spinlock *node,
 	arch_mcs_lock_handoff(&next->locked, val);
 }
 
+#ifndef _GEN_RQ_CNA_LOCK_SLOWPATH
 /*
  * Constant (boot-param configurable) flag selecting the NUMA-aware variant
  * of spinlock.  Possible values: -1 (off) / 0 (auto, default) / 1 (on).
@@ -423,3 +449,5 @@ void __init cna_configure_spin_lock_slowpath(void)
 
 	pr_info("Enabling CNA spinlock\n");
 }
+
+#endif /* !_GEN_RQ_CNA_LOCK_SLOWPATH */
