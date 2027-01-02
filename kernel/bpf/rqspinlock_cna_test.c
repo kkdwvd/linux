@@ -85,9 +85,40 @@ static void rqcna_timeout_baton_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&lock.val), 0);
 }
 
+static void rqcna_pending_timeout_test(struct kunit *test)
+{
+	struct qspinlock lock;
+	u64 start, elapsed;
+	bool restored;
+	int ret;
+
+	preempt_disable();
+	if (this_cpu_read(rqspinlock_held_locks.cnt)) {
+		preempt_enable();
+		KUNIT_FAIL(test, "held table already in use");
+		return;
+	}
+	/* A stalled remote owner with no other lock held by this CPU. */
+	atomic_set(&lock.val, _Q_LOCKED_VAL);
+	start = ktime_get_mono_fast_ns();
+	ret = res_spin_lock(&lock);
+	elapsed = ktime_get_mono_fast_ns() - start;
+	if (!ret)
+		res_spin_unlock(&lock);
+	restored = !this_cpu_read(rqspinlock_held_locks.cnt) &&
+		   !this_cpu_read(rqspinlock_held_locks.locks[0]);
+	preempt_enable();
+
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_GE(test, elapsed, (u64)RES_DEF_TIMEOUT);
+	KUNIT_EXPECT_EQ(test, atomic_read(&lock.val), _Q_LOCKED_VAL);
+	KUNIT_EXPECT_TRUE(test, restored);
+}
+
 static struct kunit_case rqcna_cases[] = {
 	KUNIT_CASE(rqcna_restore_test),
 	KUNIT_CASE(rqcna_timeout_baton_test),
+	KUNIT_CASE(rqcna_pending_timeout_test),
 	{}
 };
 

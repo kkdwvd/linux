@@ -447,7 +447,24 @@ __resilient_queued_spin_lock_slowpath(rqspinlock_t *lock, u32 val, bool numa)
 	 */
 	if (val & _Q_LOCKED_MASK) {
 		RES_RESET_TIMEOUT(ts, RES_DEF_TIMEOUT);
-		res_smp_cond_load_acquire(&lock->locked, !VAL || RES_CHECK_TIMEOUT(ts, ret, _Q_LOCKED_MASK));
+		if (smp_load_acquire(&lock->locked)) {
+			/*
+			 * With only this attempt in the table, AA cannot occur.
+			 * Start the deadline at the first failed poll, then check
+			 * the owner again before pausing: it may have released
+			 * the lock while we initialized the timeout.
+			 */
+			if (this_cpu_read(rqspinlock_held_locks.cnt) == 1) {
+				ts.cur = ktime_get_mono_fast_ns();
+				ts.timeout_end = ts.cur + ts.duration;
+			} else {
+				ret = check_timeout(lock, _Q_LOCKED_MASK, &ts);
+			}
+			ts.spin = 1;
+			if (!ret)
+				res_smp_cond_load_acquire(&lock->locked,
+					!VAL || RES_CHECK_TIMEOUT(ts, ret, _Q_LOCKED_MASK));
+		}
 	}
 
 	if (ret) {
