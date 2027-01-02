@@ -110,6 +110,14 @@ config BPF_CRYPTO
 	  Provide the kfuncs needed for BPF programs to encrypt and decrypt
 	  data. The supported algorithms are AES-CBC and AES-ECB.
 
+config BPF_RQSPINLOCK_KUNIT_TEST
+	bool "KUnit tests for resilient CNA queue recovery" if !KUNIT_ALL_TESTS
+	depends on BPF_SYSCALL && NUMA_AWARE_SPINLOCKS && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Check that aborting a resilient CNA queue head reconnects all remote
+	  waiters and preserves the owner and pending waiter state.
+
 source "kernel/bpf/preload/Kconfig"
 
 config BPF_FMODRET_SCAN

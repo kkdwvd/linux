@@ -65,6 +65,15 @@ struct cna_node {
 	u64			start_time;
 };
 
+static __always_inline struct mcs_spinlock *cna_decode_tail(u32 tail)
+{
+#ifdef _GEN_RQ_CNA_LOCK_SLOWPATH
+	return rq_decode_tail(tail, qnodes);
+#else
+	return decode_tail(tail, qnodes);
+#endif
+}
+
 #ifdef _GEN_RQ_CNA_LOCK_SLOWPATH
 extern unsigned long numa_spinlock_threshold_ns;
 #else
@@ -160,19 +169,20 @@ static __always_inline void cna_init_node(struct mcs_spinlock *node)
 
 /*
  * cna_splice_head -- splice the entire secondary queue onto the head of the
- * primary queue.
+ * primary queue. The caller supplies the atomic word so the queue operations
+ * can serve both native and resilient lock layouts.
  *
  * Returns the new primary head node or NULL on failure. When replacing the
- * primary tail, lock_state supplies the new locked and pending bits.
+ * primary tail, lock_state supplies all non-tail bits, including any owner.
  */
 static struct mcs_spinlock *
-__cna_splice_head(struct qspinlock *lock, u32 val,
+__cna_splice_head(atomic_t *word, u32 val,
 		  struct mcs_spinlock *node, struct mcs_spinlock *next, u32 lock_state)
 {
 	struct mcs_spinlock *head_2nd, *tail_2nd;
 	u32 new;
 
-	tail_2nd = decode_tail(node->locked, qnodes);
+	tail_2nd = cna_decode_tail(node->locked);
 	head_2nd = tail_2nd->next;
 
 	if (next) {
@@ -204,7 +214,7 @@ __cna_splice_head(struct qspinlock *lock, u32 val,
 		 * collide.
 		 */
 		new = ((struct cna_node *)tail_2nd)->encoded_tail | lock_state;
-		if (!atomic_try_cmpxchg_release(&lock->val, &val, new)) {
+		if (!atomic_try_cmpxchg_release(word, &val, new)) {
 			/* Restore the secondary queue's circular link. */
 			tail_2nd->next = head_2nd;
 			return NULL;
@@ -219,7 +229,7 @@ static inline struct mcs_spinlock *
 cna_splice_head(struct qspinlock *lock, u32 val,
 		struct mcs_spinlock *node, struct mcs_spinlock *next)
 {
-	return __cna_splice_head(lock, val, node, next, _Q_LOCKED_VAL);
+	return __cna_splice_head(lock ? &lock->val : NULL, val, node, next, _Q_LOCKED_VAL);
 }
 
 #ifndef _GEN_RQ_CNA_LOCK_SLOWPATH
@@ -275,7 +285,7 @@ static void cna_splice_next(struct mcs_spinlock *node,
 		WARN_ON(!cn->start_time);
 	} else {
 		/* add to the tail of the secondary queue */
-		struct mcs_spinlock *tail_2nd = decode_tail(node->locked, qnodes);
+		struct mcs_spinlock *tail_2nd = cna_decode_tail(node->locked);
 		struct mcs_spinlock *head_2nd = tail_2nd->next;
 
 		tail_2nd->next = next;
@@ -314,7 +324,11 @@ static int cna_order_queue(struct mcs_spinlock *node)
 	return 1;
 }
 
+#ifdef _GEN_RQ_CNA_LOCK_SLOWPATH
+#define LOCK_IS_BUSY(lock) (atomic_read(&(lock)->val) & RQ_LOCKED_PENDING_MASK)
+#else
 #define LOCK_IS_BUSY(lock) (atomic_read(&(lock)->val) & _Q_LOCKED_PENDING_MASK)
+#endif
 
 /* Decide whether this queue head should reorder or flush its waiters. */
 static __always_inline bool cna_prepare_queue(struct mcs_spinlock *node)

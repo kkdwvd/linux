@@ -33,6 +33,10 @@ static_assert(RQ_MAX_NODES < (1U << RQ_TAIL_IDX_BITS));
 
 struct rqnode {
 	struct mcs_spinlock mcs;
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+	/* Storage for CNA's NUMA and secondary-ring metadata. */
+	u64 reserved[2];
+#endif
 };
 
 #define RQ_LOCKED_OWNER_MASK	(RQ_LOCKED_MASK | RQ_OWNER_MASK)

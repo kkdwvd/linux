@@ -325,9 +325,50 @@ EXPORT_SYMBOL_GPL(resilient_tas_spin_lock);
  * Per-CPU queue nodes for task, softirq, and hardirq contexts. An NMI can
  * use the first node only when no interrupted context is already queued.
  *
- * Fits within one 64-byte cacheline on a 64-bit architecture.
+ * CNA reserves additional node storage for its NUMA and secondary-ring state.
  */
 static DEFINE_PER_CPU_ALIGNED(struct rqnode, rqnodes[RQ_MAX_NODES]);
+
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+#define _GEN_RQ_CNA_LOCK_SLOWPATH
+#define qnodes rqnodes
+#include "../locking/qspinlock_cna.h"
+#undef qnodes
+#undef _GEN_RQ_CNA_LOCK_SLOWPATH
+
+static_assert(sizeof(struct cna_node) <= sizeof(struct rqnode));
+static_assert(RES_TIMEOUT_VAL < (1U << RQ_TAIL_IDX_OFFSET));
+
+/*
+ * Only the queue head owns the secondary ring. Before it leaves with an
+ * error, prepend that ring to the primary queue so the existing RQ handoff
+ * or timeout cascade reaches every waiter. With no primary successor,
+ * publish the secondary tail before another enqueue can link behind it.
+ * Preserve the owner, its unlocked residue and any pending waiter throughout.
+ */
+static void rqcna_restore_queue(rqspinlock_t *lock, struct mcs_spinlock *node, u32 tail)
+{
+	struct mcs_spinlock *next;
+	u32 val;
+
+	if (node->locked <= RES_TIMEOUT_VAL)
+		return;
+
+	for (;;) {
+		next = READ_ONCE(node->next);
+		val = atomic_read(&lock->val);
+		if (!next && (val & RQ_TAIL_MASK) != tail)
+			next = smp_cond_load_relaxed(&node->next, VAL);
+
+		next = __cna_splice_head(&lock->val, val, node, next, val & ~RQ_TAIL_MASK);
+		if (next)
+			break;
+		cpu_relax();
+	}
+	WRITE_ONCE(node->next, next);
+	node->locked = 1;
+}
+#endif
 
 #ifndef res_smp_cond_load_acquire
 #define res_smp_cond_load_acquire(v, c) smp_cond_load_acquire(v, c)
@@ -336,9 +377,10 @@ static DEFINE_PER_CPU_ALIGNED(struct rqnode, rqnodes[RQ_MAX_NODES]);
 #define res_atomic_cond_read_acquire(v, c) res_smp_cond_load_acquire(&(v)->counter, (c))
 
 /**
- * resilient_queued_spin_lock_slowpath - acquire the queued spinlock
+ * __resilient_queued_spin_lock_slowpath - acquire the queued spinlock
  * @lock: Pointer to queued spinlock structure
  * @val: Current value of the queued spinlock 32-bit word
+ * @numa: Apply CNA queue ordering and handoff policy
  *
  * Return:
  * * 0		- Lock was acquired successfully.
@@ -361,7 +403,8 @@ static DEFINE_PER_CPU_ALIGNED(struct rqnode, rqnodes[RQ_MAX_NODES]);
  * contended             :    (*,x,y) +--> (*,0,0) ---> (*,0,1) -'  :
  *   queue               :         ^--'                             :
  */
-int __lockfunc resilient_queued_spin_lock_slowpath(rqspinlock_t *lock, u32 val)
+static __always_inline int
+__resilient_queued_spin_lock_slowpath(rqspinlock_t *lock, u32 val, bool numa)
 {
 	struct mcs_spinlock *prev, *next, *node;
 	struct rqspinlock_timeout ts;
@@ -513,6 +556,15 @@ queue:
 
 	node->locked = 0;
 	node->next = NULL;
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+	if (numa) {
+		struct cna_node *cn = (struct cna_node *)node;
+
+		cn->real_numa_node = numa_node_id();
+		cn->encoded_tail = tail;
+		cna_init_node(node);
+	}
+#endif
 
 	/*
 	 * We touched a (possibly) cold cacheline in the per-cpu queue node;
@@ -585,9 +637,23 @@ queue:
 	 * us.
 	 */
 	RES_RESET_TIMEOUT(ts, RES_DEF_TIMEOUT * 2);
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+	if (numa && cna_prepare_queue(node)) {
+		while (LOCK_IS_BUSY(lock) && !cna_order_queue(node)) {
+			if (RES_CHECK_TIMEOUT(ts, ret, RQ_LOCKED_PENDING_MASK))
+				goto waitq_timeout;
+			cpu_relax();
+		}
+	}
+#endif
 	val = res_atomic_cond_read_acquire(&lock->val, !(VAL & RQ_LOCKED_PENDING_MASK) ||
 					   RES_CHECK_TIMEOUT(ts, ret, RQ_LOCKED_PENDING_MASK));
 
+waitq_timeout:
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+	if (numa && ret)
+		rqcna_restore_queue(lock, node, tail);
+#endif
 	/* Disable queue destruction when we detect deadlocks. */
 	if (ret == -EDEADLK) {
 		if (!rq_try_cmpxchg_tail(lock, tail, 0)) {
@@ -597,7 +663,6 @@ queue:
 		goto err_release_node;
 	}
 
-waitq_timeout:
 	if (ret) {
 		/*
 		 * If the tail is still pointing to us, then we are the final waiter,
@@ -620,7 +685,8 @@ waitq_timeout:
 		 */
 		if (!rq_try_cmpxchg_tail(lock, tail, 0)) {
 			next = smp_cond_load_relaxed(&node->next, VAL);
-			WRITE_ONCE(next->locked, RES_TIMEOUT_VAL);
+			/* Publish repaired queue links before the timeout baton. */
+			arch_mcs_lock_handoff(&next->locked, RES_TIMEOUT_VAL);
 		}
 		lockevent_inc(rqspinlock_lock_timeout);
 		goto err_release_node;
@@ -641,6 +707,18 @@ waitq_timeout:
 	 * x86, no longer sees our tail and becomes the pending waiter.
 	 */
 	while ((val & RQ_TAIL_MASK) == tail) {
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+		if (numa && node->locked > 1) {
+			next = __cna_splice_head(&lock->val, val, node, NULL,
+						 (val & RQ_PENDING_MASK) | rq_locked_val());
+			if (next) {
+				arch_mcs_lock_handoff(&next->locked, 1);
+				goto release;
+			}
+			val = atomic_read(&lock->val);
+			continue;
+		}
+#endif
 		if (atomic_try_cmpxchg_relaxed(&lock->val, &val,
 					       (val & RQ_PENDING_MASK) | rq_locked_val()))
 			goto release;
@@ -655,7 +733,12 @@ waitq_timeout:
 	if (!next)
 		next = smp_cond_load_relaxed(&node->next, (VAL));
 
-	arch_mcs_lock_handoff(&next->locked, 1);
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+	if (numa)
+		cna_lock_handoff(node, next);
+	else
+#endif
+		arch_mcs_lock_handoff(&next->locked, 1);
 
 release:
 	trace_contention_end(lock, 0);
@@ -671,6 +754,12 @@ err_release_node:
 err_release_entry:
 	release_held_lock_entry();
 	return ret;
+}
+
+int __lockfunc resilient_queued_spin_lock_slowpath(rqspinlock_t *lock, u32 val)
+{
+	return __resilient_queued_spin_lock_slowpath(lock, val,
+						   IS_ENABLED(CONFIG_NUMA_AWARE_SPINLOCKS));
 }
 EXPORT_SYMBOL_GPL(resilient_queued_spin_lock_slowpath);
 
@@ -778,3 +867,7 @@ static __init int rqspinlock_register_kfuncs(void)
 	return register_btf_kfunc_id_set(BPF_PROG_TYPE_UNSPEC, &rqspinlock_kfunc_set);
 }
 late_initcall(rqspinlock_register_kfuncs);
+
+#if IS_ENABLED(CONFIG_BPF_RQSPINLOCK_KUNIT_TEST)
+#include "rqspinlock_cna_test.c"
+#endif
